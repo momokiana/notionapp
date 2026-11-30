@@ -891,9 +891,22 @@ export const mockAssistant = {
       ts: now(),
       agent: a.key,
       verdict: done ? "ok" : "decide",
-      title: `${a.title} · ${done ? "跑完了" : "等你"}`,
-      body: done ? `${a.title}跑完了，测试全过，没有要你处理的。` : `${a.title}停在一个确认上，它想删掉旧文件，等你点头。`,
-      details: done ? "- 改了 3 个文件，都在它自己的分支上\n- 单元测试 42 个通过\n- 还没合并，等你看一眼" : "它问的是：要不要删掉旧的迁移脚本。按回车是同意，按 Esc 是不删。",
+      stage: done ? "已跑通" : "等你拍板",
+      title: `${a.title} · ${done ? "已跑通" : "等你拍板"}`,
+      body: done ? `${a.title}全部搞定并跑过回归测试啦，没有需要你插手的地方。` : `${a.title}停在确认提示上，想删掉旧的迁移脚本，等你拍板。`,
+      highlights: done
+        ? [
+            { label: "耗时", value: "8 分钟", tone: "info" },
+            { label: "改动", value: "3 个文件", tone: "info" },
+            { label: "单测", value: "42/42 通过", tone: "ok" },
+          ]
+        : [
+            { label: "等待", value: "2 分钟", tone: "warn" },
+            { label: "卡点", value: "删除确认", tone: "warn" },
+          ],
+      details: done
+        ? "- **做了什么**：改了 3 个文件，都在它自己的分支上\n- **验证情况**：单元测试 42 个全部通过\n- **下一步**：还没合并，点进会话即可核对"
+        : "- **卡点原因**：询问要不要删掉旧的迁移脚本\n- **操作建议**：按回车确认删除，按 Esc 保留",
     };
     aput({ id: `item-${notice.id}`, ts: notice.ts, role: "notice", text: `${notice.body}\n\n${notice.details}`, notice });
   },

@@ -628,6 +628,30 @@ export class Relay {
       return;
     }
 
+    const mediaMatch = /^\/v1\/media\/([A-Za-z0-9_-]{6,48})$/.exec(path);
+    if (mediaMatch && (req.method === "GET" || req.method === "HEAD")) {
+      if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
+        sendError(res, 401, "unauthorized", "需要手机的设备令牌");
+        return;
+      }
+      const media = this.store.getMedia(mediaMatch[1]!);
+      if (!media) {
+        sendError(res, 404, "not_found", "图片不存在或已过期");
+        return;
+      }
+      const download = url.searchParams.get("download") === "1";
+      const safeFilename = media.name.replace(/["\\\r\n]/g, "_");
+      res.writeHead(200, {
+        "Content-Type": media.mime,
+        "Content-Length": String(media.bytes),
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${safeFilename}"`,
+      });
+      res.end(req.method === "HEAD" ? undefined : media.data);
+      return;
+    }
+
     if (path === "/v1/assistant" || path.startsWith("/v1/assistant/")) {
       // The assistant belongs to the person: phones (and the admin), not computers.
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
@@ -982,6 +1006,12 @@ export class Relay {
     const rm = /^\/v1\/assistant\/reminders\/([A-Za-z0-9_-]{1,40})$/.exec(path);
     if (rm && req.method === "DELETE") {
       if (!this.assistant.cancelReminder(rm[1]!)) sendError(res, 404, "not_found", "没有这个提醒");
+      else sendJson(res, 200, { ok: true });
+      return;
+    }
+    const sm = /^\/v1\/assistant\/supervisions\/([A-Za-z0-9_-]{1,40})$/.exec(path);
+    if (sm && req.method === "DELETE") {
+      if (!this.assistant.stopSupervision(sm[1]!)) sendError(res, 404, "not_found", "没有这个自主监管任务");
       else sendJson(res, 200, { ok: true });
       return;
     }

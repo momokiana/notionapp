@@ -12,6 +12,16 @@ const TRANSCRIBE_TIMEOUT_MS = 60_000;
 const SYNTHESIZE_TIMEOUT_MS = 90_000;
 const OUTPUT_SAMPLE_RATE = 48_000;
 
+export interface LocalVoiceMoodRef {
+  refAudioPath: string;
+  refText: string;
+  refLang?: string;
+  speed?: number;
+  topK?: number;
+  topP?: number;
+  temperature?: number;
+}
+
 export interface LocalVoiceOptions {
   pythonBin: string;
   gptSovitsDir: string;
@@ -21,6 +31,16 @@ export interface LocalVoiceOptions {
   refText: string;
   refLang?: string;
   textLang?: string;
+  ttsVersion?: string;
+  sampleSteps?: number;
+  cfgRate?: number;
+  topK?: number;
+  topP?: number;
+  temperature?: number;
+  textSplitMethod?: string;
+  fragmentInterval?: number;
+  tightenPauses?: boolean;
+  moodRefs?: Record<string, LocalVoiceMoodRef>;
   device?: string;
   idleTimeoutMs?: number;
   workerScript?: string;
@@ -127,6 +147,16 @@ export class LocalVoiceBridge {
       refText: this.options.refText,
       refLang: this.options.refLang ?? "zh",
       textLang: this.options.textLang ?? "zh",
+      ttsVersion: this.options.ttsVersion ?? "v2ProPlus",
+      ...(typeof this.options.sampleSteps === "number" ? { sampleSteps: this.options.sampleSteps } : {}),
+      ...(typeof this.options.cfgRate === "number" ? { cfgRate: this.options.cfgRate } : {}),
+      ...(typeof this.options.topK === "number" ? { topK: this.options.topK } : {}),
+      ...(typeof this.options.topP === "number" ? { topP: this.options.topP } : {}),
+      ...(typeof this.options.temperature === "number" ? { temperature: this.options.temperature } : {}),
+      ...(this.options.textSplitMethod ? { textSplitMethod: this.options.textSplitMethod } : {}),
+      ...(typeof this.options.fragmentInterval === "number" ? { fragmentInterval: this.options.fragmentInterval } : {}),
+      ...(typeof this.options.tightenPauses === "boolean" ? { tightenPauses: this.options.tightenPauses } : {}),
+      ...(this.options.moodRefs ? { moodRefs: this.options.moodRefs } : {}),
       device: this.options.device ?? "cuda",
       ...(this.options.asrModel ? { asrModel: this.options.asrModel } : {}),
       ...(this.options.vadModel ? { vadModel: this.options.vadModel } : {}),
@@ -308,13 +338,14 @@ export class LocalVoiceBridge {
     );
   }
 
-  async synthesize(input: { requestId: string; text: string; speed?: number }): Promise<{ sampleRate: number; chunksBase64: string[]; cancelled?: boolean }> {
+  async synthesize(input: { requestId: string; text: string; speed?: number; mood?: string }): Promise<{ sampleRate: number; chunksBase64: string[]; cancelled?: boolean }> {
     return this.enqueue(
       "synthesize",
       {
         requestId: input.requestId,
         text: input.text,
         ...(typeof input.speed === "number" ? { speed: input.speed } : {}),
+        ...(typeof input.mood === "string" && input.mood ? { mood: input.mood } : {}),
       },
       SYNTHESIZE_TIMEOUT_MS,
       input.requestId,

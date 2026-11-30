@@ -13,10 +13,12 @@
 import { randomUUID } from "node:crypto";
 import {
   HERDR_COMMANDS,
+  MEDIA_LIMITS,
   effectiveAgentStatus,
   formatYuan,
   type Agent,
   type AgentStatus,
+  type ArtworkImage,
   type AssistantAction,
   type AssistantConfirm,
   type AssistantItem,
@@ -34,6 +36,7 @@ import {
   type LedgerState,
   type LedgerTransaction,
   type Notice,
+  type NoticeHighlight,
   type NoticeVerdict,
   type PersonaPresetSummary,
   type Reminder,
@@ -43,6 +46,7 @@ import {
   type RpcResult,
   type ServerFrame,
   type SessionInfo,
+  type Supervision,
 } from "@xiaoaixiaoai/protocol";
 import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
@@ -53,8 +57,12 @@ import { MEMORY_TOOLS, MEMORY_TOOL_NAMES, memoryPromptSnippet, runMemoryTool } f
 import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts";
 import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import type { ContentBlock, Llm, Msg, ToolDef } from "./llm.ts";
-import { PROMPT_EPOCH, delegateAsk, herdrCommandList, systemPrompt, wakeBatch, wakeBlocked, wakeFinished, type Occasion } from "./prompts.ts";
-import { clip, clockTime, cnNumber, cutAtSentence, filterTalk, noEmoji, normName, oneLine, parseWake, splitScript, spokenFor, spokenTime, stripMd } from "./speech.ts";
+import { PROMPT_EPOCH, delegateAsk, herdrCommandList, systemPrompt, wakeBatch, wakeBlocked, wakeFinished, wakeSupervision, type Occasion } from "./prompts.ts";
+import {
+  clip, clockTime, cnNumber, cutAtSentence, extractVoiceMood, filterTalk, inferVoiceMood, noEmoji, normName,
+  normalizeSpokenForTts, oneLine, parseWake, splitScript, spokenFor, spokenTime, streamPrefetchedClauses,
+  stripMd, stripPartialMoodPrefix, type VoiceMood,
+} from "./speech.ts";
 import { splitSpeakableSentences } from "./local-call.ts";
 import { timeZone, utcOffset, zoneLabel, zoneName } from "./timezone.ts";
 import { DEFAULT_ASSISTANT_NAME, PERSONA_PRESETS, buildDefaultServerPersona, sanitizePersonaPatch } from "./persona.ts";
@@ -95,6 +103,8 @@ export interface AssistantOptions {
   doneDelayMs?: number;
   noticeGapMs?: number;
   reminderTickMs?: number;
+  supervisionTickMs?: number;
+  supervisionTimeoutMs?: number;
   /** A turn shorter than this is not worth a wake-up (a quick question and answer). */
   minTurnMs?: number;
   /** A turn that ended already seen on the desktop counts only when it ran at least this long. */
@@ -140,6 +150,7 @@ export interface Asker {
 interface Turn {
   occasion: Occasion;
   facts: RunFacts;
+  autonomous?: boolean;
 }
 
 const SETTING_CONFIRM = "assistant.confirm";
@@ -148,7 +159,8 @@ const SETTING_PROFILE = "assistant.profile";
 
 /** Extracts clean, concise speakable clauses for normal-chat dual-track TTS. */
 export function chatSpeechSentences(raw: string): string[] {
-  const withoutCode = raw.replace(/```[\s\S]*?```/g, "，代码写在消息里了，").replace(/https?:\/\/\S+/g, "链接");
+  const clean = extractVoiceMood(raw).text;
+  const withoutCode = clean.replace(/```[\s\S]*?```/g, "，代码写在消息里了，").replace(/https?:\/\/\S+/g, "链接");
   const stripped = noEmoji(stripMd(withoutCode).replace(/^\s*(?:[-*•·]|\d+[.)、])\s+/gm, ""));
   const collapsed = oneLine(stripped);
   if (!collapsed) return [];
@@ -172,6 +184,29 @@ const EVENT_ASSISTANT_MAX_CHARS = 64_000;
 const WAKE_TOOLS = new Set(["read_agent"]);
 const WAKE_ROUNDS = 3;
 const WAKE_CONCURRENCY = 2;
+/** Tools available during user-authorized autonomous supervision (excludes `close_agent` and admin toggles). */
+const SUPERVISION_TOOLS = new Set([
+  "list_agents",
+  "list_devices",
+  "read_agent",
+  "get_agent_images",
+  "send_to_agent",
+  "press_keys",
+  "list_launchers",
+  "create_agent",
+  "interrupt_agent",
+  "list_spaces",
+  "list_sessions",
+  "read_session",
+  "resume_session",
+  "set_reminder",
+  "stop_supervision",
+]);
+const SUPERVISION_PROACTIVE_TOOLS = new Set(["send_to_agent", "press_keys", "interrupt_agent", "create_agent", "resume_session"]);
+const SUPERVISION_ROUNDS = 6;
+const SUPERVISION_DEFAULT_CHECK_MIN = 5;
+const SUPERVISION_DEFAULT_HOURS = 12;
+const SUPERVISION_DEFAULT_MAX_TURNS = 24;
 const TOUCH_WINDOW_MS = 2 * 60 * 60_000;
 const WAKE_READ_CONV_CHARS = 14_000;
 const WAKE_READ_TERM_CHARS = 8_000;
@@ -194,6 +229,8 @@ export class Assistant {
   private opts: AssistantOptions;
   private items: AssistantItem[];
   private reminders: Reminder[];
+  private supervisions: Supervision[] = [];
+  private supervisionRunning = new Set<string>();
   private chain: Promise<unknown> = Promise.resolve();
   private busy = false;
   private queued = false;
@@ -207,6 +244,8 @@ export class Assistant {
   private touched = new Map<string, number>();
   /** Why an agent is stopped, in the assistant's own sentence; gone once it works again. */
   private reasons = new Map<string, string>();
+  /** Latest progress stage label for a stopped/blocked agent, gone once it works again. */
+  private stages = new Map<string, string>();
   private lastFallbackNoticeAt = new Map<string, number>();
   /** Agents that stopped and passed the thresholds, waiting to be looked at (possibly together). */
   private stops: Stop[] = [];
@@ -217,9 +256,10 @@ export class Assistant {
   private boardSig = "";
   private timers = new Set<NodeJS.Timeout>();
   private reminderTimer: NodeJS.Timeout;
+  private supervisionTimer: NodeJS.Timeout;
   private sinks = new Set<NoticeSink>();
   private voices = new Set<VoiceSink>();
-  private activeChatSpeech: { utteranceId: string; itemId: string; hostId: string; reqId?: string; ac: AbortController } | null = null;
+  private activeChatSpeech: { utteranceId: string; itemId: string; hostId: string; reqIds: Set<string>; ac: AbortController } | null = null;
   private closed = false;
   readonly memory: MemoryService;
 
@@ -231,6 +271,7 @@ export class Assistant {
     this.memory = new MemoryService(this.store, () => this.now());
     this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
     this.reminders = this.store.listReminders<Reminder>();
+    this.supervisions = this.store.listSupervisions<Supervision>();
     // An action left pending across a restart is no longer what the person saw;
     // recent completed sends/keys still count as touched so wake fallbacks are not lost across restarts.
     const now = this.now();
@@ -249,12 +290,14 @@ export class Assistant {
       }
     }
     this.reminderTimer = setInterval(() => this.tickReminders(), opts.reminderTickMs ?? 15_000);
+    this.supervisionTimer = setInterval(() => this.tickSupervisions(), opts.supervisionTickMs ?? opts.reminderTickMs ?? 15_000);
   }
 
   close(): void {
     this.closed = true;
     this.stopChatSpeech(false);
     clearInterval(this.reminderTimer);
+    clearInterval(this.supervisionTimer);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
   }
@@ -275,6 +318,7 @@ export class Assistant {
       voice: !!this.opts.voice,
       model: this.opts.model,
       reminders: [...this.reminders].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)),
+      supervisions: [...this.supervisions].sort((a, b) => a.createdAt - b.createdAt),
       settings: this.settings(),
     };
   }
@@ -571,7 +615,12 @@ export class Assistant {
     try {
       const run = await this.run(this.messagesFromThread(), {
         occasion: "text",
-        onDraft: (text, steps) => this.put({ id: draftId, ts: this.now(), role: "assistant", text, steps, via: "text" }),
+        onDraft: (text, steps) => {
+          const cleanDraft = stripPartialMoodPrefix(text);
+          if (cleanDraft || steps.length) {
+            this.put({ id: draftId, ts: this.now(), role: "assistant", text: cleanDraft, steps, via: "text" });
+          }
+        },
       });
       const cleanAsked = asked.trim();
       if (
@@ -586,10 +635,21 @@ export class Assistant {
           this.setReplyMode("text", "assistant");
         }
       }
-      const said = filterTalk(run.text) || "这句我没接住，你再说一遍？";
+      const { mood: taggedMood, text: cleanRunText } = extractVoiceMood(run.text);
+      const said = filterTalk(cleanRunText) || "这句我没接住，你再说一遍？";
+      const mood = taggedMood ?? inferVoiceMood(said);
       const willSpeak = this.replyMode() === "voice" && this.voices.size === 0 && !!this.findVoiceHost();
-      this.put({ id: draftId, ts: this.now(), role: "assistant", text: said, steps: run.steps, via: "text", ...(willSpeak ? { spoken: true } : {}) });
-      if (willSpeak) this.speakItem(draftId, said);
+      this.put({
+        id: draftId,
+        ts: this.now(),
+        role: "assistant",
+        text: said,
+        steps: run.steps,
+        ...(run.images.length ? { images: run.images } : {}),
+        via: "text",
+        ...(willSpeak ? { spoken: true } : {}),
+      });
+      if (willSpeak) this.speakItem(draftId, said, mood);
       this.event({
         kind: "assistant.turn",
         msg: `text from ${who} ${Date.now() - t0}ms: "${clip(oneLine(asked), 120)}" -> "${clip(oneLine(said), 120)}"`,
@@ -619,7 +679,10 @@ export class Assistant {
     if (active) {
       active.ac.abort();
       this.host.toViewers({ type: "assistant_speech", itemId: active.itemId, utteranceId: active.utteranceId, phase: "stop" });
-      void this.callVoiceHost(active.hostId, "voice.cancel", active.reqId ? { requestId: active.reqId } : {}, 5_000).catch(() => {});
+      const ids = active.reqIds.size ? [...active.reqIds] : [undefined];
+      for (const reqId of ids) {
+        void this.callVoiceHost(active.hostId, "voice.cancel", reqId ? { requestId: reqId } : {}, 5_000).catch(() => {});
+      }
     }
     if (release && this.voices.size === 0) {
       const hostId = active?.hostId ?? this.findVoiceHost()?.id;
@@ -630,47 +693,58 @@ export class Assistant {
   }
 
   /** Streams local Aemeath TTS for an assistant or notice item over /v1/ws. */
-  speakItem(itemId: string, rawText?: string): { utteranceId: string } | null {
+  speakItem(itemId: string, rawText?: string, explicitMood?: VoiceMood): { utteranceId: string } | null {
     if (this.closed || this.voices.size > 0) return null;
     const sourceText = typeof rawText === "string" ? rawText : (this.items.find((x) => x.id === itemId)?.text ?? "");
-    const sentences = chatSpeechSentences(sourceText);
+    const { mood: parsedMood, text: cleanSource } = extractVoiceMood(sourceText);
+    const sentences = chatSpeechSentences(cleanSource);
     if (!sentences.length) return null;
     const host = this.findVoiceHost();
     if (!host) return null;
 
+    const mood = explicitMood ?? parsedMood ?? inferVoiceMood(cleanSource);
     this.stopChatSpeech(false);
     const utteranceId = newId("sp");
     const ac = new AbortController();
-    const cur: { utteranceId: string; itemId: string; hostId: string; reqId?: string; ac: AbortController } = {
+    const reqIds = new Set<string>();
+    const cur: { utteranceId: string; itemId: string; hostId: string; reqIds: Set<string>; ac: AbortController } = {
       utteranceId,
       itemId,
       hostId: host.id,
+      reqIds,
       ac,
     };
     this.activeChatSpeech = cur;
     this.host.toViewers({ type: "assistant_speech", itemId, utteranceId, phase: "start", sampleRate: 48_000 });
 
+    const isAborted = () =>
+      this.closed || cur.ac.signal.aborted || this.activeChatSpeech?.utteranceId !== utteranceId || this.voices.size > 0;
+
     void (async () => {
       try {
-        for (const sentence of sentences) {
-          if (this.closed || cur.ac.signal.aborted || this.activeChatSpeech?.utteranceId !== utteranceId || this.voices.size > 0) {
-            return;
-          }
-          const reqId = randomUUID().toLowerCase();
-          cur.reqId = reqId;
-          const res = await this.callVoiceHost(host.id, "voice.synthesize", { requestId: reqId, text: sentence }, 90_000);
-          if (this.closed || cur.ac.signal.aborted || this.activeChatSpeech?.utteranceId !== utteranceId || res.cancelled || this.voices.size > 0) {
-            return;
-          }
-          const sampleRate = res.sampleRate || 48_000;
-          for (const pcmBase64 of res.chunksBase64) {
-            if (this.closed || cur.ac.signal.aborted || this.activeChatSpeech?.utteranceId !== utteranceId || this.voices.size > 0) {
-              return;
+        const completed = await streamPrefetchedClauses({
+          clauses: sentences,
+          isAborted,
+          onStartReq: (reqId) => {
+            reqIds.add(reqId);
+          },
+          onFinishReq: (reqId) => {
+            reqIds.delete(reqId);
+          },
+          synthesize: (sentence, reqId) => {
+            const spoken = normalizeSpokenForTts(sentence) || sentence;
+            return this.callVoiceHost(host.id, "voice.synthesize", { requestId: reqId, text: spoken, mood }, 90_000);
+          },
+          onClause: (_sentence, res) => {
+            const sampleRate = res.sampleRate || 48_000;
+            for (const pcmBase64 of res.chunksBase64) {
+              if (isAborted()) return false;
+              this.host.toViewers({ type: "assistant_speech", itemId, utteranceId, phase: "chunk", sampleRate, pcmBase64 });
             }
-            this.host.toViewers({ type: "assistant_speech", itemId, utteranceId, phase: "chunk", sampleRate, pcmBase64 });
-          }
-        }
-        if (this.activeChatSpeech?.utteranceId === utteranceId && !cur.ac.signal.aborted) {
+            return true;
+          },
+        });
+        if (completed && this.activeChatSpeech?.utteranceId === utteranceId && !cur.ac.signal.aborted) {
           this.activeChatSpeech = null;
           this.host.toViewers({ type: "assistant_speech", itemId, utteranceId, phase: "done" });
         }
@@ -739,13 +813,14 @@ export class Assistant {
   /** Answers one transcribed utterance in a local voice call and returns the clean spoken line. */
   async speakTurn(
     userText: string,
-    opts: { turnId?: string; signal: AbortSignal; onStep?: (step: string) => void; deferRecord?: boolean },
+    opts: { turnId?: string; signal: AbortSignal; onStep?: (step: string) => void; deferRecord?: boolean; onMood?: (mood: VoiceMood) => void },
   ): Promise<string> {
     const cleanIn = userText.trim();
     if (!cleanIn) return "";
     this.voiceLine("user", cleanIn, opts.turnId);
     if (!this.llm) {
       const msg = "我现在只能陪你聊，后台模型还没配好。";
+      opts.onMood?.("soft");
       if (!opts.deferRecord) this.voiceLine("assistant", msg, opts.turnId);
       return msg;
     }
@@ -772,8 +847,10 @@ export class Assistant {
           onDraft: (_text, steps) => emitSteps(steps),
         });
         emitSteps(run.steps);
-        const script = splitScript(run.text || "好了。");
+        const { mood: taggedMood, text: cleanRunText } = extractVoiceMood(run.text || "好了。");
+        const script = splitScript(cleanRunText || "好了。");
         const cleanOut = stripMd(noEmoji(filterTalk(script.say))).trim() || "好了。";
+        opts.onMood?.(taggedMood ?? inferVoiceMood(cleanOut));
         if (!opts.signal.aborted && !opts.deferRecord) this.voiceLine("assistant", cleanOut, opts.turnId);
         this.event({
           kind: "assistant.turn",
@@ -848,14 +925,16 @@ export class Assistant {
       occasion: Occasion;
       signal?: AbortSignal;
       onDraft?: (text: string, steps: string[]) => void;
-      /** Only these tools exist for this run (a wake-up only reads). */
+      /** Only these tools exist for this run (a wake-up only reads; supervision allows autonomous actions). */
       allow?: Set<string>;
       maxRounds?: number;
+      autonomous?: boolean;
     },
-  ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[] }> {
+  ): Promise<{ text: string; steps: string[]; tools: string[]; guard: string[]; images: ArtworkImage[] }> {
     const steps: string[] = [];
     const used: string[] = [];
-    const turn: Turn = { occasion: opts.occasion, facts: newFacts() };
+    const turn: Turn = { occasion: opts.occasion, facts: newFacts(), autonomous: opts.autonomous };
+    const isWake = opts.occasion === "woken" || opts.occasion === "supervise";
     const prof = this.profile();
     const ledgerOn = !opts.allow && !!this.host.ledger?.isEnabled();
     const memoryOn = !opts.allow;
@@ -894,7 +973,7 @@ export class Assistant {
       if (g.fixed.length) {
         this.event({ kind: "guard", level: "warn", msg: `${opts.occasion}: replaced a claim (${g.fixed.join(",")}) that the tools did not back: "${clip(oneLine(raw), 160)}" -> "${clip(oneLine(g.text), 80)}"` });
       }
-      return { text: g.text, steps, tools: used, guard: g.fixed };
+      return { text: g.text, steps, tools: used, guard: g.fixed, images: turn.facts.images };
     };
     let text = "";
     for (let round = 0; round < rounds; round++) {
@@ -904,7 +983,7 @@ export class Assistant {
         system,
         messages: runMessages,
         tools,
-        maxTokens: opts.occasion === "text" ? 6000 : opts.occasion === "woken" ? 4000 : 1600,
+        maxTokens: opts.occasion === "text" ? 6000 : isWake ? 4000 : 1600,
         signal: opts.signal,
         onText: (d) => {
           live += d;
@@ -927,7 +1006,7 @@ export class Assistant {
         if (used.length > 0 && !opts.signal?.aborted) {
           runMessages.push({ role: "user", content: "工具已经执行完，请不要再调用工具，直接用自然的话把刚才处理的结果回复给我。" });
           try {
-            const summary = await this.llm!({ system, messages: runMessages, tools: [], maxTokens: opts.occasion === "woken" ? 4000 : 1600, signal: opts.signal });
+            const summary = await this.llm!({ system, messages: runMessages, tools: [], maxTokens: isWake ? 4000 : 1600, signal: opts.signal });
             const summaryText = summary.content
               .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
               .map((b) => b.text)
@@ -972,13 +1051,12 @@ export class Assistant {
     }
     // Exhausted tool budget without emitting text: force one tool-free summary/decision turn.
     if (!opts.signal?.aborted && used.length > 0) {
-      const prompt =
-        opts.occasion === "woken"
-          ? "不要再调用工具，直接按格式给出最终判断（如果只是日常小步停顿、不用打扰，回：不用说）。"
-          : "工具轮次已到上限，不要再调用工具，直接用自然的话把你目前查到的关键进展和结论告诉我。";
+      const prompt = isWake
+        ? "不要再调用工具，直接按格式给出最终判断（如果只是日常小步停顿、不用打扰，回：不用说）。"
+        : "工具轮次已到上限，不要再调用工具，直接用自然的话把你目前查到的关键进展和结论告诉我。";
       runMessages.push({ role: "user", content: prompt });
       try {
-        const res = await this.llm!({ system, messages: runMessages, tools: [], maxTokens: opts.occasion === "woken" ? 4000 : 1600, signal: opts.signal });
+        const res = await this.llm!({ system, messages: runMessages, tools: [], maxTokens: isWake ? 4000 : 1600, signal: opts.signal });
         const finalRaw = res.content
           .filter((b): b is Extract<ContentBlock, { type: "text" }> => b.type === "text")
           .map((b) => b.text)
@@ -997,9 +1075,9 @@ export class Assistant {
     };
   }
 
-  /** Whether actions in this run happen at once: always in a call, and in chats unless the person wants to be asked. */
+  /** Whether actions in this run happen at once: always in a call or autonomous supervision, and in chats unless the person wants to be asked. */
   private direct(turn: Turn): boolean {
-    return turn.occasion === "call" || this.confirmMode() === "never";
+    return turn.occasion === "call" || turn.autonomous === true || this.confirmMode() === "never";
   }
 
   // -------------------------------------------------------------------------
@@ -1263,7 +1341,7 @@ export class Assistant {
           const page = paginateText(text, {
             offset: input.offset,
             maxChars: input.max_chars,
-            defaultPageSize: turn.occasion === "woken" ? WAKE_READ_TERM_CHARS : 10_000,
+            defaultPageSize: turn.occasion === "woken" || turn.occasion === "supervise" ? WAKE_READ_TERM_CHARS : 10_000,
           });
           return { out: `${this.agentLine(a)}\n终端最后 ${lines} 行${page.note ? ` ${page.note}` : ""}：\n${page.body}`, step: `看了「${titleOf(a)}」的终端` };
         }
@@ -1285,9 +1363,44 @@ export class Assistant {
         const page = paginateText(renderEvents(r.events), {
           offset: input.offset,
           maxChars: input.max_chars,
-          defaultPageSize: turn.occasion === "woken" ? WAKE_READ_CONV_CHARS : READ_PAGE_DEFAULT_CHARS,
+          defaultPageSize: turn.occasion === "woken" || turn.occasion === "supervise" ? WAKE_READ_CONV_CHARS : READ_PAGE_DEFAULT_CHARS,
         });
         return { out: `${this.agentLine(a)}\n最近的对话${page.note ? ` ${page.note}` : ""}：\n${page.body}${extra.length ? `\n${extra.join("\n")}` : ""}`, step: `读了「${titleOf(a)}」的对话` };
+      }
+      case "get_agent_images": {
+        const a = this.resolveAgent(input.agent);
+        const explicit = Array.isArray(input.paths)
+          ? input.paths.filter((p): p is string => typeof p === "string" && !!p.trim()).slice(0, MEDIA_LIMITS.files)
+          : [];
+        let candidates = explicit;
+        if (!candidates.length) {
+          const events = await this.recentEvents(a, 40);
+          const lastUserIdx = events.findLastIndex((e) => e.kind === "user_message" && !e.synthetic);
+          const turnEvents = lastUserIdx >= 0 ? events.slice(lastUserIdx) : events;
+          candidates = collectTurnImageCandidates(turnEvents, events);
+        }
+        if (!candidates.length) {
+          return { out: `在「${this.handleOf(a)}」最近的对话里没找到图片路径。如果知道具体文件名或路径，可以指定 paths 再试。`, step: `没找到「${titleOf(a)}」的图片` };
+        }
+        const { images, errors } = await this.fetchAgentImages(a, candidates);
+        if (images.length) {
+          const seenIds = new Set(turn.facts.images.map((x) => x.id));
+          for (const img of images) {
+            if (!seenIds.has(img.id) && turn.facts.images.length < MEDIA_LIMITS.files) {
+              seenIds.add(img.id);
+              turn.facts.images.push(img);
+            }
+          }
+          const summary = images.map((im) => `${im.name}（${Math.max(1, Math.round(im.bytes / 1024))} KB）`).join("、");
+          return {
+            out: `已从电脑取回 ${images.length} 张图片：${summary}。这些图片会自动显示在你的回复气泡下方，不用重复粘贴本地路径。${errors.length && explicit.length ? `\n未取回：${errors.join("；")}` : ""}`,
+            step: `取回了 ${images.length} 张图`,
+          };
+        }
+        return {
+          out: `尝试拉取了 ${candidates.length} 个图片路径但没成功：${errors.join("；") || "文件不存在或不在允许目录内"}`,
+          step: `没取到「${titleOf(a)}」的图片`,
+        };
       }
       case "list_launchers": {
         // No computer named: every computer that is on, one block each ("能建哪些", "各台电脑上有什么 agent").
@@ -1626,6 +1739,75 @@ export class Assistant {
         const ok = typeof input.id === "string" && this.cancelReminder(input.id);
         return { out: ok ? "取消了" : "没有这个提醒", step: ok ? "取消了一个提醒" : undefined };
       }
+      case "start_supervision": {
+        const goal = typeof input.goal === "string" ? noEmoji(input.goal).trim().slice(0, 1200) : "";
+        if (!goal) throw new Error("监管目标不能是空的");
+        let agentKey: string | undefined;
+        let scope = typeof input.scope === "string" && input.scope.trim() ? noEmoji(input.scope).trim().slice(0, 120) : undefined;
+        let readOnlyNote = "";
+        if (typeof input.agent === "string" && input.agent.trim()) {
+          const a = this.resolveAgent(input.agent);
+          agentKey = a.key;
+          scope = this.handleOf(a);
+          if (a.canSend === false) {
+            readOnlyNote = `\n注意：「${scope}」当前为只读模式（${a.readOnlyReason ?? "不能直接往里发消息"}），我会持续检查和提醒，但遇到必须改发消息时只能通知你处理。`;
+          }
+        }
+        const clampNum = (v: unknown, min: number, max: number, def: number) => {
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, n)) : def;
+        };
+        const checkMin = clampNum(input.check_minutes, 1, 60, SUPERVISION_DEFAULT_CHECK_MIN);
+        const hours = clampNum(input.hours, 0.05, 48, SUPERVISION_DEFAULT_HOURS);
+        const maxTurns = Math.round(clampNum(input.max_turns, 1, 100, SUPERVISION_DEFAULT_MAX_TURNS));
+        const now = this.now();
+        const sup: Supervision = {
+          id: newId("sup").slice(0, 12),
+          goal,
+          ...(agentKey ? { agent: agentKey } : {}),
+          ...(scope ? { scope } : {}),
+          createdAt: now,
+          expiresAt: now + Math.round(hours * 3_600_000),
+          checkEveryMs: Math.round(checkMin * 60_000),
+          turns: 0,
+          maxTurns,
+        };
+        this.addSupervision(sup);
+        const targetLabel = scope || (agentKey ? this.handleByKey(agentKey) : "全部相关任务");
+        return {
+          out: `已开启自主监管（${sup.id}），范围：${targetLabel}；每隔 ${Math.round(checkMin)} 分钟巡检一次，有效期至 ${zoneName()} ${fmtTime(sup.expiresAt)}，最多自主干预 ${maxTurns} 轮（已排除 close_agent）。${readOnlyNote}`,
+          step: `开启了自主监管：${targetLabel}`,
+        };
+      }
+      case "list_supervisions": {
+        const now = this.now();
+        const list = this.supervisions.filter((s) => s.expiresAt > now);
+        if (!list.length) return { out: "当前没有进行中的自主监管任务。", step: "看了托管列表" };
+        const out = list
+          .map((s) => {
+            const target = s.agent ? this.handleByKey(s.agent) : s.scope || "全部相关任务";
+            const last = s.lastSummary ? ` | 最近：${s.lastSummary}` : "";
+            return `${s.id} | ${target} | 每 ${Math.max(1, Math.round(s.checkEveryMs / 60_000))} 分钟检查 | 轮次 ${s.turns}/${s.maxTurns} | 截止 ${fmtTime(s.expiresAt)} | 目标：${clip(oneLine(s.goal), 100)}${last}`;
+          })
+          .join("\n");
+        return { out, step: `看了 ${list.length} 条托管任务` };
+      }
+      case "stop_supervision": {
+        let removed = 0;
+        if (typeof input.id === "string" && input.id.trim()) {
+          if (this.stopSupervision(input.id.trim())) removed++;
+        } else if (typeof input.agent === "string" && input.agent.trim()) {
+          const a = this.resolveAgent(input.agent);
+          for (const s of [...this.supervisions]) {
+            if (s.agent === a.key && this.stopSupervision(s.id)) removed++;
+          }
+        } else if (this.supervisions.length === 1) {
+          if (this.stopSupervision(this.supervisions[0]!.id)) removed++;
+        } else {
+          throw new Error("请指定要停止的托管 id 或 agent");
+        }
+        return { out: removed ? `已停止 ${removed} 条自主监管任务。` : "没有找到对应的自主监管任务。", step: removed ? "停止了自主监管" : undefined };
+      }
       default:
         if (MEMORY_TOOL_NAMES.has(name)) {
           const res = runMemoryTool(this.memory, name, input);
@@ -1638,6 +1820,33 @@ export class Assistant {
         }
         throw new Error(`没有 ${name} 这个工具`);
     }
+  }
+
+  private addSupervision(s: Supervision): void {
+    const existing = this.supervisions.findIndex(
+      (x) => (s.agent ? x.agent === s.agent : !x.agent && (x.scope ?? "") === (s.scope ?? "")),
+    );
+    if (existing >= 0) {
+      this.store.deleteSupervision(this.supervisions[existing]!.id);
+      this.supervisions.splice(existing, 1);
+    }
+    this.supervisions.push(s);
+    this.store.putSupervision(s.id, s);
+    this.host.toViewers({ type: "assistant_reset" });
+    this.event({
+      kind: "supervision",
+      msg: `started: ${s.id} scope=${s.scope ?? (s.agent ? this.handleByKey(s.agent) : "all")} every=${Math.round(s.checkEveryMs / 60_000)}m maxTurns=${s.maxTurns} goal=${clip(oneLine(s.goal), 120)}`,
+    });
+  }
+
+  stopSupervision(id: string): boolean {
+    const idx = this.supervisions.findIndex((s) => s.id === id);
+    if (idx < 0) return false;
+    const [removed] = this.supervisions.splice(idx, 1);
+    this.store.deleteSupervision(id);
+    this.host.toViewers({ type: "assistant_reset" });
+    this.event({ kind: "supervision", msg: `stopped: ${id} (${removed?.scope ?? (removed?.agent ? this.handleByKey(removed.agent) : "all")})` });
+    return true;
   }
 
   private addReminder(r: Reminder): void {
@@ -1907,7 +2116,10 @@ export class Assistant {
       this.seen.set(a.key, eff);
       if (prev !== eff) {
         // The sentence about why it stopped is only true while it stays stopped that way.
-        if (eff === "working" || prev === "blocked") this.reasons.delete(a.key);
+        if (eff === "working" || prev === "blocked") {
+          this.reasons.delete(a.key);
+          this.stages.delete(a.key);
+        }
         if (eff === "working") {
           this.workingSince.set(a.key, first || prev === undefined ? (a.statusSince ?? t) : t);
           // A fresh turn clears the previous turn's done-cooldown so rapid back-to-back tasks still notify.
@@ -1940,6 +2152,7 @@ export class Assistant {
 
   /** Reason a finished turn does not need a wake-up; null means worth looking at. */
   private ignoreStopReason(a: Agent, t: number, ranMs: number): string | null {
+    if (this.supervisionsFor(a, t).length) return null;
     if (this.watchers(a.key, "finished").length) return null;
     const touched = this.touched.get(a.key);
     if (touched !== undefined && t - touched < TOUCH_WINDOW_MS) return null;
@@ -1983,7 +2196,14 @@ export class Assistant {
     if (this.closed) return;
     const a = this.agentByKey(key);
     if (!a || a.status !== "blocked") return;
+    const sups = this.supervisionsFor(a);
     const watching = this.watchers(key, "blocked");
+    if (sups.length) {
+      for (const r of watching) this.cancelReminder(r.id);
+      const material = await this.blockedMaterial(a, this.handleOf(a), watching);
+      await this.runSupervision(sups[0]!, "blocked", a, material ?? undefined);
+      return;
+    }
     if (!watching.length && !this.gapPassed(key, "blocked")) return;
     for (const r of watching) this.cancelReminder(r.id);
     const handle = this.handleOf(a);
@@ -1992,10 +2212,29 @@ export class Assistant {
     // Approved at the desk while the assistant was looking: nothing left to tell.
     if (!watching.length && this.agentByKey(key)?.status !== "blocked") return;
     // Being asked for is always worth telling: "不用说" is not accepted here.
-    const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
+    const told = looked && looked.verdict !== "skip" && looked.say ? { ...looked, verdict: looked.verdict as NoticeVerdict } : null;
     const say = told?.say ?? `${handle}在等你。`;
-    if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
-    await this.emit({ kind: watching.length ? "reminder" : "blocked", title: `${handle} · 等你`, body: say, verdict: "decide", details: told?.details || undefined, agent: key });
+    const blockedVerdict: NoticeVerdict = told && told.verdict !== "ok" ? told.verdict : "decide";
+    const meta = VERDICT_META[blockedVerdict];
+    const baseHighlights: NoticeHighlight[] = [
+      { label: "等待", value: span(this.now() - (a.statusSince ?? this.now())), tone: "warn" },
+      { label: "电脑", value: this.deviceName(a.deviceId), tone: "info" },
+    ];
+    const highlights = mergeHighlights(told?.highlights ?? [], baseHighlights);
+    if (this.agentByKey(key)?.status === "blocked") {
+      this.reasons.set(key, say);
+      this.stages.set(key, meta.stage);
+    }
+    await this.emit({
+      kind: watching.length ? "reminder" : "blocked",
+      title: `${handle} · ${meta.title}`,
+      body: say,
+      verdict: blockedVerdict,
+      stage: meta.stage,
+      ...(highlights.length ? { highlights } : {}),
+      details: told?.details || undefined,
+      agent: key,
+    });
   }
 
   /** A turn ended and stayed ended: look at it alone, or together with the others that stopped with it. */
@@ -2005,13 +2244,14 @@ export class Assistant {
       this.stops = this.stops.filter((s) => s !== stop);
     };
     const a = this.agentByKey(stop.key);
+    const sups = a ? this.supervisionsFor(a) : [];
     const watching = this.watchers(stop.key, "finished");
     const touchedAt = a ? this.touched.get(a.key) : undefined;
     const recentlyTouched = touchedAt !== undefined && this.now() - touchedAt < TOUCH_WINDOW_MS;
     // `done` that became `idle` within the delay was opened on the desktop, unless explicitly watched or mobile-touched;
     // working or blocked again is not a stop.
     const curEff = a ? effectiveAgentStatus(a) : undefined;
-    const allowIdle = stop.desk || watching.length > 0 || recentlyTouched;
+    const allowIdle = stop.desk || watching.length > 0 || recentlyTouched || sups.length > 0;
     const still = !!a && !a.isShell && (allowIdle ? curEff === "idle" || curEff === "done" : curEff === "done");
     if (!a || !still) {
       this.event({
@@ -2038,9 +2278,13 @@ export class Assistant {
       this.later(this.opts.subagentPollMs ?? 15_000, () => this.onStopped(stop));
       return;
     }
-    if (!watching.length && !recentlyTouched) {
+    if (!watching.length && !recentlyTouched && !sups.length) {
       const window = this.opts.batchWindowMs ?? 10_000;
-      const group = this.stops.filter((s) => Math.abs(s.at - stop.at) <= window && !this.watchers(s.key, "finished").length && this.stillStopped(s.key));
+      const group = this.stops.filter((s) => {
+        if (Math.abs(s.at - stop.at) > window || this.watchers(s.key, "finished").length || !this.stillStopped(s.key)) return false;
+        const sa = this.agentByKey(s.key);
+        return !sa || !this.supervisionsFor(sa).length;
+      });
       if (group.length >= (this.opts.batchSize ?? 4)) {
         // Many at once usually share one cause (quota, network, the computer slept): one look, one notice.
         this.stops = this.stops.filter((s) => !group.includes(s));
@@ -2062,8 +2306,12 @@ export class Assistant {
     for (const r of watching) this.cancelReminder(r.id);
     const handle = this.handleOf(a);
     const mustReport = watching.length > 0 || recentlyTouched;
-    const material = await this.finishedMaterial(a, handle, stop.ranMs, watching, mustReport);
-    const looked = material ? await this.look(material, true, this.opts.wakeTimeoutMs ?? 45_000) : null;
+    const mat = await this.finishedMaterial(a, handle, stop.ranMs, watching, mustReport || sups.length > 0);
+    if (sups.length) {
+      await this.runSupervision(sups[0]!, "stopped", a, mat?.material, mat ?? undefined);
+      return;
+    }
+    const looked = mat ? await this.look(mat.material, true, this.opts.wakeTimeoutMs ?? 45_000) : null;
     if (looked?.verdict === "skip" && !mustReport) {
       this.event({ kind: "wake", msg: `looked at ${this.handleOf(a)}: nothing to tell`, device: a.deviceId, data: { agent: stop.key, ranMs: stop.ranMs } });
       return;
@@ -2082,11 +2330,11 @@ export class Assistant {
       const longTerminal = a.source !== "runtime" && stop.ranMs >= (this.opts.deskTurnMs ?? 180_000);
       const lastFallback = this.lastFallbackNoticeAt.get(stop.key);
       const cooledDown = lastFallback !== undefined && this.now() - lastFallback < 15 * 60_000;
-      if (!material || (!recentlyTouched && !longTerminal) || cooledDown) {
+      if (!mat || (!recentlyTouched && !longTerminal) || cooledDown) {
         this.event({
           kind: "wake",
           level: "warn",
-          msg: `suppressed fallback notice for ${handle} (${!material ? "no material" : cooledDown ? "cooldown" : "unwatched short/runtime"})`,
+          msg: `suppressed fallback notice for ${handle} (${!mat ? "no material" : cooledDown ? "cooldown" : "unwatched short/runtime"})`,
           data: { agent: stop.key },
         });
         return;
@@ -2107,8 +2355,26 @@ export class Assistant {
         say = `${handle}停了。`;
       }
     }
-    if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
-    await this.emit({ kind: watching.length ? "reminder" : "done", title: `${handle} · ${VERDICT_TITLE[verdict]}`, body: say, verdict, details, agent: stop.key });
+    const meta = VERDICT_META[verdict];
+    const images = mat?.imageCandidates.length ? (await this.fetchAgentImages(a, mat.imageCandidates)).images : [];
+    const baseHighlights = mat?.highlights ? [...mat.highlights] : [];
+    if (images.length) baseHighlights.push({ label: "成图", value: `${images.length} 张`, tone: "ok" });
+    const highlights = mergeHighlights(told?.highlights ?? [], baseHighlights);
+    if (this.stillStopped(stop.key)) {
+      this.reasons.set(stop.key, say);
+      this.stages.set(stop.key, meta.stage);
+    }
+    await this.emit({
+      kind: watching.length ? "reminder" : "done",
+      title: `${handle} · ${meta.title}`,
+      body: say,
+      verdict,
+      stage: meta.stage,
+      ...(highlights.length ? { highlights } : {}),
+      ...(images.length ? { images } : {}),
+      details,
+      agent: stop.key,
+    });
   }
 
   private stillStopped(key: string): boolean {
@@ -2130,9 +2396,25 @@ export class Assistant {
     }
     const looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 45_000) : null;
     const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
+    const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
+    const meta = VERDICT_META[verdict];
     const say = told?.say ?? `${agents.length} 个停了：${handles.slice(0, 3).join("、")}。`;
-    for (const a of agents) if (this.stillStopped(a.key)) this.reasons.set(a.key, say);
-    await this.emit({ kind: "done", title: `${agents.length} 个停了`, body: say, verdict: told ? (told.verdict as NoticeVerdict) : "stopped", details: told?.details || `停下的：${handles.join("、")}` });
+    const highlights = mergeHighlights(told?.highlights ?? [], [{ label: "涉及", value: `${agents.length} 个任务`, tone: verdict === "ok" ? "ok" : "warn" }]);
+    for (const a of agents) {
+      if (this.stillStopped(a.key)) {
+        this.reasons.set(a.key, say);
+        this.stages.set(a.key, meta.stage);
+      }
+    }
+    await this.emit({
+      kind: "done",
+      title: `${agents.length} 个停了`,
+      body: say,
+      verdict,
+      stage: meta.stage,
+      ...(highlights.length ? { highlights } : {}),
+      details: told?.details || `停下的：${handles.join("、")}`,
+    });
   }
 
   /** Hourly and daily ceilings on wake-ups; over them the fixed sentence is used. */
@@ -2208,22 +2490,38 @@ export class Assistant {
   }
 
   /** What the turn was about and how it ended (5.5); null when there is nothing to read. */
-  private async finishedMaterial(a: Agent, handle: string, ranMs: number, watching: Reminder[], mustReport = false): Promise<string | null> {
+  private async finishedMaterial(
+    a: Agent,
+    handle: string,
+    ranMs: number,
+    watching: Reminder[],
+    mustReport = false,
+  ): Promise<{ material: string; highlights: NoticeHighlight[]; imageCandidates: string[] } | null> {
     const events = await this.recentEvents(a, 40);
-    const asked = events.filter((e) => e.kind === "user_message" && !e.synthetic).pop();
+    const lastUserIdx = events.findLastIndex((e) => e.kind === "user_message" && !e.synthetic);
+    const turnEvents = lastUserIdx >= 0 ? events.slice(lastUserIdx) : events;
+    const asked = lastUserIdx >= 0 ? events[lastUserIdx] : undefined;
     const said = [...events].reverse().find((e) => e.kind === "assistant_message" && e.text.trim());
     const failed = new Set(events.flatMap((e) => (e.kind === "tool_result" && e.is_error ? [e.call_id] : [])));
-    const resultsByCall = new Map<string, string>();
+    const resultsByCall = new Map<string, { output: string; isError: boolean }>();
     for (const e of events) {
-      if (e.kind === "tool_result" && e.call_id && typeof e.output === "string" && e.output.trim()) {
-        resultsByCall.set(e.call_id, e.output.trim());
+      if (e.kind === "tool_result" && e.call_id) {
+        resultsByCall.set(e.call_id, {
+          output: typeof e.output === "string" ? e.output.trim() : "",
+          isError: !!e.is_error,
+        });
       }
     }
+    const turnCalls = turnEvents.flatMap((e) => (e.kind === "tool_call" ? [e] : []));
+    const editedFiles = collectEditedFiles(turnCalls);
+    const checks = collectCommandChecks(turnCalls, resultsByCall);
+    const imageCandidates = collectTurnImageCandidates(turnEvents, events);
+    const errorCount = turnCalls.filter((c) => failed.has(c.call_id)).length;
     const did = events
       .flatMap((e) => (e.kind === "tool_call" ? [e] : []))
       .slice(-8)
       .map((e) => {
-        const resOut = e.call_id ? resultsByCall.get(e.call_id) : undefined;
+        const resOut = e.call_id ? resultsByCall.get(e.call_id)?.output : undefined;
         const statusLine = resOut ? resOut.split("\n").find((l) => /^状态：/.test(l.trim())) : undefined;
         const base = `${failed.has(e.call_id) ? "[出错] " : ""}${e.name}：${clip(oneLine(toolInput(e.input)), 120)}`;
         return statusLine ? `${base}（${clip(statusLine.replace(/^状态：/, "").trim(), 100)}）` : base;
@@ -2232,7 +2530,12 @@ export class Assistant {
     const askedText = asked?.kind === "user_message" ? clip(asked.text.trim(), 600) : undefined;
     const spoken = asked?.kind === "user_message" ? this.relayedFrom(a.key, asked.text) : undefined;
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
-    return wakeFinished({
+    const highlights: NoticeHighlight[] = [{ label: "耗时", value: span(ranMs), tone: "info" }];
+    if (editedFiles.length) highlights.push({ label: "改动", value: `${editedFiles.length} 个文件`, tone: "info" });
+    if (errorCount > 0) highlights.push({ label: "出错", value: `${errorCount} 步`, tone: "error" });
+    if ((a.subagentsWorking ?? 0) > 0) highlights.push({ label: "子任务", value: `${a.subagentsWorking} 个在跑`, tone: "warn" });
+    const stats = turnCalls.length ? `本轮工具 ${turnCalls.length} 步${errorCount ? `（出错 ${errorCount} 步）` : ""}` : undefined;
+    const material = wakeFinished({
       handle,
       harness: HARNESS_NAMES[a.harness] ?? a.harness,
       device: this.deviceName(a.deviceId),
@@ -2241,12 +2544,52 @@ export class Assistant {
       key: a.key,
       reminder: watching.map((r) => r.text).join("\n") || undefined,
       mustReport,
+      stats,
+      files: editedFiles.length ? editedFiles.slice(0, 8).join("、") : undefined,
+      checks: checks.length ? checks.join("\n") : undefined,
+      images: imageCandidates.length ? imageCandidates.join("、") : undefined,
       asked: askedText,
       spoken,
       first,
       said: said?.kind === "assistant_message" ? headTail(said.text.trim(), 4500, 3500) : undefined,
       did: did.join("\n") || undefined,
     });
+    return { material, highlights, imageCandidates };
+  }
+
+  private async fetchAgentImages(a: Agent, paths: string[]): Promise<{ images: ArtworkImage[]; errors: string[] }> {
+    const targets = [...new Set(paths.map((p) => p.trim()).filter(Boolean))].slice(0, MEDIA_LIMITS.files);
+    const settled = await Promise.allSettled(
+      targets.map(async (path) => {
+        const res = await this.host.call(a.deviceId, "media.get", { agent: a.key, path }, 15_000);
+        const raw = Buffer.from(res.data, "base64");
+        const saved = this.store.putMedia({
+          name: res.name,
+          mime: res.mime,
+          data: raw,
+          deviceId: a.deviceId,
+          agentKey: a.key,
+          path,
+        });
+        const item: ArtworkImage = {
+          id: saved.id,
+          name: saved.name,
+          mime: saved.mime,
+          bytes: saved.bytes,
+          deviceId: a.deviceId,
+          agentKey: a.key,
+          path,
+        };
+        return item;
+      }),
+    );
+    const images: ArtworkImage[] = [];
+    const errors: string[] = [];
+    settled.forEach((r, i) => {
+      if (r.status === "fulfilled") images.push(r.value);
+      else errors.push(`${targets[i]}：${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+    });
+    return { images, errors };
   }
 
   /**
@@ -2306,7 +2649,7 @@ export class Assistant {
       !this.activeChatSpeech &&
       this.host.devices().some((d) => d.kind === "viewer" && d.online);
     if (willSpeak) {
-      this.speakItem(itemId, notice.body);
+      this.speakItem(itemId, notice.body, inferVoiceMood(notice.body, { verdict: notice.verdict }));
     }
     this.event({
       kind: "notice",
@@ -2334,6 +2677,200 @@ export class Assistant {
         details: detailParts.length ? detailParts.join("\n") : undefined,
         agent: r.agent,
       });
+    }
+  }
+
+  private matchesSupervision(s: Supervision, a: Agent): boolean {
+    if (a.isShell) return false;
+    if (s.agent) return a.key === s.agent;
+    const raw = s.scope?.trim();
+    if (!raw || /^(全部|所有|all|any|\*)$/i.test(raw)) return true;
+    const needle = raw.toLowerCase();
+    const foldedNeedle = foldName(raw);
+    const fields = [this.handleOf(a), this.deviceName(a.deviceId), a.title, a.name, a.where, a.cwd, a.harness, a.sessionKey]
+      .filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    return fields.some((f) => f.toLowerCase().includes(needle) || (foldedNeedle.length >= 2 && foldName(f).includes(foldedNeedle)));
+  }
+
+  private supervisionsFor(a: Agent, now = this.now()): Supervision[] {
+    return this.supervisions.filter((s) => s.expiresAt > now && s.turns < s.maxTurns && this.matchesSupervision(s, a));
+  }
+
+  private tickSupervisions(): void {
+    if (this.closed) return;
+    const t = this.now();
+    for (const s of [...this.supervisions]) {
+      if (s.expiresAt <= t) {
+        const label = s.agent ? this.handleByKey(s.agent) : s.scope || "全部相关任务";
+        this.stopSupervision(s.id);
+        void this.emit({
+          kind: "reminder",
+          title: `${label} · 托管结束`,
+          body: `「${label}」的自主监管时间到了，已自动结束（共巡检 ${s.turns} 轮）。`,
+          verdict: "stopped",
+          stage: "托管结束",
+          details: `监管目标：${s.goal}${s.lastSummary ? `\n最后状态：${s.lastSummary}` : ""}`,
+          agent: s.agent,
+        });
+        continue;
+      }
+      if (this.supervisionRunning.has(s.id)) continue;
+      if (t - (s.lastCheckedAt ?? s.createdAt) < s.checkEveryMs) continue;
+      if (s.turns >= s.maxTurns) {
+        const label = s.agent ? this.handleByKey(s.agent) : s.scope || "全部相关任务";
+        this.stopSupervision(s.id);
+        void this.emit({
+          kind: "reminder",
+          title: `${label} · 等你拍板`,
+          body: `「${label}」已达到自主监管上限（${s.maxTurns} 轮），为防死循环先停手，请来看一眼。`,
+          verdict: "decide",
+          stage: "等你拍板",
+          details: `监管目标：${s.goal}${s.lastSummary ? `\n最后进展：${s.lastSummary}` : ""}`,
+          agent: s.agent,
+        });
+        continue;
+      }
+      const matched = this.host.agents().filter((a) => this.matchesSupervision(s, a));
+      const focus = matched.length === 1 ? matched[0] : undefined;
+      void this.runSupervision(s, "poll", focus, undefined, undefined, matched);
+    }
+  }
+
+  private async runSupervision(
+    sup: Supervision,
+    trigger: "stopped" | "blocked" | "poll",
+    focusAgent?: Agent,
+    material?: string,
+    finishedMat?: { imageCandidates: string[]; highlights: NoticeHighlight[] },
+    matchedAgents?: Agent[],
+  ): Promise<void> {
+    if (this.closed || !this.llm) return;
+    if (this.supervisionRunning.has(sup.id)) return;
+    const live = this.supervisions.find((x) => x.id === sup.id);
+    if (!live) return;
+    const t = this.now();
+    if (live.expiresAt <= t) return;
+    if (live.turns >= live.maxTurns) {
+      const label = live.agent ? this.handleByKey(live.agent) : live.scope || "全部相关任务";
+      this.stopSupervision(live.id);
+      await this.emit({
+        kind: "reminder",
+        title: `${label} · 等你拍板`,
+        body: `「${label}」已达到自主监管上限（${live.maxTurns} 轮），先停手等你确认。`,
+        verdict: "decide",
+        stage: "等你拍板",
+        agent: live.agent,
+      });
+      return;
+    }
+    if (!this.mayWake()) {
+      live.lastCheckedAt = t;
+      this.store.putSupervision(live.id, live);
+      this.event({ kind: "supervision", level: "warn", msg: `wake-up limit reached, deferring supervision ${live.id}` });
+      return;
+    }
+
+    this.supervisionRunning.add(live.id);
+    live.lastCheckedAt = t;
+    live.turns += 1;
+    this.store.putSupervision(live.id, live);
+    this.host.toViewers({ type: "assistant_reset" });
+
+    if (this.wakesRunning >= WAKE_CONCURRENCY) await new Promise<void>((r) => this.wakeQueue.push(r));
+    this.wakesRunning++;
+    const ac = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutMs = this.opts.supervisionTimeoutMs ?? 60_000;
+    const t0 = Date.now();
+    try {
+      const candidates = matchedAgents ?? this.host.agents().filter((a) => this.matchesSupervision(live, a));
+      const agentsSummary = candidates.length
+        ? candidates
+            .slice(0, 12)
+            .map((a) => `${this.agentLine(a)} | 运行=${a.statusSince ? span(t - a.statusSince) : "未知"}${a.canSend === false ? " | 只读" : ""}`)
+            .join("\n")
+        : "目前没有匹配到在线 agent（如需新建或重开请先确认电脑与会话情况）。";
+      const scopeLabel = focusAgent ? this.handleOf(focusAgent) : live.scope || (live.agent ? this.handleByKey(live.agent) : "全部相关任务");
+      const prompt = wakeSupervision({
+        supervisionId: live.id,
+        trigger,
+        goal: live.goal,
+        scopeLabel,
+        turns: live.turns,
+        maxTurns: live.maxTurns,
+        expiresLabel: `${zoneName()} ${fmtTime(live.expiresAt)}`,
+        lastSummary: live.lastSummary,
+        agentsSummary,
+        material,
+      });
+      const running = this.run([{ role: "user", content: clip(prompt, 12_000) }], {
+        occasion: "supervise",
+        signal: ac.signal,
+        allow: SUPERVISION_TOOLS,
+        maxRounds: SUPERVISION_ROUNDS,
+        autonomous: true,
+      });
+      const late = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          ac.abort();
+          resolve(null);
+        }, timeoutMs);
+      });
+      running.catch(() => undefined);
+      const run = await Promise.race([running, late]);
+      if (!run) {
+        this.event({ kind: "supervision", level: "warn", msg: `supervision ${live.id} timed out after ${timeoutMs}ms` });
+        return;
+      }
+      const acted = run.tools.some((toolName) => SUPERVISION_PROACTIVE_TOOLS.has(toolName));
+      const parsed = run.text.trim() ? parseWake(run.text) : null;
+      const stillActive = this.supervisions.find((x) => x.id === live.id);
+      if (stillActive) {
+        stillActive.lastCheckedAt = this.now();
+        stillActive.lastSummary = clip(
+          oneLine(parsed?.say || (acted ? run.steps.join("、") || "已主动推进一轮" : "观察中，暂不需要干预")),
+          160,
+        );
+        this.store.putSupervision(stillActive.id, stillActive);
+        this.host.toViewers({ type: "assistant_reset" });
+      }
+      if ((!parsed || parsed.verdict === "skip") && !acted) {
+        this.event({ kind: "supervision", level: "debug", msg: `supervision ${live.id} quiet (${Date.now() - t0}ms)` });
+        return;
+      }
+      const verdict: NoticeVerdict = parsed && parsed.verdict !== "skip" ? (parsed.verdict as NoticeVerdict) : acted ? "working" : "stopped";
+      const meta = VERDICT_META[verdict];
+      const say = parsed?.say || (acted ? `「${scopeLabel}」我刚替你推进了一步：${clip(run.steps.join("、") || "已处理", 45)}` : `检查了「${scopeLabel}」。`);
+      const images = finishedMat?.imageCandidates.length && focusAgent ? (await this.fetchAgentImages(focusAgent, finishedMat.imageCandidates)).images : [];
+      const baseHighlights: NoticeHighlight[] = [
+        ...(finishedMat?.highlights ?? []),
+        { label: "托管", value: `${live.turns}/${live.maxTurns}轮`, tone: stillActive ? "info" : "ok" },
+        ...(images.length ? [{ label: "成图", value: `${images.length} 张`, tone: "ok" as const }] : []),
+      ];
+      const highlights = mergeHighlights(parsed?.highlights ?? [], baseHighlights);
+      if (focusAgent && this.stillStopped(focusAgent.key)) {
+        this.reasons.set(focusAgent.key, say);
+        this.stages.set(focusAgent.key, meta.stage);
+      }
+      this.event({ kind: "supervision", msg: `supervision ${live.id} ${trigger} -> verdict=${verdict} acted=${acted} (${Date.now() - t0}ms)` });
+      await this.emit({
+        kind: "reminder",
+        title: `${scopeLabel} · ${meta.title}`,
+        body: say,
+        verdict,
+        stage: meta.stage,
+        ...(highlights.length ? { highlights } : {}),
+        ...(images.length ? { images } : {}),
+        details: parsed?.details || undefined,
+        agent: focusAgent?.key ?? live.agent,
+      });
+    } catch (e) {
+      this.event({ kind: "supervision", level: "error", msg: `supervision ${live.id} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}` });
+    } finally {
+      clearTimeout(timer);
+      this.wakesRunning--;
+      this.wakeQueue.shift()?.();
+      this.supervisionRunning.delete(live.id);
     }
   }
 
@@ -2438,11 +2975,13 @@ export class Assistant {
     const line = (a: Agent, state: string) => {
       const handle = g.handles.get(a.key) ?? titleOf(a);
       const title = titleOf(a);
-      const why = this.reasonOf(a, handle, 40);
+      const stage = this.stages.get(a.key);
+      const why = this.reasonOf(a, handle, 60);
+      const progressNote = stage && why ? `[${stage}] ${why}` : stage ? `[${stage}]` : why;
       const queued = a.queued ? `输入框里排着 ${a.queued} 条没处理` : "";
       const q = this.formatQuota(a.modelQuota);
       const modelInfo = [a.model, q].filter(Boolean).join(" · ");
-      return ["- " + handle, title !== handle ? `标题：${title}` : "", HARNESS_NAMES[a.harness] ?? a.harness, modelInfo, this.deviceName(a.deviceId), state, why, queued, `key=${a.key}`].filter(Boolean).join(" | ");
+      return ["- " + handle, title !== handle ? `标题：${title}` : "", HARNESS_NAMES[a.harness] ?? a.harness, modelInfo, this.deviceName(a.deviceId), state, progressNote, queued, `key=${a.key}`].filter(Boolean).join(" | ");
     };
     const section = (title: string, list: Agent[], max: number, state: (a: Agent) => string) =>
       list.length ? [title, ...list.slice(0, max).map((a) => line(a, state(a))), ...(list.length > max ? [`（另外 ${list.length - max} 个没列出）`] : [])] : [];
@@ -2503,6 +3042,19 @@ const TOOLS: ToolDef[] = [
         lines: { type: "number", description: "终端行数，默认 60" },
         offset: { type: "number", description: "分页读取的起始字符偏移（从 0 开始）；不填默认返回最新一页" },
         max_chars: { type: "number", description: "单页最多返回字符数，默认 20000，最大 28000" },
+      },
+      required: ["agent"],
+    },
+  },
+  {
+    name: "get_agent_images",
+    description:
+      "从 agent 所在的电脑取回修图、出图或截屏生成的成品图片（PNG/JPEG/WebP/GIF），附在回复气泡里给手机和网页端直接预览与保存。不传 paths 时自动从它最近一轮对话与工具产出里提取图片路径。",
+    input_schema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "agent 的 key，或叫法、标题、空间名" },
+        paths: { type: "array", items: { type: "string" }, description: "可选：明确指定要拉取的图片路径（相对工作目录或绝对路径）" },
       },
       required: ["agent"],
     },
@@ -2752,6 +3304,35 @@ const TOOLS: ToolDef[] = [
     description: "取消一个提醒。",
     input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
   },
+  {
+    name: "start_supervision",
+    description:
+      "开启持续自主监管（比如夜间托管、盯着防卡死、自主推进）：系统会在目标停下、卡在确认或到达周期检查间隔时自动叫醒你，让你结合 goal 里的用户原要求自主决定等待、发话推进、按键、重启或完结汇报（排除 close_agent）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "用户的完整监管目标、判断准则、验收标准和注意事项（不要删减关键约束）" },
+        agent: { type: "string", description: "盯着单个指定 agent 时填它的名字/key；盯空间或动态多个任务时留空改用 scope" },
+        scope: { type: "string", description: "项目/空间/电脑名关键词（例如 game、博客平台，或 全部）" },
+        check_minutes: { type: "number", description: "任务持续 working 时每隔几分钟主动看一次，默认 5（1～60）" },
+        hours: { type: "number", description: "最长持续小时数，默认 12（0.05～48）" },
+        max_turns: { type: "number", description: "最多自主巡检/干预轮数上限，默认 24（1～100）" },
+      },
+      required: ["goal"],
+    },
+  },
+  { name: "list_supervisions", description: "列出当前正在进行中的自主监管托管任务。", input_schema: { type: "object", properties: {} } },
+  {
+    name: "stop_supervision",
+    description: "停止并结束一条自主监管任务（任务目标已全部完成或用户要求停止时调用）。",
+    input_schema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "托管 ID" },
+        agent: { type: "string", description: "按被盯 agent 名字/key 停止" },
+      },
+    },
+  },
 ];
 
 /** A turn that ended and passed the first thresholds, waiting for its look. */
@@ -2765,7 +3346,145 @@ interface Stop {
   deferLogged?: boolean;
 }
 
-const VERDICT_TITLE: Record<NoticeVerdict, string> = { ok: "跑完了", decide: "等你", failed: "没跑成", stopped: "停了" };
+const VERDICT_META: Record<NoticeVerdict, { title: string; stage: string }> = {
+  ok: { title: "已跑通", stage: "已跑通" },
+  partial: { title: "部分完成", stage: "部分完成" },
+  review: { title: "待验收", stage: "待验收" },
+  working: { title: "阶段进展", stage: "阶段进展" },
+  decide: { title: "等你拍板", stage: "等你拍板" },
+  failed: { title: "报错卡住", stage: "报错卡住" },
+  quota: { title: "限流停机", stage: "限流停机" },
+  stopped: { title: "中途停下", stage: "中途停下" },
+};
+
+function mergeHighlights(primary: NoticeHighlight[], secondary: NoticeHighlight[]): NoticeHighlight[] {
+  const out: NoticeHighlight[] = [];
+  const seen = new Set<string>();
+  for (const h of [...primary, ...secondary]) {
+    const key = h.label.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(h);
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function isCommandToolName(name: string | undefined): boolean {
+  const t = (name ?? "").toLowerCase();
+  return (
+    t === "run_command" ||
+    t === "exec_command" ||
+    t === "exec" ||
+    t === "bash" ||
+    t === "shell" ||
+    t === "sh" ||
+    t === "terminal" ||
+    t === "powershell" ||
+    t === "run_shell_command" ||
+    t === "ptc" ||
+    t === "code_execution" ||
+    t === "python"
+  );
+}
+
+function collectEditedFiles(calls: Array<Extract<ConvEvent, { kind: "tool_call" }>>): string[] {
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const c of calls) {
+    if (!/edit|write|patch|create_file|replace_file|multi_replace|delete_file/i.test(c.name)) continue;
+    if (!c.input || typeof c.input !== "object") continue;
+    const o = c.input as Record<string, unknown>;
+    const raw = o.file_path ?? o.path ?? o.TargetFile ?? o.AbsolutePath ?? o.target_file;
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const base = raw.trim().split(/[\\/]/).filter(Boolean).pop() ?? raw.trim();
+    if (!seen.has(base)) {
+      seen.add(base);
+      files.push(base);
+    }
+  }
+  return files;
+}
+
+function collectCommandChecks(
+  calls: Array<Extract<ConvEvent, { kind: "tool_call" }>>,
+  resultsByCall: Map<string, { output: string; isError: boolean }>,
+): string[] {
+  const out: string[] = [];
+  for (const c of calls) {
+    const res = resultsByCall.get(c.call_id);
+    if (!isCommandToolName(c.name) && !res?.isError && !/\bCommand exited|\bexit=\d+|\n状态：/i.test(res?.output ?? "")) continue;
+    const cmd = clip(oneLine(toolInput(c.input)), 90);
+    const tailLines = (res?.output ?? "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-2)
+      .join(" / ");
+    const prefix = res?.isError ? "[出错]" : "[已执行]";
+    out.push(`${prefix} ${cmd}${tailLines ? ` -> ${clip(tailLines, 160)}` : ""}`);
+  }
+  return out.slice(-4);
+}
+
+const IMAGE_PATH_MD_RE = /!?\[[^\]]*\]\(([^)\s]+\.(?:png|jpe?g|webp|gif))\)/gi;
+const IMAGE_PATH_WIN_RE = /(?:^|[\s"'`(（])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?)\]]+\.(?:png|jpe?g|webp|gif))/gi;
+const IMAGE_PATH_POSIX_RE = /(?:^|[\s"'`(（])(\/(?!\/)(?:[^\s"'`<>|*?()[\]]+\/)*[^\s"'`<>|*?()[\]]+\.(?:png|jpe?g|webp|gif))/gi;
+const IMAGE_PATH_REL_RE = /(?:^|[\s"'`（(])((?:\.{1,2}[\\/])?(?:[A-Za-z0-9._\-\u4e00-\u9fff]+[\\/])+[A-Za-z0-9._\-\u4e00-\u9fff]+\.(?:png|jpe?g|webp|gif))(?=$|[\s"'`，,。！？!?）)])/gi;
+
+export function extractImagePaths(text: string): string[] {
+  if (!text) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined) => {
+    const clean = (raw ?? "").trim().replace(/^['"`]|['"`]$/g, "");
+    if (!clean || (/^[a-z][a-z0-9+.-]*:\/\//i.test(clean) && !/^file:\/\//i.test(clean))) return;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  for (const m of text.matchAll(IMAGE_PATH_MD_RE)) add(m[1]);
+  for (const m of text.matchAll(IMAGE_PATH_WIN_RE)) add(m[1]);
+  for (const m of text.matchAll(IMAGE_PATH_POSIX_RE)) add(m[1]);
+  for (const m of text.matchAll(IMAGE_PATH_REL_RE)) add(m[1]);
+  return out;
+}
+
+function collectTurnImageCandidates(turnEvents: ConvEvent[], allEvents: ConvEvent[]): string[] {
+  const userPaths = new Set<string>();
+  for (const e of allEvents) {
+    if (e.kind === "user_message") {
+      for (const p of extractImagePaths(e.text)) userPaths.add(p);
+    }
+  }
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const push = (p: string) => {
+    if (!p || userPaths.has(p) || seen.has(p)) return;
+    seen.add(p);
+    ordered.push(p);
+  };
+  // Prefer images explicitly mentioned in the agent's latest assistant messages first.
+  for (let i = turnEvents.length - 1; i >= 0; i--) {
+    const e = turnEvents[i]!;
+    if (e.kind === "assistant_message") {
+      for (const p of extractImagePaths(e.text)) push(p);
+    }
+  }
+  for (let i = turnEvents.length - 1; i >= 0; i--) {
+    const e = turnEvents[i]!;
+    if (e.kind === "tool_result" && typeof e.output === "string") {
+      for (const p of extractImagePaths(e.output)) push(p);
+    } else if (e.kind === "tool_call" && e.input && typeof e.input === "object") {
+      const o = e.input as Record<string, unknown>;
+      for (const k of ["output_path", "output", "TargetFile", "file_path", "path", "AbsolutePath", "command", "cmd"]) {
+        if (typeof o[k] === "string") for (const p of extractImagePaths(o[k] as string)) push(p);
+      }
+    }
+  }
+  return ordered.slice(0, MEDIA_LIMITS.files);
+}
 
 /**
  * A short name for every agent that is not a plain shell (4.4): the name given
@@ -2949,26 +3668,16 @@ function renderEvents(events: ConvEvent[]): string {
         if (e.is_error) {
           out.push(`[它的工具出错${e.name ? `:${e.name}` : ""}] ${clip(rawOut, 3500)}`);
         } else if (rawOut) {
-          const toolName = (e.name ?? "").toLowerCase();
           const isCommandTool =
-            toolName === "run_command" ||
-            toolName === "exec_command" ||
-            toolName === "exec" ||
-            toolName === "bash" ||
-            toolName === "shell" ||
-            toolName === "sh" ||
-            toolName === "terminal" ||
-            toolName === "powershell" ||
-            toolName === "run_shell_command" ||
-            toolName === "ptc" ||
-            toolName === "code_execution" ||
-            toolName === "python" ||
+            isCommandToolName(e.name) ||
             /\n状态：|\n输出：|\bCommand exited with code\b|\bexit=\d+/i.test(rawOut);
           const isPlaceholder = rawOut === `${e.name ?? "tool"}（调用）` || !rawOut.includes("\n");
           if (isCommandTool && !isPlaceholder) {
             out.push(`[工具输出:${e.name || "command"}]\n${clip(rawOut, 4000)}`);
           } else if (isCommandTool && /\bexit=|\bCommand exited|状态：|日志：/i.test(rawOut)) {
             out.push(`[工具输出:${e.name || "command"}] ${clip(rawOut, 4000)}`);
+          } else if (rawOut !== `${e.name ?? "tool"}（调用）`) {
+            out.push(`[工具结果:${e.name || "tool"}] ${clip(oneLine(rawOut), 240)}`);
           }
         }
         break;

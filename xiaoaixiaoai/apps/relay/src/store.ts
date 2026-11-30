@@ -104,6 +104,10 @@ export class Store {
         id TEXT PRIMARY KEY,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS assistant_supervisions (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS assistant_notices (
         id TEXT PRIMARY KEY,
         ts INTEGER NOT NULL,
@@ -182,6 +186,20 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS assistant_memories_updated ON assistant_memories (updated_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS assistant_memories_slot ON assistant_memories (category, slot_key) WHERE slot_key IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS media_files (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        data BLOB NOT NULL,
+        device_id TEXT,
+        agent_key TEXT,
+        path TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS media_files_created ON media_files (created_at);
+      CREATE INDEX IF NOT EXISTS media_files_sha ON media_files (sha256);
     `);
     this.pruneRuntimeTasks(Date.now());
   }
@@ -271,6 +289,18 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM assistant_reminders WHERE id = ?").run(id).changes) > 0;
   }
 
+  putSupervision(id: string, value: unknown): void {
+    this.db.prepare("INSERT OR REPLACE INTO assistant_supervisions (id, json) VALUES (?, ?)").run(id, JSON.stringify(value));
+  }
+
+  listSupervisions<T>(): T[] {
+    return (this.db.prepare("SELECT json FROM assistant_supervisions").all() as Array<{ json: string }>).map((r) => JSON.parse(r.json) as T);
+  }
+
+  deleteSupervision(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM assistant_supervisions WHERE id = ?").run(id).changes) > 0;
+  }
+
   putNotice(id: string, ts: number, value: unknown): void {
     this.db.prepare("INSERT OR REPLACE INTO assistant_notices (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
     this.db.prepare("DELETE FROM assistant_notices WHERE ts < ?").run(Date.now() - 3 * 86_400_000);
@@ -280,6 +310,53 @@ export class Store {
   noticesSince<T>(since: number, limit: number): T[] {
     const rows = this.db.prepare("SELECT json FROM assistant_notices WHERE ts > ? ORDER BY ts DESC LIMIT ?").all(since, limit) as Array<{ json: string }>;
     return rows.reverse().map((r) => JSON.parse(r.json) as T);
+  }
+
+  // Relay-hosted artwork/image cache for returned agent outputs.
+
+  putMedia(entry: {
+    name: string;
+    mime: string;
+    data: Buffer;
+    deviceId?: string;
+    agentKey?: string;
+    path?: string;
+    now?: number;
+  }): { id: string; name: string; mime: string; bytes: number } {
+    const now = entry.now ?? Date.now();
+    const sha256 = createHash("sha256").update(entry.data).digest("hex");
+    const existing = this.db
+      .prepare("SELECT id, name, mime, bytes FROM media_files WHERE sha256 = ? AND COALESCE(device_id, '') = ? AND COALESCE(path, '') = ? LIMIT 1")
+      .get(sha256, entry.deviceId ?? "", entry.path ?? "") as { id: string; name: string; mime: string; bytes: number } | undefined;
+    if (existing) {
+      this.db.prepare("UPDATE media_files SET created_at = ? WHERE id = ?").run(now, existing.id);
+      return existing;
+    }
+    const id = `m${now.toString(36)}${randomBytes(6).toString("hex")}`;
+    this.db
+      .prepare("INSERT INTO media_files (id, name, mime, bytes, sha256, data, device_id, agent_key, path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, entry.name, entry.mime, entry.data.length, sha256, entry.data, entry.deviceId ?? null, entry.agentKey ?? null, entry.path ?? null, now);
+    this.pruneMedia(now);
+    return { id, name: entry.name, mime: entry.mime, bytes: entry.data.length };
+  }
+
+  getMedia(id: string): { id: string; name: string; mime: string; bytes: number; data: Buffer } | undefined {
+    const row = this.db
+      .prepare("SELECT id, name, mime, bytes, data FROM media_files WHERE id = ?")
+      .get(id) as { id: string; name: string; mime: string; bytes: number; data: Uint8Array } | undefined;
+    if (!row) return undefined;
+    return { id: row.id, name: row.name, mime: row.mime, bytes: row.bytes, data: Buffer.from(row.data) };
+  }
+
+  private pruneMedia(now: number): void {
+    this.db.prepare("DELETE FROM media_files WHERE created_at < ?").run(now - 7 * 86_400_000);
+    const excess = this.db
+      .prepare("SELECT id FROM media_files ORDER BY created_at DESC LIMIT -1 OFFSET 150")
+      .all() as Array<{ id: string }>;
+    if (excess.length) {
+      const del = this.db.prepare("DELETE FROM media_files WHERE id = ?");
+      for (const r of excess) del.run(r.id);
+    }
   }
 
   // Scoped runtime task notices: never stored in the assistant thread, notices or event log.

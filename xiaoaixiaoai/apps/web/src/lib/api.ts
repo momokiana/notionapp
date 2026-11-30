@@ -160,6 +160,11 @@ export const createRelayApi = (auth: StoredAuth) => ({
       token: auth.token,
       method: "DELETE",
     }),
+  stopSupervision: (id: string) =>
+    apiFetch<{ ok: boolean }>(auth.server, `/v1/assistant/supervisions/${encodeURIComponent(id)}`, {
+      token: auth.token,
+      method: "DELETE",
+    }),
   updateSettings: (patch: { confirm?: AssistantConfirm; replyMode?: AssistantReplyMode }) =>
     apiFetch<{ confirm: AssistantConfirm; replyMode?: AssistantReplyMode }>(auth.server, "/v1/assistant/settings", {
       token: auth.token,

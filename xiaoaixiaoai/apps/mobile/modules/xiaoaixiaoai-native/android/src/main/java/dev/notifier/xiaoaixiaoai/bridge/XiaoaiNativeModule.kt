@@ -221,6 +221,17 @@ class XiaoaiNativeModule : Module() {
       else ImagePick.start(activity, promise, max, maxSide, quality)
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("saveImage") { url: String, token: String?, name: String, mime: String, promise: Promise ->
+      val ctx = context
+      Thread {
+        try {
+          promise.resolve(ImagePick.saveToGallery(ctx, url, token, name, mime))
+        } catch (e: Throwable) {
+          promise.reject("E_SAVE_IMAGE", e.message ?: "保存图片失败", e)
+        }
+      }.start()
+    }
+
     OnActivityResult { _, payload ->
       if (payload.requestCode == ImagePick.REQUEST) ImagePick.onResult(context, payload.resultCode, payload.data)
     }

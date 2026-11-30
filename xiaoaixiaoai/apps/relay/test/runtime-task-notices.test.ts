@@ -202,10 +202,10 @@ test("only the originating viewer's native sockets receive static notices, with 
   const notices = native.notices();
   assert.deepEqual(sibling.notices(), notices);
   assert.deepEqual(outsider.notices(), []);
-  assert.deepEqual(notices.map((n) => [n.kind, n.verdict]), [["progress", undefined], ["blocked", "decide"], ["done", undefined], ["done", "stopped"]]);
-  assert.match(notices[0]!.body, /观察到.+执行步骤/);
-  assert.match(notices[2]!.title, /此轮已结束/);
-  assert.match(notices[2]!.body, /此轮已结束/);
+  assert.deepEqual(notices.map((n) => [n.kind, n.verdict]), [["progress", "working"], ["blocked", "decide"], ["done", "review"], ["done", "stopped"]]);
+  assert.match(notices[0]!.body, /新的执行步骤/);
+  assert.match(notices[2]!.title, /本轮完成/);
+  assert.match(notices[2]!.body, /执行已收尾/);
   assert.equal(new Set(notices.map((n) => n.id)).size, 4);
   for (const [i, n] of notices.entries()) {
     assert.ok(isRuntimeRequestId(n.id));
@@ -216,7 +216,7 @@ test("only the originating viewer's native sockets receive static notices, with 
   const history = await (await f.api(owner, "/v1/assistant")).json();
   assert.deepEqual(history.items, []);
   const ordinaryLogs = await (await f.api(peer, "/v1/logs")).text();
-  assert.doesNotMatch(`${ordinaryLogs}${f.logs.join("\n")}`, /runtime_task|runtimeTask|SYNTHETIC_INPUT|Fixture-Project|Session\.Exact|此轮已结束/);
+  assert.doesNotMatch(`${ordinaryLogs}${f.logs.join("\n")}`, /runtime_task|runtimeTask|SYNTHETIC_INPUT|Fixture-Project|Session\.Exact|执行已收尾/);
   assert.ok(!JSON.stringify(f.tables()).includes(INPUT));
 });
 

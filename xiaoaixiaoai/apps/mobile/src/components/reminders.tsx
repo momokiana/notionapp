@@ -9,8 +9,8 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, { Easing, FadeOut, LinearTransition, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
-import type { Agent, Reminder } from "@xiaoaixiaoai/protocol";
-import { cancelReminder } from "../lib/assistant";
+import type { Agent, Reminder, Supervision } from "@xiaoaixiaoai/protocol";
+import { cancelReminder, stopSupervision } from "../lib/assistant";
 import { useLive, useSettings } from "../lib/store";
 import { agentTitle, dueTime } from "../lib/format";
 import { usePalette } from "../theme/theme";
@@ -24,12 +24,12 @@ const CLAMP = 5;
 /** Wide screens keep a readable line length. */
 const MAX_WIDTH = 560;
 
-export function RemindersSheet({ visible, reminders, name, onDismiss }: { visible: boolean; reminders: Reminder[]; name: string; onDismiss: () => void }) {
+export function RemindersSheet({ visible, reminders, supervisions = [], name, onDismiss }: { visible: boolean; reminders: Reminder[]; supervisions?: Supervision[]; name: string; onDismiss: () => void }) {
   // Mounted only while open, so each opening starts its own slide-in.
-  return visible ? <Sheet reminders={reminders} name={name} onDismiss={onDismiss} /> : null;
+  return visible ? <Sheet reminders={reminders} supervisions={supervisions} name={name} onDismiss={onDismiss} /> : null;
 }
 
-function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: string; onDismiss: () => void }) {
+function Sheet({ reminders, supervisions, name, onDismiss }: { reminders: Reminder[]; supervisions: Supervision[]; name: string; onDismiss: () => void }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { height: screen } = useWindowDimensions();
@@ -46,7 +46,8 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
 
   // Countdowns stay current while the sheet is open.
   const [now, setNow] = useState(() => Date.now());
-  const timed = list.some((r) => r.dueAt);
+  const timed = list.some((r) => r.dueAt) || supervisions.length > 0;
+  const totalCount = list.length + supervisions.length;
   useEffect(() => {
     if (!timed) return;
     const t = setInterval(() => setNow(Date.now()), 20_000);
@@ -101,28 +102,44 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xl, paddingRight: space.md, paddingTop: space.xs }}>
             <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>
-              提醒
+              提醒与托管
             </Text>
-            {list.length ? (
+            {totalCount ? (
               <View style={{ minWidth: 24, paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.accentContainer, alignItems: "center" }}>
-                <Text accessibilityLabel={`${list.length} 个`} style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
-                  {list.length}
+                <Text accessibilityLabel={`${totalCount} 个`} style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
+                  {totalCount}
                 </Text>
               </View>
             ) : null}
             <View style={{ flex: 1 }} />
             <IconTile icon="close" tone="plain" size={44} iconSize={20} onPress={close} a11y="关闭" />
           </View>
-          {list.length ? (
-            <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20, paddingHorizontal: space.xl, paddingBottom: space.sm }}>到时候{name}会在聊天里叫你。</Text>
+          {totalCount ? (
+            <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20, paddingHorizontal: space.xl, paddingBottom: space.sm }}>
+              到点提醒或自主托管期间，{name}会按你的目标帮你看着并汇报。
+            </Text>
           ) : null}
 
           <ScrollView
             style={{ flexShrink: 1 }}
             contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.sm, paddingBottom: insets.bottom + space.xl, gap: space.md }}
           >
-            {list.length ? (
-              list.map((r) => <ReminderCard key={r.id} r={r} now={now} scale={scale} agent={r.agent ? byKey.get(r.agent) : undefined} deviceName={(id) => devices[id]?.name} />)
+            {totalCount ? (
+              <>
+                {supervisions.map((s) => (
+                  <SupervisionCard
+                    key={s.id}
+                    s={s}
+                    now={now}
+                    scale={scale}
+                    agent={s.agent ? byKey.get(s.agent) : undefined}
+                    deviceName={(id) => devices[id]?.name}
+                  />
+                ))}
+                {list.map((r) => (
+                  <ReminderCard key={r.id} r={r} now={now} scale={scale} agent={r.agent ? byKey.get(r.agent) : undefined} deviceName={(id) => devices[id]?.name} />
+                ))}
+              </>
             ) : (
               <Empty name={name} scale={scale} />
             )}
@@ -130,6 +147,76 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
         </Animated.View>
       </View>
     </Modal>
+  );
+}
+
+function SupervisionCard({ s, now, scale, agent, deviceName }: { s: Supervision; now: number; scale: number; agent?: Agent; deviceName: (id: string) => string | undefined }) {
+  const p = usePalette();
+  const [stopping, setStopping] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const until = dueTime(s.expiresAt, now);
+  const everyMin = Math.max(1, Math.round(s.checkEveryMs / 60_000));
+
+  async function stop() {
+    setStopping(true);
+    setFailed(null);
+    try {
+      await stopSupervision(s.id);
+    } catch (e) {
+      setFailed((e as Error).message);
+      setStopping(false);
+    }
+  }
+
+  return (
+    <Animated.View
+      exiting={FadeOut.duration(motion.quick)}
+      layout={LinearTransition.duration(motion.standard)}
+      style={{ flexDirection: "row", alignItems: "flex-start", gap: space.md, backgroundColor: p.surface, borderRadius: radius.card, borderWidth: 1, borderColor: p.primary, paddingLeft: space.lg, paddingRight: space.xs, paddingVertical: space.md + 2 }}
+    >
+      <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
+        <CuteIcon name="robot" size={19} color={p.accentText} strokeWidth={2.2} />
+      </View>
+
+      <View style={{ flex: 1, gap: space.sm, paddingTop: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <View style={{ backgroundColor: p.accentContainer, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 2 }}>
+            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 * scale }}>自主托管中</Text>
+          </View>
+          {s.scope ? (
+            <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 * scale, fontFamily: fonts.bodySemi }}>
+              {s.scope}
+            </Text>
+          ) : null}
+        </View>
+
+        <ClampedText text={s.goal} scale={scale} />
+
+        <Text style={{ fontSize: 12.5 * scale, lineHeight: 18 * scale, color: p.muted }}>
+          每 {everyMin} 分钟巡检 · 已 {s.turns}/{s.maxTurns} 轮 · {until.rel}截止（{until.abs}）
+        </Text>
+
+        {s.lastSummary ? (
+          <Text numberOfLines={2} style={{ fontSize: 12.5 * scale, lineHeight: 18 * scale, color: p.ink }}>
+            最近：{s.lastSummary}
+          </Text>
+        ) : null}
+
+        {s.agent ? <AgentStrip agent={agent} deviceName={agent ? deviceName(agent.deviceId) : undefined} scale={scale} /> : null}
+        {failed ? <Text style={{ color: p.error, fontSize: 12.5 * scale, lineHeight: 18 * scale }}>没停掉：{failed}</Text> : null}
+      </View>
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`停止自主托管：${s.scope || s.goal.slice(0, 24)}`}
+        accessibilityState={{ disabled: stopping, busy: stopping }}
+        disabled={stopping}
+        onPress={() => void stop()}
+        style={({ pressed }) => ({ width: 44, height: 44, marginTop: -space.sm, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
+      >
+        {stopping ? <ActivityIndicator size="small" color={p.muted} /> : <CuteIcon name="close" size={18} color={p.faint} strokeWidth={2.4} />}
+      </Pressable>
+    </Animated.View>
   );
 }
 

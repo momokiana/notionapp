@@ -8,7 +8,9 @@ import { WebSocket, type RawData } from "ws";
 import type { LiveRelayEvent, Notice } from "@xiaoaixiaoai/protocol";
 import type { Assistant } from "./assistant.ts";
 import { claimCall, releaseCall } from "./calls.ts";
-import { clip } from "./speech.ts";
+import {
+  clip, extractVoiceMood, inferVoiceMood, normalizeSpokenForTts, streamPrefetchedClauses, type VoiceMood,
+} from "./speech.ts";
 
 export interface LocalLiveConfig {
   provider: "local";
@@ -95,7 +97,7 @@ export class LocalVoiceCall {
   // Active turn / barge-in cancellation & phone playback tracking.
   private epoch = 0;
   private activeAbort: AbortController | null = null;
-  private activeVoiceReqId: string | null = null;
+  private activeVoiceReqIds = new Set<string>();
   private activeRunId: string | null = null;
   private activeTurnId: string | null = null;
   private activeText = "";
@@ -107,7 +109,7 @@ export class LocalVoiceCall {
   private activeSentMs = 0;
   private activeStreamingDone = false;
   private playbackTimer: NodeJS.Timeout | null = null;
-  private pendingNotices: string[] = [];
+  private pendingNotices: Array<{ line: string; mood: VoiceMood }> = [];
 
   constructor(phone: WebSocket, deviceId: string, cfg: LocalLiveConfig, assistant: Assistant, log: (m: string) => void) {
     this.phone = phone;
@@ -327,9 +329,9 @@ export class LocalVoiceCall {
 
   private drainPendingNotice(): void {
     if (this.ended || this.userSpeaking || this.activeAbort || this.activeRunId || !this.pendingNotices.length) return;
-    const nextLine = this.pendingNotices.shift()!;
+    const nextNotice = this.pendingNotices.shift()!;
     const noticeEpoch = ++this.epoch;
-    this.turnChain = this.turnChain.then(() => this.speakNotice(nextLine, noticeEpoch)).catch(() => {});
+    this.turnChain = this.turnChain.then(() => this.speakNotice(nextNotice.line, noticeEpoch, nextNotice.mood)).catch(() => {});
   }
 
   private interruptActiveTurn(): void {
@@ -337,7 +339,7 @@ export class LocalVoiceCall {
     if (!this.activeAbort && !this.activeRunId) return;
     const runId = this.activeRunId;
     const turnId = this.activeTurnId ?? String(this.turnSeq);
-    const voiceReqId = this.activeVoiceReqId;
+    const voiceReqIds = [...this.activeVoiceReqIds];
     const wasAudible = this.activeAudible;
     const partialText = wasAudible ? this.estimateSpokenPrefix() : "";
     if (wasAudible && partialText) {
@@ -348,7 +350,7 @@ export class LocalVoiceCall {
     this.activeAbort = null;
     this.activeRunId = null;
     this.activeTurnId = null;
-    this.activeVoiceReqId = null;
+    this.activeVoiceReqIds.clear();
     this.activeText = "";
     this.activeAudible = false;
     this.activeVoiceLineTurnId = null;
@@ -364,8 +366,10 @@ export class LocalVoiceCall {
         this.toPhone({ action: "response.interrupted", data: { run_id: runId, turn_id: turnId, text: partialText } });
       }
     }
-    if (this.hostId && voiceReqId) {
-      void this.assistant.callVoiceHost(this.hostId, "voice.cancel", { requestId: voiceReqId }, 5_000).catch(() => {});
+    if (this.hostId) {
+      for (const voiceReqId of voiceReqIds) {
+        void this.assistant.callVoiceHost(this.hostId, "voice.cancel", { requestId: voiceReqId }, 5_000).catch(() => {});
+      }
     }
   }
 
@@ -380,7 +384,8 @@ export class LocalVoiceCall {
     this.activeAbort = ac;
     this.activeRunId = runId;
     this.activeTurnId = turnKey;
-    this.activeVoiceReqId = asrReqId;
+    this.activeVoiceReqIds.clear();
+    this.activeVoiceReqIds.add(asrReqId);
     this.activeText = "";
     this.activeAudible = false;
     this.activeVoiceLineTurnId = voiceLineTurnId;
@@ -393,22 +398,30 @@ export class LocalVoiceCall {
     let taskId: string | null = null;
     let lastStep = "";
     try {
-      const asr = await this.assistant.callVoiceHost(
-        this.hostId,
-        "voice.transcribe",
-        { requestId: asrReqId, audioBase64: pcm.toString("base64"), sampleRate: INPUT_SAMPLE_RATE },
-        60_000,
-      );
+      const asr = await this.assistant
+        .callVoiceHost(
+          this.hostId,
+          "voice.transcribe",
+          { requestId: asrReqId, audioBase64: pcm.toString("base64"), sampleRate: INPUT_SAMPLE_RATE },
+          60_000,
+        )
+        .finally(() => {
+          this.activeVoiceReqIds.delete(asrReqId);
+        });
       if (this.ended || ac.signal.aborted || myEpoch !== this.epoch || asr.cancelled) return;
 
       const userText = asr.text.trim();
       this.toPhone({ action: "input.transcript.done", data: { text: userText, turn: turnNum } });
       if (!userText) return;
 
+      let replyMood: VoiceMood | undefined;
       const reply = await this.assistant.speakTurn(userText, {
         turnId: voiceLineTurnId,
         signal: ac.signal,
         deferRecord: true,
+        onMood: (m) => {
+          replyMood = m;
+        },
         onStep: (step) => {
           if (this.ended || ac.signal.aborted || myEpoch !== this.epoch) return;
           taskId ??= randomUUID();
@@ -422,7 +435,7 @@ export class LocalVoiceCall {
       }
       if (this.ended || ac.signal.aborted || myEpoch !== this.epoch || !reply.trim()) return;
 
-      await this.speakReply(reply.trim(), runId, turnKey, ac.signal, myEpoch);
+      await this.speakReply(reply.trim(), runId, turnKey, ac.signal, myEpoch, replyMood);
       if (!this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
         this.toPhone({ action: "response.ended", data: { run_id: runId, turn_id: turnKey, status: "completed" } });
         if (!this.activeAudible) {
@@ -440,7 +453,7 @@ export class LocalVoiceCall {
     } finally {
       if (this.activeAbort === ac) {
         this.activeAbort = null;
-        this.activeVoiceReqId = null;
+        this.activeVoiceReqIds.clear();
         if (this.activeRunId === runId && this.activeAudible && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
           // Keep run armed for barge-in until phone sends `playback.completed` (or estimated playback duration + slack).
           this.activeStreamingDone = true;
@@ -455,58 +468,81 @@ export class LocalVoiceCall {
     }
   }
 
-  private async speakReply(text: string, runId: string, turnKey: string, signal: AbortSignal, myEpoch: number): Promise<void> {
-    if (!this.hostId) return;
-    const sentences = splitSpeakableSentences(text);
+  private async speakReply(
+    text: string,
+    runId: string,
+    turnKey: string,
+    signal: AbortSignal,
+    myEpoch: number,
+    explicitMood?: VoiceMood,
+  ): Promise<void> {
+    const hostId = this.hostId;
+    if (!hostId) return;
+    const { mood: parsedMood, text: cleanText } = extractVoiceMood(text);
+    const sentences = splitSpeakableSentences(cleanText);
+    if (!sentences.length) return;
+    const mood = explicitMood ?? parsedMood ?? inferVoiceMood(cleanText);
+
     let chunkSeq = 0;
     let audioStarted = false;
     let spokenSoFar = "";
+    const isAborted = () => this.ended || signal.aborted || myEpoch !== this.epoch;
 
-    for (const sentence of sentences) {
-      if (this.ended || signal.aborted || myEpoch !== this.epoch) return;
-      const ttsReqId = randomUUID().toLowerCase();
-      this.activeVoiceReqId = ttsReqId;
+    const completed = await streamPrefetchedClauses({
+      clauses: sentences,
+      isAborted,
+      onStartReq: (reqId) => {
+        this.activeVoiceReqIds.add(reqId);
+      },
+      onFinishReq: (reqId) => {
+        this.activeVoiceReqIds.delete(reqId);
+      },
+      synthesize: (sentence, reqId) => {
+        const spoken = normalizeSpokenForTts(sentence) || sentence;
+        return this.assistant.callVoiceHost(
+          hostId,
+          "voice.synthesize",
+          {
+            requestId: reqId,
+            text: spoken,
+            mood,
+            ...(typeof this.cfg.speed === "number" ? { speed: this.cfg.speed } : {}),
+          },
+          90_000,
+        );
+      },
+      onClause: (sentence, res) => {
+        if (isAborted()) return false;
+        spokenSoFar = spokenSoFar ? `${spokenSoFar}${sentence}` : sentence;
+        this.activeText = spokenSoFar;
+        if (!audioStarted && res.chunksBase64.length > 0) {
+          audioStarted = true;
+          this.activeAudible = true;
+          this.toPhone({ action: "response.audio.started", data: { run_id: runId, turn_id: turnKey } });
+        }
+        this.toPhone({ action: "output.transcript.updated", data: { text: spokenSoFar, run_id: runId, turn_id: turnKey } });
 
-      const res = await this.assistant.callVoiceHost(
-        this.hostId,
-        "voice.synthesize",
-        {
-          requestId: ttsReqId,
-          text: sentence,
-          ...(typeof this.cfg.speed === "number" ? { speed: this.cfg.speed } : {}),
-        },
-        90_000,
-      );
-      if (this.ended || signal.aborted || myEpoch !== this.epoch || res.cancelled) return;
+        const rate = typeof res.sampleRate === "number" && res.sampleRate > 0 ? res.sampleRate : OUTPUT_SAMPLE_RATE;
+        for (const b64 of res.chunksBase64) {
+          if (isAborted() || this.phone.readyState !== WebSocket.OPEN) return false;
+          const pcmBuf = Buffer.from(b64, "base64");
+          this.activeTotalChunks++;
+          this.activeSentMs += (pcmBuf.length / 2 / rate) * 1000;
+          this.toPhone({ action: "response.audio.context", data: { chunk_id: `${runId}-${chunkSeq++}`, run_id: runId, turn_id: turnKey } });
+          this.phone.send(pcmBuf, { binary: true });
+        }
+        return true;
+      },
+    });
 
-      spokenSoFar = spokenSoFar ? `${spokenSoFar}${sentence}` : sentence;
-      this.activeText = spokenSoFar;
-      if (!audioStarted && res.chunksBase64.length > 0) {
-        audioStarted = true;
-        this.activeAudible = true;
-        this.toPhone({ action: "response.audio.started", data: { run_id: runId, turn_id: turnKey } });
-      }
-      this.toPhone({ action: "output.transcript.updated", data: { text: spokenSoFar, run_id: runId, turn_id: turnKey } });
-
-      const rate = typeof res.sampleRate === "number" && res.sampleRate > 0 ? res.sampleRate : OUTPUT_SAMPLE_RATE;
-      for (const b64 of res.chunksBase64) {
-        if (this.ended || signal.aborted || myEpoch !== this.epoch || this.phone.readyState !== WebSocket.OPEN) return;
-        const pcmBuf = Buffer.from(b64, "base64");
-        this.activeTotalChunks++;
-        this.activeSentMs += (pcmBuf.length / 2 / rate) * 1000;
-        this.toPhone({ action: "response.audio.context", data: { chunk_id: `${runId}-${chunkSeq++}`, run_id: runId, turn_id: turnKey } });
-        this.phone.send(pcmBuf, { binary: true });
-      }
-    }
-
-    if (this.ended || signal.aborted || myEpoch !== this.epoch) return;
-    this.toPhone({ action: "output.transcript.done", data: { text, run_id: runId, turn_id: turnKey } });
+    if (!completed || isAborted()) return;
+    this.toPhone({ action: "output.transcript.done", data: { text: cleanText, run_id: runId, turn_id: turnKey } });
     if (audioStarted) {
       this.toPhone({ action: "response.audio.done", data: { run_id: runId, turn_id: turnKey } });
     }
   }
 
-  private async speakNotice(line: string, myEpoch: number): Promise<void> {
+  private async speakNotice(line: string, myEpoch: number, mood?: VoiceMood): Promise<void> {
     if (this.ended || !this.ready || !this.hostId || myEpoch !== this.epoch) return;
     const ac = new AbortController();
     const runId = randomUUID();
@@ -515,6 +551,7 @@ export class LocalVoiceCall {
     this.activeAbort = ac;
     this.activeRunId = runId;
     this.activeTurnId = turnKey;
+    this.activeVoiceReqIds.clear();
     this.activeText = "";
     this.activeAudible = false;
     this.activeVoiceLineTurnId = null;
@@ -524,14 +561,14 @@ export class LocalVoiceCall {
     this.activeSentMs = 0;
     this.activeStreamingDone = false;
     try {
-      await this.speakReply(line, runId, turnKey, ac.signal, myEpoch);
+      await this.speakReply(line, runId, turnKey, ac.signal, myEpoch, mood);
       if (!this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
         this.toPhone({ action: "response.ended", data: { run_id: runId, turn_id: turnKey, status: "completed" } });
       }
     } finally {
       if (this.activeAbort === ac) {
         this.activeAbort = null;
-        this.activeVoiceReqId = null;
+        this.activeVoiceReqIds.clear();
         if (this.activeRunId === runId && this.activeAudible && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
           this.activeStreamingDone = true;
           const waitMs = Math.min(60_000, Math.max(1500, Math.ceil(this.activeSentMs) + 1500));
@@ -547,15 +584,17 @@ export class LocalVoiceCall {
 
   private onNotice(n: Notice): void {
     if (!this.ready || this.ended) return;
-    const line = n.body.startsWith("到点了") ? n.body : `对了，${n.body}`;
+    const { mood: parsedMood, text: cleanBody } = extractVoiceMood(n.body);
+    const line = cleanBody.startsWith("到点了") ? cleanBody : `对了，${cleanBody}`;
+    const mood = parsedMood ?? inferVoiceMood(cleanBody, { verdict: n.verdict });
     const busy = this.userSpeaking || !!this.activeAbort || !!this.activeRunId;
     this.toPhone({ action: "relay.notice", data: { id: n.id, line, how: busy ? "next" : "now" } });
     if (busy) {
-      this.pendingNotices = [...this.pendingNotices, line].slice(-3);
+      this.pendingNotices = [...this.pendingNotices, { line, mood }].slice(-3);
       return;
     }
     const myEpoch = ++this.epoch;
-    this.turnChain = this.turnChain.then(() => this.speakNotice(line, myEpoch)).catch(() => {});
+    this.turnChain = this.turnChain.then(() => this.speakNotice(line, myEpoch, mood)).catch(() => {});
   }
 
   private fail(message: string): void {

@@ -4,10 +4,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
-import type { Agent, AssistantItem, ServerFrame } from "@xiaoaixiaoai/protocol";
+import type { Agent, AssistantItem, Notice, ServerFrame } from "@xiaoaixiaoai/protocol";
 import { Relay } from "../src/server.ts";
+import { Store } from "../src/store.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
-import { handlesFor, noEmoji } from "../src/assistant/assistant.ts";
+import { Assistant, extractImagePaths, handlesFor, noEmoji } from "../src/assistant/assistant.ts";
 import { filterTalk, normName, parseWake, splitScript, spokenTime } from "../src/assistant/speech.ts";
 import { personaPrompt, systemPrompt, voiceInstructions } from "../src/assistant/prompts.ts";
 import { loadModelSetup } from "../src/config.ts";
@@ -26,9 +27,10 @@ const seenRequests: LlmRequest[] = [];
 /** What the model answers when it is woken to look at a stopped agent; tests set it. */
 let wake: (req: LlmRequest) => LlmResult | Promise<LlmResult> = () => text("不用说");
 const WOKEN = "# 现在：你被叫醒了";
+const SUPERVISE = "# 现在：夜间 / 后台自主监管唤醒";
 const llm: Llm = async (req) => {
   seenRequests.push(req);
-  return String(req.system).includes(WOKEN) ? wake(req) : script(req);
+  return String(req.system).includes(WOKEN) || String(req.system).includes(SUPERVISE) ? wake(req) : script(req);
 };
 function text(t: string): LlmResult {
   return { content: [{ type: "text", text: t }], stopReason: "end_turn", model: "test" };
@@ -272,8 +274,11 @@ test("a finished turn wakes the assistant to look; what it found reaches the pus
   publish([agent("t5", "done", "重构网关")]);
   const n = await push.next((f) => f.type === "notice");
   assert.equal(n.notice.kind, "done");
-  assert.equal(n.notice.title, "重构网关 · 没跑成");
+  assert.equal(n.notice.title, "重构网关 · 报错卡住");
   assert.equal(n.notice.verdict, "failed");
+  assert.equal(n.notice.stage, "报错卡住");
+  assert.ok(Array.isArray(n.notice.highlights) && n.notice.highlights.some((h: any) => h.label === "耗时"));
+  assert.ok(n.notice.highlights.some((h: any) => h.label === "出错" && h.tone === "error"));
   assert.equal(n.notice.body, "重构网关说测试全过，可最后一次测试挂了两个。");
   assert.match(n.notice.details, /pnpm test 报了 2 个失败/);
   assert.equal(n.notice.agent, `${host.device.id}/hc:t5`);
@@ -347,7 +352,7 @@ test("what counts as stopped: short turns, the desk, subagents, watching, batche
   await sleep(20);
   publish([agent("a3", "idle", "屏幕上短的"), agent("a4", "idle", "屏幕上长的")]);
   const desk = await push.next((f) => f.type === "notice");
-  assert.equal(desk.notice.title, "屏幕上长的 · 跑完了");
+  assert.equal(desk.notice.title, "屏幕上长的 · 已跑通");
   assert.equal(desk.notice.verdict, "ok");
   await quiet();
 
@@ -373,7 +378,7 @@ test("what counts as stopped: short turns, the desk, subagents, watching, batche
   await sleep(20);
   publish([agent("a7", "done", "说不清的")]);
   const unclear = await push.next((f) => f.type === "notice");
-  assert.equal(unclear.notice.title, "说不清的 · 停了");
+  assert.equal(unclear.notice.title, "说不清的 · 中途停下");
   assert.equal(unclear.notice.verdict, "stopped");
   assert.equal(unclear.notice.body, "它停在一半，看不出是不是做完了。");
   wake = () => {
@@ -406,7 +411,7 @@ test("what counts as stopped: short turns, the desk, subagents, watching, batche
   publish([agent("b1", "done", "盯着的"), agent("b2", "idle", "刚发过话")]);
   const watched = await push.next((f) => f.type === "notice");
   assert.equal(watched.notice.kind, "reminder");
-  assert.equal(watched.notice.title, "盯着的 · 等你");
+  assert.equal(watched.notice.title, "盯着的 · 等你拍板");
   assert.match(String(seenRequests[seenRequests.length - 1]!.messages[0]!.content), /我之前交代你的：\n盯着的那个停了叫我/);
   script = (req) => (toolResults(req).length ? text("发吗？") : call("send_to_agent", { agent: "刚发过话", text: "继续" }));
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "让刚发过话那个继续" } });
@@ -419,7 +424,7 @@ test("what counts as stopped: short turns, the desk, subagents, watching, batche
   publish([agent("b1", "done", "盯着的"), agent("b2", "working", "刚发过话")]);
   await sleep(20);
   publish([agent("b1", "done", "盯着的"), agent("b2", "done", "刚发过话")]);
-  assert.equal((await push.next((f) => f.type === "notice")).notice.title, "刚发过话 · 跑完了");
+  assert.equal((await push.next((f) => f.type === "notice")).notice.title, "刚发过话 · 已跑通");
 
   // Four stopping together are one cause: one look, one notice.
   looks = 0;
@@ -791,12 +796,12 @@ test("the warmer voice: soft openers and particles stay, service talk still goes
   ];
   for (const p of prompts) assert.doesNotMatch(p, /一个字就(够|行)|最多说两三个字|不加开头，不加结尾/);
   assert.match(systemPrompt("爱弥斯", "call", ""), /要说出口的话\n---\n备查/);
-  assert.match(systemPrompt("爱弥斯", "woken", ""), /成了、要你定、没成、不用说/);
+  assert.match(systemPrompt("爱弥斯", "woken", ""), /已跑通、部分完成、待验收、阶段进展、等你拍板、报错卡住、限流、中途停下、不用说/);
   assert.match(systemPrompt("爱弥斯", "text", ""), /口气温和|温温和和/);
   assert.match(systemPrompt("爱弥斯", "text", ""), /不说客服腔/);
 });
 
-test("what the assistant found when woken: four verdicts, an unknown first line, missing parts", () => {
+test("what the assistant found when woken: rich progress categories, highlights, unknown first line, missing parts", () => {
   assert.deepEqual(parseWake("成了\n接口文档跑完了，四十多个接口都补上了示例。\n---\n- 让它做的：补示例\n- 补了 43 个"), {
     verdict: "ok",
     say: "接口文档跑完了，四十多个接口都补上了示例。",
@@ -821,6 +826,18 @@ test("what the assistant found when woken: four verdicts, an unknown first line,
     say: "哥哥，全部测试全绿过关啦。",
     details: "",
   });
+  // Rich task progress categories & highlights extraction.
+  const partial = parseWake("部分完成\n支付签名写好了，但还没跑回归测试。\n要点：改动 2个文件 | 验证 尚未运行测试\n---\n- **做了什么**：改完 pay.ts\n- **验证情况**：未跑单元测试");
+  assert.equal(partial.verdict, "partial");
+  assert.equal(partial.say, "支付签名写好了，但还没跑回归测试。");
+  assert.deepEqual(partial.highlights, [
+    { label: "改动", value: "2个文件", tone: "info" },
+    { label: "验证", value: "尚未运行测试", tone: "warn" },
+  ]);
+  assert.match(partial.details, /\*\*做了什么\*\*/);
+  assert.equal(parseWake("待验收\n重构方案和 diff 都整理好了，等你验收。").verdict, "review");
+  assert.equal(parseWake("阶段进展\n第一阶段数据库迁移脚本先写完了，继续跑集成测试。").verdict, "working");
+  assert.equal(parseWake("限流\n上游模型额度到了，先停在重试前。").verdict, "quota");
   // The sentence is capped at 85 characters, at a sentence end; what is cut joins the details.
   const out = parseWake(`成了\n${"前半句说了很多很多的话".repeat(7)}。${"后半句".repeat(8)}。`);
   assert.ok(Array.from(out.say).length <= 85);
@@ -1363,4 +1380,316 @@ test("read_agent renders run_command stdout/stderr/exit/log output and supports 
   assert.match(pages[1]!, /_TAIL_GIANT/);
   assert.match(pages[1]!, /已到末尾/);
   void host;
+});
+
+test("woken finishedMaterial captures edited files and command outputs and merges Notice highlights", async () => {
+  const { publish } = await fakeHost("MatPC", (method) =>
+    method === "session.events"
+      ? {
+          sessionKey: "claude:mat1",
+          more: false,
+          events: [
+            { id: "u1", session: "claude:mat1", ts: 1, kind: "user_message", text: "修一下支付签名并跑测试" },
+            { id: "c1", session: "claude:mat1", ts: 2, kind: "tool_call", call_id: "c1", name: "edit_file", input: { file_path: "src/pay.ts" } },
+            { id: "r1", session: "claude:mat1", ts: 3, kind: "tool_result", call_id: "c1", name: "edit_file", is_error: false, output: "updated src/pay.ts" },
+            { id: "c2", session: "claude:mat1", ts: 4, kind: "tool_call", call_id: "c2", name: "run_command", input: { command: "pnpm test" } },
+            { id: "r2", session: "claude:mat1", ts: 5, kind: "tool_result", call_id: "c2", name: "run_command", is_error: false, output: "状态：已完成 (exit=0)\n42 passed, 0 failed" },
+            { id: "a1", session: "claude:mat1", ts: 6, kind: "assistant_message", text: "支付签名修好了，42 个测试全过。" },
+          ],
+        }
+      : undefined,
+  );
+  const phone = await pair("viewer", "MatPhone");
+  const push = await Sock.open("/v1/notify", phone.token);
+  await push.next((f) => f.type === "hello");
+
+  let wokenPrompt = "";
+  wake = (req) => {
+    wokenPrompt = String(req.messages[0]!.content);
+    return text("部分完成\n签名修好了，不过还要补一条集成验证。\n要点：测试 42/42通过 | 缺失 集成校验\n---\n- **做了什么**：修改 `pay.ts` 签名逻辑\n- **验证情况**：单元测试 42/42 全过");
+  };
+  publish([agent("mat1", "working", "支付签名", ran(8 * 60_000))]);
+  await sleep(20);
+  publish([agent("mat1", "done", "支付签名")]);
+
+  const n = await push.next((f) => f.type === "notice");
+  assert.match(wokenPrompt, /这一轮改过的文件：\npay\.ts/);
+  assert.match(wokenPrompt, /命令与验证结果：\n\[已执行\] pnpm test -> .*42 passed/);
+  assert.equal(n.notice.verdict, "partial");
+  assert.equal(n.notice.stage, "部分完成");
+  assert.equal(n.notice.title, "支付签名 · 部分完成");
+  assert.ok(n.notice.highlights.some((h: any) => h.label === "测试" && h.value === "42/42通过" && h.tone === "ok"));
+  assert.ok(n.notice.highlights.some((h: any) => h.label === "改动" && h.value === "1 个文件"));
+  assert.ok(n.notice.highlights.some((h: any) => h.label === "耗时"));
+});
+
+const PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test("extractImagePaths parses markdown, Windows, POSIX, and relative image paths while skipping URLs", () => {
+  const sample = [
+    "输入图是 [orig](input/raw.png) 和 ![online](https://example.com/skip.png)",
+    "成图已保存到 `C:\\Users\\art\\Desktop\\hero_v2.webp`",
+    "同时导出了 /tmp/exports/poster.jpg 以及 out/thumb.gif",
+  ].join("\n");
+  assert.deepEqual(extractImagePaths(sample), [
+    "input/raw.png",
+    "C:\\Users\\art\\Desktop\\hero_v2.webp",
+    "/tmp/exports/poster.jpg",
+    "out/thumb.gif",
+  ]);
+});
+
+test("woken finished agent auto-fetches output images, excludes user prompt images, and authenticates /v1/media/:id", async () => {
+  const mediaRequests: string[] = [];
+  const { host, publish } = await fakeHost("ArtPC", (method, params) => {
+    if (method === "session.events") {
+      return {
+        sessionKey: "claude:art1",
+        more: false,
+        events: [
+          { id: "u1", session: "claude:art1", ts: 1, kind: "user_message", text: "帮我精修这张 input/raw.png，调成暖色调" },
+          { id: "c1", session: "claude:art1", ts: 2, kind: "tool_call", call_id: "c1", name: "run_command", input: { command: "python retouch.py --out out/edited.png" } },
+          { id: "r1", session: "claude:art1", ts: 3, kind: "tool_result", call_id: "c1", name: "run_command", is_error: false, output: "saved out/edited.png (1.2 MB)" },
+          { id: "a1", session: "claude:art1", ts: 4, kind: "assistant_message", text: "精修完成，成品保存在 `out/edited.png`。" },
+        ],
+      };
+    }
+    if (method === "media.get") {
+      const p = String((params as { path?: string }).path ?? "");
+      mediaRequests.push(p);
+      return {
+        name: "edited.png",
+        mime: "image/png",
+        bytes: Buffer.from(PNG_1X1_B64, "base64").length,
+        data: PNG_1X1_B64,
+      };
+    }
+    return undefined;
+  });
+
+  const phone = await pair("viewer", "ArtPhone");
+  const push = await Sock.open("/v1/notify", phone.token);
+  await push.next((f) => f.type === "hello");
+
+  wake = () => text("已完成\n暖色调精修已经导出好了。\n要点：风格 暖色调\n---\n已经调暖光影并导出成品图。");
+  publish([agent("art1", "working", "精修海报", ran(4 * 60_000))]);
+  await sleep(20);
+  publish([agent("art1", "done", "精修海报")]);
+
+  const n = await push.next((f) => f.type === "notice");
+  assert.deepEqual(mediaRequests, ["out/edited.png"]);
+  assert.equal(n.notice.images?.length, 1);
+  assert.equal(n.notice.images[0].name, "edited.png");
+  assert.equal(n.notice.images[0].mime, "image/png");
+  assert.match(n.notice.images[0].id, /^m[a-z0-9]+$/);
+  assert.ok(n.notice.highlights.some((h: any) => h.label === "成图" && h.value === "1 张" && h.tone === "ok"));
+
+  const imgUrl = `${base}/v1/media/${n.notice.images[0].id}`;
+  assert.equal((await fetch(imgUrl)).status, 401);
+  assert.equal((await fetch(imgUrl, { headers: { authorization: `Bearer ${host.token}` } })).status, 401);
+
+  const okRes = await fetch(imgUrl, { headers: { authorization: `Bearer ${phone.token}` } });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get("content-type"), "image/png");
+  const gotBuf = Buffer.from(await okRes.arrayBuffer());
+  assert.deepEqual(gotBuf, Buffer.from(PNG_1X1_B64, "base64"));
+
+  const dlRes = await fetch(`${imgUrl}?download=1`, { headers: { authorization: `Bearer ${phone.token}` } });
+  assert.equal(dlRes.status, 200);
+  assert.match(dlRes.headers.get("content-disposition") ?? "", /^attachment;/);
+});
+
+test("interactive get_agent_images tool attaches completed artwork onto AssistantItem", async () => {
+  const { publish } = await fakeHost("ArtChatPC", (method, params) => {
+    if (method === "session.events") {
+      return {
+        sessionKey: "claude:art2",
+        more: false,
+        events: [
+          { id: "u1", session: "claude:art2", ts: 1, kind: "user_message", text: "生成一张立绘" },
+          { id: "a1", session: "claude:art2", ts: 2, kind: "assistant_message", text: "立绘已生成：`renders/character_final.png`" },
+        ],
+      };
+    }
+    if (method === "media.get") {
+      assert.equal((params as { path?: string }).path, "renders/character_final.png");
+      return {
+        name: "character_final.png",
+        mime: "image/png",
+        bytes: Buffer.from(PNG_1X1_B64, "base64").length,
+        data: PNG_1X1_B64,
+      };
+    }
+    return undefined;
+  });
+
+  const phone = await pair("viewer", "ArtChatPhone");
+  const p = await Sock.open("/v1/ws", phone.token);
+  await p.next((f) => f.type === "snapshot");
+  publish([agent("art2", "done", "立绘绘制")]);
+  await sleep(30);
+
+  script = (req) =>
+    toolResults(req).length
+      ? text("已经把刚画好的立绘取回来了，点开就能看大图。")
+      : call("get_agent_images", { agent: "立绘绘制" });
+
+  await api("/v1/assistant/messages", { token: phone.token, body: { text: "把刚画好的立绘发我看看" } });
+  await p.next((f) => f.type === "assistant_busy" && f.busy === false);
+  const state = (await api("/v1/assistant", { token: phone.token })).json as { items: Array<{ role: string; text: string; images?: Array<{ id: string; name: string; mime: string }> }> };
+  const reply = [...state.items].reverse().find((it) => it.role === "assistant");
+  assert.ok(reply);
+  assert.equal(reply.images?.length, 1);
+  assert.equal(reply.images![0]!.name, "character_final.png");
+  assert.equal(reply.images![0]!.mime, "image/png");
+  assert.match(reply.images![0]!.id, /^m[a-z0-9]+$/);
+});
+
+test("autonomous supervision starts from chat, excludes close_agent, executes send_to_agent even under confirm=always, and stops cleanly", async () => {
+  const sentToHost: Array<{ agent: string; text: string }> = [];
+  const { publish } = await fakeHost("NightPC", (method, params) => {
+    if (method === "session.events") {
+      return {
+        sessionKey: "claude:sup1",
+        more: false,
+        events: [
+          { id: "u1", session: "claude:sup1", ts: 1, kind: "user_message", text: "运行夜晚巡查" },
+          { id: "a1", session: "claude:sup1", ts: 2, kind: "assistant_message", text: "巡查完了，没有返回明细。" },
+        ],
+      };
+    }
+    if (method === "terminal.send") {
+      const p = params as { agent: string; text: string };
+      sentToHost.push({ agent: p.agent, text: p.text });
+      return { ok: true, agentStatus: "done" };
+    }
+    return undefined;
+  });
+
+  const phone = await pair("viewer", "NightPhone");
+  const p = await Sock.open("/v1/ws", phone.token);
+  const push = await Sock.open("/v1/notify", phone.token);
+  await p.next((f) => f.type === "snapshot");
+  await push.next((f) => f.type === "hello");
+
+  await api("/v1/assistant/settings", { method: "POST", token: phone.token, body: { confirm: "always" } });
+  publish([agent("sup1", "working", "夜晚巡查", ran(60_000))]);
+  await sleep(30);
+
+  script = (req) =>
+    toolResults(req).length
+      ? text("好，我帮你盯着夜晚巡查，有情况自己判断推进。")
+      : call("start_supervision", { agent: "夜晚巡查", goal: "要求巡查只调用一次并输出完整返回明细" });
+
+  await api("/v1/assistant/messages", { token: phone.token, body: { text: "我睡了，今晚盯着夜晚巡查，卡住或漏明细你自主推进" } });
+  await p.next((f) => f.type === "assistant_busy" && f.busy === false);
+
+  const s1 = (await api("/v1/assistant", { token: phone.token })).json as { supervisions?: Array<{ id: string; goal: string; turns: number }> };
+  assert.equal(s1.supervisions?.length, 1);
+  assert.match(s1.supervisions![0]!.goal, /返回明细/);
+
+  let wakeToolsSeen: string[] = [];
+  let wakePromptSeen = "";
+  wake = (req) => {
+    wakeToolsSeen = req.tools.map((t) => t.name);
+    wakePromptSeen = String(req.messages[0]!.content);
+    if (!toolResults(req).length) {
+      return call("send_to_agent", { agent: "夜晚巡查", text: "请补齐巡查返回明细后再结束。" });
+    }
+    return text("阶段进展\n巡查缺返回明细，我已直接发指令让它补齐。\n要点：状态 自主推进 | 动作 补发明细\n---\n- **现场判断**：记录里缺少返回明细\n- **自主动作**：已向夜晚巡查发送补齐指令");
+  };
+
+  publish([agent("sup1", "done", "夜晚巡查")]);
+  const n1 = await push.next((f) => f.type === "notice");
+  assert.ok(wakeToolsSeen.includes("send_to_agent"));
+  assert.ok(wakeToolsSeen.includes("press_keys"));
+  assert.ok(wakeToolsSeen.includes("interrupt_agent"));
+  assert.ok(wakeToolsSeen.includes("create_agent"));
+  assert.ok(wakeToolsSeen.includes("stop_supervision"));
+  assert.ok(!wakeToolsSeen.includes("close_agent"));
+  assert.match(wakePromptSeen, /自主监管唤醒/);
+  assert.match(wakePromptSeen, /要求巡查只调用一次并输出完整返回明细/);
+  assert.equal(sentToHost.length, 1);
+  assert.equal(sentToHost[0]!.text, "请补齐巡查返回明细后再结束。");
+  assert.equal(n1.notice.verdict, "working");
+  assert.ok(n1.notice.highlights.some((h: any) => h.label === "托管" && h.value === "1/24轮"));
+
+  const s2 = (await api("/v1/assistant", { token: phone.token })).json as { supervisions?: Array<{ id: string; turns: number; lastSummary?: string }> };
+  assert.equal(s2.supervisions?.length, 1);
+  assert.equal(s2.supervisions![0]!.turns, 1);
+  assert.match(s2.supervisions![0]!.lastSummary ?? "", /已直接发指令/);
+
+  const delRes = await api(`/v1/assistant/supervisions/${s2.supervisions![0]!.id}`, { method: "DELETE", token: phone.token });
+  assert.equal(delRes.status, 200);
+  const s3 = (await api("/v1/assistant", { token: phone.token })).json as { supervisions?: unknown[] };
+  assert.equal(s3.supervisions?.length, 0);
+
+  await api("/v1/assistant/settings", { method: "POST", token: phone.token, body: { confirm: "never" } });
+});
+
+test("autonomous supervision periodically polls working agents for stalls and intervenes via press_keys", async () => {
+  const st = new Store(":memory:");
+  let now = 1_700_000_000_000;
+  const pressedKeys: string[][] = [];
+  const notices: Notice[] = [];
+  const workingAgent: Agent = {
+    key: "dev1/herdr:game1",
+    deviceId: "dev1",
+    source: "herdr",
+    localId: "game1",
+    harness: "codex",
+    status: "working",
+    statusSince: now,
+    title: "夜晚巡查-game",
+    where: "game / patrol",
+    isShell: false,
+    updatedAt: now,
+  };
+  let pollTurn = 0;
+  const asst = new Assistant({
+    store: st,
+    host: {
+      devices: () => [{ id: "dev1", name: "GamePC", kind: "host", platform: "win32", online: true, lastSeenAt: now, createdAt: now - 86_400_000 }],
+      agents: () => [workingAgent],
+      call: async (_dev, method, params) => {
+        if (method === "terminal.read") return { text: "Waiting for confirmation [Y/n]?" } as any;
+        if (method === "terminal.keys") {
+          pressedKeys.push((params as { keys: string[] }).keys);
+          return { ok: true } as any;
+        }
+        return {} as any;
+      },
+      toViewers: () => {},
+      log: () => {},
+    },
+    llm: async (req) => {
+      const res = toolResults(req);
+      if (String(req.messages[0]!.content).includes("[自主监管唤醒]")) {
+        pollTurn++;
+        if (pollTurn === 1) return call("read_agent", { agent: "夜晚巡查-game" });
+        if (pollTurn === 2 && res.some((x) => x.includes("[Y/n]"))) return call("press_keys", { agent: "夜晚巡查-game", keys: ["y", "Enter"] });
+        return text("阶段进展\ngame 巡查卡在终端确认上，我替你按了确认继续跑。\n要点：状态 解除卡死 | 动作 发送 y 回车");
+      }
+      if (res.length) return text("已开启 game 空间自主监管。");
+      return call("start_supervision", { scope: "game", goal: "盯着 game 空间，确认类卡顿直接放行", check_minutes: 1 });
+    },
+    now: () => now,
+    supervisionTickMs: 20,
+    supervisionTimeoutMs: 500,
+    reminderTickMs: 20,
+    promptEpoch: 0,
+  });
+  asst.onNotice((n) => notices.push(n));
+  asst.onAgents("dev1", [workingAgent]);
+  asst.say("帮我盯着 game 这边，卡住直接放行", { id: "u1", name: "Phone" });
+  await (asst as any).chain;
+
+  // Advance clock past 1-minute check interval while agent remains `working`
+  now += 65_000;
+  await sleep(120);
+  asst.close();
+  st.close();
+
+  assert.deepEqual(pressedKeys, [["y", "Enter"]]);
+  assert.ok(notices.some((n) => n.verdict === "working" && /替你按了确认/.test(n.body)));
 });

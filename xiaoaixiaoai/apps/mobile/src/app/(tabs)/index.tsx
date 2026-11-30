@@ -16,6 +16,7 @@ import { ConnectionBanner } from "../../components/agents";
 import { mdStyles } from "../../components/chat";
 import { TimeDividerChip, useChatMarkdownRules } from "../../components/chat-ui";
 import { CallBar, CallScreen } from "../../components/CallScreen";
+import { ArtworkGallery } from "../../components/media";
 import { AgentLink, NoticeBubble } from "../../components/notice";
 import { MessageActions, QuoteComposerBanner, QuoteSnippet } from "../../components/quote-ui";
 import { RemindersSheet } from "../../components/reminders";
@@ -57,6 +58,8 @@ export default function AssistantScreen() {
   const loaded = useAssistant((s) => s.loaded);
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
+  const supervisions = useAssistant((s) => s.supervisions);
+  const badgeCount = reminders.length + supervisions.length;
   const speakingItemId = useChatVoice((s) => s.speakingItemId);
   const pttState = useChatVoice((s) => s.pttState);
   const pttLevel = useChatVoice((s) => s.pttLevel);
@@ -236,10 +239,10 @@ export default function AssistantScreen() {
           <IconTile icon="wallet" tone="plain" size={40} onPress={() => router.push("/ledger")} a11y="微信账单与攒钱规划" />
         ) : null}
         <View>
-          <IconTile icon="bell" tone="plain" size={40} onPress={() => setShowReminders(true)} a11y={`提醒，${reminders.length} 个`} />
-          {reminders.length ? (
+          <IconTile icon="bell" tone="plain" size={40} onPress={() => setShowReminders(true)} a11y={`提醒与托管，${badgeCount} 个`} />
+          {badgeCount ? (
             <View pointerEvents="none" style={{ position: "absolute", right: 4, top: 4, minWidth: 16, height: 16, borderRadius: 8, backgroundColor: p.primary, alignItems: "center", justifyContent: "center", paddingHorizontal: 3 }}>
-              <Text style={{ color: p.onPrimary, fontSize: 10, fontFamily: fonts.bodyBold }}>{reminders.length}</Text>
+              <Text style={{ color: p.onPrimary, fontSize: 10, fontFamily: fonts.bodyBold }}>{badgeCount}</Text>
             </View>
           ) : null}
         </View>
@@ -345,6 +348,7 @@ export default function AssistantScreen() {
                     speakingId={speakingItemId}
                     onCopy={copyText}
                     onQuote={quoteItem}
+                    onSaved={setToast}
                     onError={setToast}
                   />
                 )
@@ -468,7 +472,7 @@ export default function AssistantScreen() {
           </Dialog.Actions>
         </Dialog>
       </Portal>
-      <RemindersSheet visible={showReminders} reminders={reminders} name={NAME} onDismiss={() => setShowReminders(false)} />
+      <RemindersSheet visible={showReminders} reminders={reminders} supervisions={supervisions} name={NAME} onDismiss={() => setShowReminders(false)} />
 
       <Snackbar visible={!!toast || !!callMessage} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} duration={3000} wrapperStyle={{ bottom: 90 }}>
         {toast ?? callMessage ?? ""}
@@ -554,6 +558,7 @@ const Bubble = memo(function Bubble({
   speakingId,
   onCopy,
   onQuote,
+  onSaved,
   onError,
 }: {
   item: AssistantItem;
@@ -562,12 +567,14 @@ const Bubble = memo(function Bubble({
   speakingId: string | null;
   onCopy: (text: string) => void;
   onQuote: (q: ReplyQuote) => void;
+  onSaved: (m: string) => void;
   onError: (m: string) => void;
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = useMemo(() => mdStyles(p, scale), [p, scale]);
   const rules = useChatMarkdownRules();
+  const [stepsOpen, setStepsOpen] = useState(false);
   const speaking = speakingId === item.id;
   const toggleSpeak = useCallback(async () => {
     if (speaking) {
@@ -589,6 +596,8 @@ const Bubble = memo(function Bubble({
         onToggleSpeak={voice && (item.notice.body || item.text) ? () => void toggleSpeak() : undefined}
         onCopy={onCopy}
         onQuote={onQuote}
+        onSaved={onSaved}
+        onError={onError}
       />
     );
   }
@@ -614,20 +623,78 @@ const Bubble = memo(function Bubble({
   const callCaption = item.id.startsWith("v-") && item.via === "voice";
   const canSpeak = voice && !item.error && !!item.text.trim();
   const hasCopyable = !item.error && !!item.text.trim();
+  const steps = item.steps?.filter(Boolean) ?? [];
   return (
-    <View style={[{ alignSelf: "flex-start", gap: 4 }, !callCaption && hasList(item.text) ? { width: "92%" } : { maxWidth: "92%" }]}>
-      <View style={{ backgroundColor: item.error ? p.errorContainer : p.reply, borderWidth: 1, borderColor: p.divider, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingVertical: 4 }}>
+    <View style={[{ alignSelf: "flex-start", gap: 5 }, !callCaption && (hasList(item.text) || steps.length > 0) ? { width: "94%" } : { maxWidth: "94%" }]}>
+      <View
+        style={{
+          backgroundColor: item.error ? p.errorContainer : p.reply,
+          borderWidth: 1,
+          borderColor: item.error ? p.error : p.divider,
+          borderRadius: radius.card,
+          borderBottomLeftRadius: 6,
+          paddingHorizontal: space.md + 2,
+          paddingVertical: space.sm + 2,
+          gap: 6,
+          shadowColor: p.shadow,
+          shadowOpacity: p.dark ? 0 : 0.06,
+          shadowRadius: 6,
+          shadowOffset: { width: 0, height: 2 },
+          elevation: p.dark ? 0 : 1,
+        }}
+      >
+        {steps.length > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: stepsOpen }}
+            onPress={() => setStepsOpen((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5 }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+                borderRadius: radius.pill,
+                backgroundColor: p.surface,
+                borderWidth: 1,
+                borderColor: p.divider,
+              }}
+            >
+              <CuteIcon name="working" size={11} color={p.skyText} strokeWidth={2.4} />
+              <Text style={{ color: p.skyText, fontSize: 11.5, fontFamily: fonts.bodyBold }}>
+                {stepsOpen ? `已核查 ${steps.length} 步` : steps.length === 1 ? steps[0] : `${steps[0]} · 等 ${steps.length} 步`}
+              </Text>
+              {steps.length > 1 ? <MaterialCommunityIcons name={stepsOpen ? "chevron-up" : "chevron-down"} size={13} color={p.faint} /> : null}
+            </View>
+            {stepsOpen && steps.length > 1
+              ? steps.map((s, idx) => (
+                  <View
+                    key={`${s}-${idx}`}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 2,
+                      borderRadius: radius.pill,
+                      backgroundColor: p.surface2,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                    }}
+                  >
+                    <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{s}</Text>
+                  </View>
+                ))
+              : null}
+          </Pressable>
+        ) : null}
         {callCaption ? (
-          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale, paddingVertical: 5 }}>{item.text}</Text>
+          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale, paddingVertical: 2 }}>{item.text}</Text>
         ) : (
           <Markdown style={styles} rules={rules}>{fixCjkEmphasis(item.text || "…")}</Markdown>
         )}
+        {item.images?.length ? <ArtworkGallery images={item.images} onSaved={onSaved} onError={onError} /> : null}
       </View>
-      {item.steps?.length ? (
-        <Text style={{ color: p.faint, fontSize: 12, paddingHorizontal: 4 }} numberOfLines={2}>
-          {item.steps.join(" · ")}
-        </Text>
-      ) : null}
       <Meta
         item={item}
         speaking={speaking}

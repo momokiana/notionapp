@@ -37,6 +37,9 @@ export type CuteIconName =
   | "blocked"
   | "done"
   | "idle"
+  | "partial"
+  | "review"
+  | "quota"
   | "chevronDown"
   | "captions"
   | "captionsOff"
@@ -310,6 +313,28 @@ function shape(name: CuteIconName, ink: string, fill: string, w: number) {
         <G>
           <Circle cx={12} cy={12} r={8.5} {...body} />
           <Path d="M8.3 12.3 L11 15 L15.9 9.4" {...line} />
+        </G>
+      );
+    case "partial":
+      return (
+        <G>
+          <Circle cx={12} cy={12} r={8.5} {...body} />
+          <Path d="M12 3.5 A8.5 8.5 0 0 1 12 20.5 Z" fill={ink} fillOpacity={0.28} stroke="none" />
+          <Path d="M12 7.5 V12.3 L15.2 14.2" {...line} />
+        </G>
+      );
+    case "review":
+      return (
+        <G>
+          <Rect x={5} y={4} width={14} height={16} rx={3.5} {...body} />
+          <Path d="M8.5 9.5 H15.5 M8.5 13.5 L10.8 15.8 L15.5 11.2" {...line} />
+        </G>
+      );
+    case "quota":
+      return (
+        <G>
+          <Circle cx={12} cy={12} r={8.5} {...body} />
+          <Path d="M13 7.5 L9.5 12.5 H12.5 L11 16.5 L14.5 11.5 H11.5 Z" fill={ink} stroke={ink} strokeWidth={0.8} strokeLinejoin="round" />
         </G>
       );
     case "idle":

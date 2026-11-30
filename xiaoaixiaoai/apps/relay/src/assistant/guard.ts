@@ -5,7 +5,7 @@
  * when its conversation was read after the send. A claim with nothing behind
  * it is replaced by the plain fact.
  */
-import type { AssistantAction } from "@xiaoaixiaoai/protocol";
+import type { ArtworkImage, AssistantAction } from "@xiaoaixiaoai/protocol";
 
 /** What one run of the model really did. */
 export interface RunFacts {
@@ -13,11 +13,13 @@ export interface RunFacts {
   actions: Array<{ kind: AssistantAction["kind"]; state: AssistantAction["state"]; agent?: string; title?: string; result?: string; seq: number }>;
   /** Agents whose conversation or terminal it read, with when (same counter as actions). */
   reads: Array<{ agent: string; seq: number }>;
+  /** Artwork/images fetched from hosts during this run to attach to the assistant bubble. */
+  images: ArtworkImage[];
   seq: number;
 }
 
 export function newFacts(): RunFacts {
-  return { actions: [], reads: [], seq: 0 };
+  return { actions: [], reads: [], images: [], seq: 0 };
 }
 
 /** "发过去了", "递到了", "已经告诉它了", "转达了": the message reached the other side. */

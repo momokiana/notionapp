@@ -1,6 +1,7 @@
 package dev.notifier.xiaoaixiaoai.bridge
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -12,11 +13,14 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import expo.modules.kotlin.Promise
 import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -158,4 +162,53 @@ object ImagePick {
     } catch (_: Throwable) {
       null
     }
+
+  /** Downloads an image from an authenticated relay URL (or data URL) and saves it to Pictures/小爱小爱. */
+  fun saveToGallery(context: Context, rawUrl: String, token: String?, fileName: String, mime: String): String {
+    val bytes: ByteArray = if (rawUrl.startsWith("data:", ignoreCase = true)) {
+      val comma = rawUrl.indexOf(',')
+      if (comma < 0) error("图片数据格式不对")
+      Base64.decode(rawUrl.substring(comma + 1), Base64.DEFAULT)
+    } else {
+      val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 30_000
+        if (!token.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $token")
+      }
+      try {
+        val code = conn.responseCode
+        if (code !in 200..299) error("拉取图片失败（HTTP $code）")
+        conn.inputStream.use { it.readBytes() }
+      } finally {
+        conn.disconnect()
+      }
+    }
+    if (bytes.isEmpty()) error("图片内容是空的")
+    val safeName = fileName.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]+"), "_").ifBlank { "artwork.png" }
+    val safeMime = mime.ifBlank { "image/png" }
+    val values = ContentValues().apply {
+      put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+      put(MediaStore.Images.Media.MIME_TYPE, safeMime)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/小爱小爱")
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+      }
+    }
+    val resolver = context.contentResolver
+    val itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("无法写入系统相册")
+    try {
+      resolver.openOutputStream(itemUri)?.use { out ->
+        out.write(bytes)
+        out.flush()
+      } ?: error("无法打开相册输出流")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+        resolver.update(itemUri, done, null, null)
+      }
+    } catch (e: Throwable) {
+      resolver.delete(itemUri, null, null)
+      throw e
+    }
+    return safeName
+  }
 }

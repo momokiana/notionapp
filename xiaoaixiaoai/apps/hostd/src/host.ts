@@ -37,6 +37,7 @@ import { base, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
 import { FILES_DIR, checkFiles, putLocal, putThrough, type CheckedFile } from "./put.ts";
+import { defaultImageRoots, readSafeImage } from "./media.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import type { HostConfig } from "./config.ts";
 import { RuntimeError, encodeRuntimeLocalId, encodeRuntimeSessionKey, parseRuntimeTarget, type RuntimeSessions } from "./runtime-sessions.ts";
@@ -1170,6 +1171,22 @@ export class Host {
         throw new RpcFailure("internal", `图片没能放到这台电脑上：${msg}`);
       }
     },
+    "media.get": async (p) => {
+      if (typeof p?.path !== "string" || !p.path.trim()) {
+        throw new RpcFailure("bad_request", "需要提供图片路径 path");
+      }
+      const agent = typeof p.agent === "string" && p.agent.trim() ? this.agents.find((x) => x.key === p.agent || x.localId === p.agent) : undefined;
+      const cwds = this.agents.map((x) => x.cwd).filter((c): c is string => Boolean(c));
+      try {
+        return await readSafeImage(p.path, {
+          cwd: agent?.cwd,
+          extraRoots: defaultImageRoots([this.filesDir, ...cwds]),
+        });
+      } catch (e) {
+        const msg = (e as Error).message;
+        throw new RpcFailure(/找不到/.test(msg) ? "not_found" : "forbidden", msg);
+      }
+    },
     "session.events": async (p, from) => {
       const a = this.resolve(p.agent);
       if (a.source === "runtime") {
@@ -1589,6 +1606,7 @@ export class Host {
         requestId: p.requestId,
         text: p.text,
         ...(typeof p.speed === "number" && Number.isFinite(p.speed) ? { speed: p.speed } : {}),
+        ...(typeof p.mood === "string" && p.mood.trim() ? { mood: p.mood.trim() } : {}),
       });
     },
     "voice.cancel": async (p, from) => this.voiceAccess(from).cancel(typeof p?.requestId === "string" ? p.requestId : undefined),

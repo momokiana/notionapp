@@ -26,7 +26,7 @@ const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  record({ event: "cmd", cmd: msg.cmd, requestId: msg.requestId });
+  record({ event: "cmd", cmd: msg.cmd, requestId: msg.requestId, ...(msg.mood ? { mood: msg.mood } : {}) });
   if (msg.cmd === "cancel") {
     if (msg.requestId) cancelled.add(msg.requestId);
     process.stdout.write(JSON.stringify({ id: msg.id, ok: true, cancelled: true }) + "\\n");
@@ -127,6 +127,10 @@ test("LocalVoiceBridge loads lazily, queues requests, cancels cleanly, and relea
   assert.equal(fx.logs().filter((e) => e.event === "spawn").length, 2);
 
   // Explicit release() kills active worker right away without hanging in-flight calls.
+  const moodRes = await fx.bridge.synthesize({ requestId: randomUUID(), text: "辛苦啦。", mood: "soft" });
+  assert.equal(moodRes.chunksBase64.length, 1);
+  assert.ok(fx.logs().some((e) => e.event === "cmd" && e.cmd === "synthesize" && e.mood === "soft"));
+
   const inflight = fx.bridge.synthesize({ requestId: randomUUID(), text: "挂断前。" });
   const released = await fx.bridge.release();
   assert.deepEqual(released, { released: true });

@@ -57,6 +57,8 @@ interface XiaoaiNativeModule {
    * each a base64 JPEG whose longest side is at most `maxSide`. Cancelled: [].
    */
   pickImages?(max: number, maxSide: number, quality: number): Promise<PickedImage[]>;
+  /** Saves an authenticated relay media image or data URL into the phone's Pictures/小爱小爱 album. */
+  saveImage?(url: string, token: string | null, name: string, mime: string): Promise<string>;
   addListener(event: "onCall", fn: (e: { state: "connecting" | "ready" | "ended"; message?: string; muted?: boolean }) => void): EventSubscription;
   addListener(event: "onCallEvent", fn: (e: { json: string }) => void): EventSubscription;
   addListener(event: "onLevel", fn: (e: { mic: number; out: number }) => void): EventSubscription;

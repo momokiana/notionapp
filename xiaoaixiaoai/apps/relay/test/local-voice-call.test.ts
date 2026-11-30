@@ -232,6 +232,24 @@ test("LocalVoiceCall bridges warmup, VAD, transcribe, LLM turn, 48kHz audio chun
     "interrupted reply should record only spoken prefix with ellipsis",
   );
 
+  // Turn 2.5: explicit [mood:serious] tag is stripped cleanly from transcript/thread and routed with spoken normalization.
+  slowSynth = false;
+  calls.length = 0;
+  nextReply = "[mood:serious] 注意一下，v0.3.7 有个检查点挂了。先别合并！";
+  live.ws.send(makeLoudPcm16k(8), { binary: true });
+  live.ws.send(makeSilencePcm16k(22), { binary: true });
+  await live.next((f) => f.action === "input.transcript.done");
+  const startedMood = await live.next((f) => f.action === "response.audio.started");
+  const moodOutDone = await live.next((f) => f.action === "output.transcript.done" && f.data?.run_id === startedMood.data.run_id);
+  assert.equal(moodOutDone.data.text, "注意一下，v0.3.7 有个检查点挂了。先别合并！");
+  await live.next((f) => f.action === "response.audio.done");
+  await live.next((f) => f.action === "response.ended" && f.data?.status === "completed");
+  live.ws.send(JSON.stringify({ action: "playback.completed", run_id: startedMood.data.run_id, turn_id: startedMood.data.turn_id }));
+  const moodSynths = calls.filter((c) => c.method === "voice.synthesize");
+  assert.equal(moodSynths.length, 2);
+  assert.ok(moodSynths.every((c) => c.params.mood === "serious"));
+  assert.ok(moodSynths[0]!.params.text.includes("零点三点七"));
+
   // Turn 3: barge-in while TTS synthesize is slow.
   slowSynth = true;
   nextReply = "好的，我正在帮你查看所有项目的最新状态，请稍等一下。";

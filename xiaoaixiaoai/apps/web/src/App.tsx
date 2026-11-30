@@ -43,6 +43,7 @@ import { createRelayApi, loadAuth, saveAuth, type StoredAuth } from "./lib/api";
 import { base64ToBytes, PcmStreamPlayer, VoiceNoteRecorder, WebLiveCall, type LiveCallSnapshot } from "./lib/audio";
 import { RelaySocket, type WsStatus } from "./lib/relay-ws";
 import { AgentInspector } from "./components/AgentInspector";
+import { ArtworkGallery } from "./components/ArtworkGallery";
 import { CallOverlay } from "./components/CallOverlay";
 import { LedgerView } from "./components/LedgerView";
 import { LoginView } from "./components/LoginView";
@@ -60,6 +61,36 @@ const STATUS_LABEL: Record<AgentStatus, string> = {
   idle: "空闲",
   unknown: "未知",
 };
+
+const ACTION_STATE_LABEL: Record<string, string> = {
+  pending: "等你确认",
+  running: "正在执行",
+  done: "已完成",
+  cancelled: "已取消",
+  failed: "失败了",
+  expired: "已作废",
+};
+
+const VERDICT_LABELS: Record<string, string> = {
+  ok: "已跑通",
+  partial: "部分完成",
+  review: "待验收",
+  working: "阶段进展",
+  decide: "等你拍板",
+  failed: "报错卡住",
+  quota: "限流停机",
+  stopped: "中途停下",
+  reminder: "提醒",
+};
+
+function noticeVerdictMeta(n?: AssistantItem["notice"]): { key: string; label: string; subject: string } {
+  if (!n) return { key: "reminder", label: "进展汇报", subject: "进度通知" };
+  const key = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "done" ? "ok" : n.kind === "progress" ? "working" : "reminder");
+  const label = n.stage?.trim() || VERDICT_LABELS[key] || "进展汇报";
+  const parts = n.title.split(" · ");
+  const subject = parts.length > 1 ? parts[0]! : n.title || "进展汇报";
+  return { key, label, subject };
+}
 
 function fmtClock(ts: number): string {
   const d = new Date(ts);
@@ -748,9 +779,29 @@ export function App() {
                 </div>
               </div>
 
-              {/* Active reminders strip */}
-              {assistant && assistant.reminders.length > 0 && (
+              {/* Active supervisions & reminders strip */}
+              {assistant && ((assistant.supervisions?.length ?? 0) > 0 || assistant.reminders.length > 0) && (
                 <div style={{ padding: "8px 16px", borderBottom: "1px solid var(--divider)", display: "flex", flexWrap: "wrap", gap: 6, background: "var(--surface-2)" }}>
+                  {(assistant.supervisions ?? []).map((s) => (
+                    <span
+                      key={s.id}
+                      className="tag"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 8px", borderColor: "var(--accent-border, var(--primary))", background: "var(--accent-container, var(--surface))" }}
+                      title={s.lastSummary ? `${s.goal}\n最近：${s.lastSummary}` : s.goal}
+                    >
+                      <span>
+                        托管[{s.scope || "目标"}]：{s.goal.slice(0, 32)}{s.goal.length > 32 ? "…" : ""}（{s.turns}/{s.maxTurns}轮）
+                      </span>
+                      <button
+                        type="button"
+                        style={{ border: "none", background: "transparent", padding: 0, display: "inline-flex" }}
+                        onClick={() => void api.stopSupervision(s.id).then(() => refreshAssistant())}
+                        title="停止此自主托管"
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
                   {assistant.reminders.map((r) => (
                     <span key={r.id} className="tag" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 8px" }}>
                       <span>提醒：{r.text}</span>
@@ -791,20 +842,36 @@ export function App() {
 
                   if (item.role === "notice") {
                     const n = item.notice;
+                    const meta = noticeVerdictMeta(n);
                     return (
                       <React.Fragment key={item.id}>
                         {showDivider && <div className="time-divider">{fmtClock(item.ts)}</div>}
                         <div className="msg-row notice">
-                          <div className={`notice-card ${n?.kind === "blocked" ? "blocked" : ""}`}>
+                          <div className={`notice-card verdict-${meta.key}`}>
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: 700, marginBottom: 4 }}>
-                                {n?.title || "进度通知"}
+                              <div className="notice-head">
+                                <span className={`notice-badge verdict-${meta.key}`}>{meta.label}</span>
+                                <span className="notice-subject">{meta.subject}</span>
+                                <span className="notice-time">{fmtClock(item.ts)}</span>
                               </div>
-                              <div style={{ fontSize: 13.5, lineHeight: 1.55 }}>{n?.body || item.text}</div>
+                              <div className="notice-body">{n?.body || item.text}</div>
+                              {n?.highlights && n.highlights.length > 0 && (
+                                <div className="notice-highlights">
+                                  {n.highlights.map((h, hIdx) => (
+                                    <span key={`${h.label}-${hIdx}`} className={`highlight-pill tone-${h.tone ?? "info"}`}>
+                                      <span className="highlight-label">{h.label}</span>
+                                      <strong className="highlight-value">{h.value}</strong>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                               {n?.details && (
-                                <div style={{ marginTop: 6, fontSize: 12.5, color: "var(--muted)" }}>
+                                <div className="notice-details">
                                   <Markdown text={n.details} />
                                 </div>
+                              )}
+                              {n?.images && n.images.length > 0 && (
+                                <ArtworkGallery images={n.images} server={auth.server} token={auth.token} />
                               )}
                             </div>
                             <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
@@ -821,6 +888,13 @@ export function App() {
                                 {speakingItemId === item.id ? <Square size={11} /> : <Volume2 size={11} />}
                                 {speakingItemId === item.id ? "停止" : "朗读"}
                               </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                onClick={() => setQuote(item)}
+                              >
+                                <CornerUpLeft size={11} /> 引用
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -836,7 +910,8 @@ export function App() {
                         {!isUser && <img src="./aimisi-avatar.jpg" alt={assistantName} className="msg-avatar" />}
                         <div className="bubble">
                           {item.steps && item.steps.length > 0 && (
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 6 }}>
+                            <div className="steps-strip">
+                              <span className="steps-label">已核查</span>
                               {item.steps.map((s, i) => (
                                 <span key={i} className="tag">
                                   {s}
@@ -849,6 +924,10 @@ export function App() {
                             <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
                           ) : (
                             <Markdown text={item.text} />
+                          )}
+
+                          {!isUser && item.images && item.images.length > 0 && (
+                            <ArtworkGallery images={item.images} server={auth.server} token={auth.token} />
                           )}
 
                           {item.action && (
@@ -876,7 +955,7 @@ export function App() {
                                 </div>
                               ) : (
                                 <span className="tag" style={{ alignSelf: "flex-start" }}>
-                                  状态：{item.action.state}
+                                  状态：{ACTION_STATE_LABEL[item.action.state] ?? item.action.state}
                                 </span>
                               )}
                             </div>

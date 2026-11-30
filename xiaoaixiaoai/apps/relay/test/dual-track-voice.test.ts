@@ -8,6 +8,12 @@ import { WebSocket } from "ws";
 import type { ServerFrame } from "@xiaoaixiaoai/protocol";
 import { Relay } from "../src/server.ts";
 import { chatSpeechSentences } from "../src/assistant/assistant.ts";
+import {
+  extractVoiceMood,
+  inferVoiceMood,
+  normalizeSpokenForTts,
+  stripPartialMoodPrefix,
+} from "../src/assistant/speech.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
 
 const ADMIN = "dual-track-test-admin-token-0123456789";
@@ -72,6 +78,22 @@ test("chatSpeechSentences strips markdown/code/urls and splits sentences cleanly
   assert.ok(!joined.includes("```"));
   assert.ok(!joined.includes("https://"));
   assert.ok(joined.includes("代码写在消息里了"));
+});
+
+test("mood tag extraction, partial draft guard, fallback inference, and spoken normalization", () => {
+  assert.deepEqual(extractVoiceMood("[mood:soft] 辛苦啦，早点睡。"), { mood: "soft", text: "辛苦啦，早点睡。" });
+  assert.deepEqual(extractVoiceMood("【语气:开心】 搞定啦！"), { mood: "cheerful", text: "搞定啦！" });
+  assert.equal(stripPartialMoodPrefix("[mood:so"), "");
+  assert.equal(stripPartialMoodPrefix("[mood:soft] 在呢"), "在呢");
+  assert.equal(inferVoiceMood("不好意思，测试报错挂了"), "serious");
+  assert.equal(inferVoiceMood("忙了一整天辛苦啦，早点休息吧"), "soft");
+  assert.equal(inferVoiceMood("太好了，全部跑通啦"), "cheerful");
+  assert.equal(inferVoiceMood("哈哈，这波同步率满分吧"), "tease");
+  assert.equal(inferVoiceMood("目前两个会话都在空闲"), "daily");
+  assert.equal(normalizeSpokenForTts("v0.3.7 进度 85% 了……好耶~"), "零点三点七 进度 百分之85 了，好耶。");
+  assert.equal(normalizeSpokenForTts("哇，太好了，全部搞定~"), "太好了，全部搞定。");
+  assert.equal(normalizeSpokenForTts("哇！这下终于跑通啦"), "这下终于跑通啦");
+  assert.equal(normalizeSpokenForTts("哼哼，这波赢麻啦"), "哈哈，这波赢麻啦");
 });
 
 test("replyMode defaults: text when voice disabled, voice when voice enabled", async () => {
@@ -304,6 +326,18 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
     (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText && f.item.spoken === true,
   );
   await vs.next((f) => f.type === "assistant_speech" && f.itemId === pttReply.item.id && f.phase === "done");
+
+  // 7. Explicit [mood:...] tag is stripped from visible bubble while routed to voice.synthesize across prefetched clauses.
+  voiceCalls.length = 0;
+  llmText = "[mood:soft] 忙了一整天辛苦啦，早点休息。明天我再陪你接着看。";
+  await api("/v1/assistant/messages", { token: phone.token, body: { text: "睡前聊两句" } });
+  const softItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.spoken === true && f.item.text === "忙了一整天辛苦啦，早点休息。明天我再陪你接着看。",
+  );
+  await vs.next((f) => f.type === "assistant_speech" && f.itemId === softItem.item.id && f.phase === "done");
+  const synthCalls = voiceCalls.filter((c) => c.method === "voice.synthesize");
+  assert.equal(synthCalls.length, 2);
+  assert.ok(synthCalls.every((c) => c.params.mood === "soft"));
 
   hs.close();
   vs.close();

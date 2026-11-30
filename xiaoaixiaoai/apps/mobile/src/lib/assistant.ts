@@ -15,6 +15,7 @@ import {
   type PersonaPresetSummary,
   type Reminder,
   type ServerFrame,
+  type Supervision,
 } from "@xiaoaixiaoai/protocol";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
@@ -33,6 +34,7 @@ interface AssistantStore {
   chatVoice: boolean;
   model: string | null;
   reminders: Reminder[];
+  supervisions: Supervision[];
   /** "always": the assistant asks before acting in typed chats. Unknown (older relay): null. Calls never wait. */
   confirm: AssistantConfirm | null;
   /** "voice": normal chat uses voice + text dual-track; "text": silent text bubbles only. */
@@ -57,6 +59,7 @@ export const useAssistant = create<AssistantStore>()(() => ({
   chatVoice: false,
   model: null,
   reminders: [],
+  supervisions: [],
   confirm: null,
   replyMode: "text",
   loaded: false,
@@ -98,6 +101,7 @@ export function applyAssistantState(s: AssistantState): void {
     chatVoice: s.settings?.replyMode !== undefined,
     model: s.model ?? null,
     reminders: s.reminders,
+    supervisions: s.supervisions ?? [],
     confirm: s.settings?.confirm ?? null,
     replyMode: s.settings?.replyMode ?? "text",
     loaded: true,
@@ -220,6 +224,12 @@ export async function cancelReminder(id: string): Promise<void> {
   }
   await api(`/v1/assistant/reminders/${encodeURIComponent(id)}`, { method: "DELETE" });
   useAssistant.setState((s) => ({ reminders: s.reminders.filter((r) => r.id !== id) }));
+}
+
+export async function stopSupervision(id: string): Promise<void> {
+  if (isMockServer(useSettings.getState().server)) return;
+  await api(`/v1/assistant/supervisions/${encodeURIComponent(id)}`, { method: "DELETE" });
+  useAssistant.setState((s) => ({ supervisions: s.supervisions.filter((x) => x.id !== id) }));
 }
 
 /** Whether the assistant asks before it acts ("always") or just does it ("never", the default). */

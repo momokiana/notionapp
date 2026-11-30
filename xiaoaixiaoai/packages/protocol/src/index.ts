@@ -351,6 +351,25 @@ export const PUT_LIMITS = {
   mimes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
 } as const;
 
+/** Limits for images fetched back from a host (`media.get`). */
+export const MEDIA_LIMITS = {
+  files: 6,
+  /** Keep base64 payload comfortably inside the relay's 8 MiB WebSocket frame. */
+  fileBytes: 5 * 1024 * 1024,
+  mimes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
+} as const;
+
+/** A completed artwork/image returned from an agent's computer and hosted via `/v1/media/:id`. */
+export interface ArtworkImage {
+  id: string;
+  name: string;
+  mime: string;
+  bytes: number;
+  deviceId?: string;
+  agentKey?: string;
+  path?: string;
+}
+
 /** The message an agent gets for a text with pictures: the text, then each picture's path on a line of its own. */
 export function textWithFiles(text: string, paths: string[]): string {
   return [text.trim(), ...paths].filter(Boolean).join("\n");
@@ -593,6 +612,14 @@ export interface RpcMethods {
    * Hosts before this call answer `unsupported`.
    */
   "terminal.put": { params: { agent: string; files: PutFile[] }; result: { paths: string[] } };
+  /**
+   * Reads a completed image file from the host (validated by magic bytes, size cap,
+   * and safe directory boundaries). Returns base64 image data.
+   */
+  "media.get": {
+    params: { agent?: string; path: string };
+    result: { name: string; mime: string; bytes: number; data: string };
+  };
   /** Conversation of the agent's matched Uniflo session, newest last. */
   "session.events": {
     /** `sub`: read a subagent session of this agent instead (from `session.children`). */
@@ -690,7 +717,7 @@ export interface RpcMethods {
     result: { text: string; cancelled?: boolean };
   };
   "voice.synthesize": {
-    params: { requestId: string; text: string; speed?: number };
+    params: { requestId: string; text: string; speed?: number; mood?: string };
     result: { sampleRate: number; chunksBase64: string[]; cancelled?: boolean };
   };
   "voice.cancel": { params: { requestId?: string }; result: { cancelled: boolean } };
@@ -802,17 +829,39 @@ export interface RuntimeTaskNoticeTarget {
   requestId: string;
 }
 
+export interface NoticeHighlight {
+  label: string;
+  value: string;
+  tone?: "ok" | "warn" | "error" | "info";
+}
+
 /** Something worth telling the person without being asked. */
 export interface Notice {
   id: string;
   kind: NoticeKind;
-  /** Short headline, e.g. 迁移脚本 · 跑完了. Also the phone notification title. */
+  /** Short headline, e.g. 迁移脚本 · 已跑通. Also the phone notification title. */
   title: string;
   /** The one sentence the assistant says about it. Also the phone notification text. */
   body: string;
-  /** What the assistant found when it looked: ok = it worked, decide = the person has to choose, failed = it did not work, stopped = it stopped without a clear result. */
+  /**
+   * What the assistant found when it looked:
+   * - ok: completed & verified
+   * - partial: main work done with caveats / unverified / remaining items
+   * - review: deliverable/plan ready for user inspection or acceptance
+   * - working: meaningful mid-flight progress / milestone update
+   * - decide: waiting on user decision, confirmation, or approval
+   * - failed: hit error, test failure, or crash
+   * - quota: rate-limited, quota exhausted, or disconnected
+   * - stopped: stopped or paused without a clear completion verdict
+   */
   verdict?: NoticeVerdict;
-  /** A few more lines for the chat (plain text or simple markdown); never read aloud. */
+  /** Short category badge label, e.g. "已跑通" / "部分完成" / "待验收" / "等你拍板". */
+  stage?: string;
+  /** Scannable key facts / metrics displayed as compact chips on the notice card. */
+  highlights?: NoticeHighlight[];
+  /** Completed artwork/image attachments returned by the agent. */
+  images?: ArtworkImage[];
+  /** Structured markdown details for the chat (never read aloud). */
   details?: string;
   agent?: string;
   /** Private computer-task notification, never inserted into the shared assistant history. */
@@ -820,7 +869,7 @@ export interface Notice {
   ts: number;
 }
 
-export type NoticeVerdict = "ok" | "decide" | "failed" | "stopped";
+export type NoticeVerdict = "ok" | "partial" | "review" | "working" | "decide" | "failed" | "quota" | "stopped";
 
 export interface AssistantItem {
   id: string;
@@ -833,6 +882,8 @@ export interface AssistantItem {
   spoken?: boolean;
   /** What the assistant looked at or did for this answer, one short label each. */
   steps?: string[];
+  /** Artwork/images fetched and attached to this assistant message. */
+  images?: ArtworkImage[];
   action?: AssistantAction;
   notice?: Notice;
   error?: boolean;
@@ -849,6 +900,29 @@ export interface Reminder {
   until?: "blocked" | "finished";
 }
 
+/**
+ * Long-running autonomous supervision goal opened when the user tells the
+ * assistant to watch/push tasks (e.g. overnight). The LLM decides when to wait,
+ * nudge (`send_to_agent`/`press_keys`/`interrupt_agent`/`create_agent`), stop, or escalate.
+ */
+export interface Supervision {
+  id: string;
+  /** User's goal, acceptance criteria, and supervision instructions. */
+  goal: string;
+  /** Specific agent key when watching one target; omitted when watching a scope/all. */
+  agent?: string;
+  /** Human-readable target label or scope filter (space/device/project keyword). */
+  scope?: string;
+  createdAt: number;
+  expiresAt: number;
+  /** How often (ms) to wake up for a stall check while a watched target stays `working`. */
+  checkEveryMs: number;
+  lastCheckedAt?: number;
+  turns: number;
+  maxTurns: number;
+  lastSummary?: string;
+}
+
 export interface AssistantState {
   items: AssistantItem[];
   /** True while the assistant is working on an answer. */
@@ -859,6 +933,8 @@ export interface AssistantState {
   voice: boolean;
   model?: string;
   reminders: Reminder[];
+  /** Active autonomous supervisions; omitted by older relays. */
+  supervisions?: Supervision[];
   /** Older relays leave it out: they always ask first. */
   settings?: AssistantSettings;
 }

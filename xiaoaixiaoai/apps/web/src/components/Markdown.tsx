@@ -94,7 +94,10 @@ export function Markdown({ text }: { text: string }) {
     }
     const h = /^(#{1,3})\s+(.+)$/.exec(line);
     if (h) {
-      blocks.push(<h3 key={k++}>{renderInline(h[2]!)}</h3>);
+      const level = h[1]!.length;
+      if (level === 1) blocks.push(<h1 key={k++}>{renderInline(h[2]!)}</h1>);
+      else if (level === 2) blocks.push(<h2 key={k++}>{renderInline(h[2]!)}</h2>);
+      else blocks.push(<h3 key={k++}>{renderInline(h[2]!)}</h3>);
       i++;
       continue;
     }

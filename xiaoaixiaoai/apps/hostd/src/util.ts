@@ -14,7 +14,11 @@ export function run(cmd: string, args: string[], opts: { timeoutMs?: number; inp
         else resolve(stdout);
       },
     );
-    if (opts.input !== undefined) child.stdin?.end(opts.input);
+    if (opts.input !== undefined) {
+      // Ignore EPIPE when a short-lived child exits before consuming stdin.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(opts.input);
+    }
   });
 }
 

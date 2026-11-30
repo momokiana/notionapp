@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+# WSL build & delta-deployment worker for scripts/release.mjs.
+# All machine-specific paths and targets are supplied via environment variables
+# (loaded by release.mjs from a gitignored .env.release or ~/.config/xiaoaixiaoai/release.env).
+set -euo pipefail
+
+cmd="${1:-}"
+if [ -z "$cmd" ]; then
+  echo "usage: release-wsl.sh <build|deploy-relay|deploy-wsl-hostd>" >&2
+  exit 2
+fi
+shift
+
+require_env() {
+  local missing=0
+  for k in "$@"; do
+    if [ -z "${!k:-}" ]; then
+      echo "missing required env: $k" >&2
+      missing=1
+    fi
+  done
+  [ "$missing" -eq 0 ] || exit 2
+}
+
+setup_tmp() {
+  require_env XIAOAI_WSL_TMP_DIR
+  mkdir -p "$XIAOAI_WSL_TMP_DIR"
+  RUN_TMP=$(mktemp -d "$XIAOAI_WSL_TMP_DIR/run.XXXXXX")
+  trap 'rm -rf "$RUN_TMP"' EXIT
+  export TMPDIR="$RUN_TMP"
+  export TEMP="$RUN_TMP"
+  export TMP="$RUN_TMP"
+  export JAVA_TOOL_OPTIONS="-XX:-UsePerfData -Djava.io.tmpdir=$RUN_TMP"
+  export GRADLE_OPTS="-XX:-UsePerfData -Djava.io.tmpdir=$RUN_TMP"
+}
+
+setup_toolchain_path() {
+  require_env XIAOAI_WSL_NODE_BIN
+  local bt_path=""
+  if [ -n "${XIAOAI_WSL_ANDROID_HOME:-}" ] && [ -d "$XIAOAI_WSL_ANDROID_HOME/build-tools" ]; then
+    local latest_bt
+    latest_bt=$(ls -1 "$XIAOAI_WSL_ANDROID_HOME/build-tools" | sort -V | tail -n 1 || true)
+    if [ -n "$latest_bt" ]; then
+      bt_path="$XIAOAI_WSL_ANDROID_HOME/build-tools/$latest_bt"
+    fi
+  fi
+  export PATH="$XIAOAI_WSL_NODE_BIN:$HOME/.local/bin${XIAOAI_WSL_JAVA_HOME:+:$XIAOAI_WSL_JAVA_HOME/bin}${bt_path:+:$bt_path}:$PATH"
+  if [ -n "${XIAOAI_WSL_JAVA_HOME:-}" ]; then
+    export JAVA_HOME="$XIAOAI_WSL_JAVA_HOME"
+  fi
+  if [ -n "${XIAOAI_WSL_ANDROID_HOME:-}" ]; then
+    export ANDROID_HOME="$XIAOAI_WSL_ANDROID_HOME"
+    export ANDROID_SDK_ROOT="$XIAOAI_WSL_ANDROID_HOME"
+  fi
+  if [ -n "${XIAOAI_WSL_GRADLE_USER_HOME:-}" ]; then
+    export GRADLE_USER_HOME="$XIAOAI_WSL_GRADLE_USER_HOME"
+  fi
+}
+
+sync_source_to_build_dir() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst/packages" "$dst/apps/mobile/modules" "$dst/apps/hostd" "$dst/apps/relay" "$dst/apps/web"
+
+  for f in package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json LICENSE NOTICE.md README.md MODIFICATIONS.md; do
+    if [ -e "$src/$f" ]; then
+      cp -f "$src/$f" "$dst/$f"
+    fi
+  done
+
+  rsync -a --delete "$src/scripts/" "$dst/scripts/"
+  if [ -d "$src/deploy" ]; then
+    mkdir -p "$dst/deploy"
+    rsync -a --delete "$src/deploy/" "$dst/deploy/"
+  fi
+  if [ -d "$src/docs" ]; then
+    mkdir -p "$dst/docs"
+    rsync -a --delete "$src/docs/" "$dst/docs/"
+  fi
+
+  for pkg in protocol update; do
+    if [ -d "$src/packages/$pkg" ]; then
+      mkdir -p "$dst/packages/$pkg"
+      rsync -a --delete --exclude=node_modules "$src/packages/$pkg/" "$dst/packages/$pkg/"
+    fi
+  done
+
+  for app in hostd relay web; do
+    if [ -d "$src/apps/$app" ]; then
+      mkdir -p "$dst/apps/$app"
+      rsync -a --delete \
+        --exclude=node_modules \
+        --exclude=data \
+        --exclude='*.db' \
+        --exclude='*.db-*' \
+        --exclude='.env' \
+        --exclude='.env.*' \
+        --exclude='__pycache__' \
+        "$src/apps/$app/" "$dst/apps/$app/"
+    fi
+  done
+
+  # Preserve apps/mobile/node_modules and apps/mobile/android across incremental builds.
+  rsync -a --delete "$src/apps/mobile/src/" "$dst/apps/mobile/src/"
+  rsync -a --delete "$src/apps/mobile/test/" "$dst/apps/mobile/test/"
+  rsync -a --delete "$src/apps/mobile/plugins/" "$dst/apps/mobile/plugins/"
+  rsync -a --delete "$src/apps/mobile/scripts/" "$dst/apps/mobile/scripts/"
+  rsync -a --delete "$src/apps/mobile/assets/" "$dst/apps/mobile/assets/"
+  rsync -a --delete "$src/apps/mobile/deps/" "$dst/apps/mobile/deps/"
+  rsync -a --delete \
+    --exclude=android/build \
+    --exclude=android/.gradle \
+    --exclude=android/.cxx \
+    "$src/apps/mobile/modules/xiaoaixiaoai-native/" \
+    "$dst/apps/mobile/modules/xiaoaixiaoai-native/"
+
+  for f in app.json package.json pnpm-lock.yaml tsconfig.json eslint.config.js metro.config.js; do
+    if [ -e "$src/apps/mobile/$f" ]; then
+      cp -f "$src/apps/mobile/$f" "$dst/apps/mobile/$f"
+    fi
+  done
+}
+
+ensure_ext4_deps() {
+  local dst="$1"
+  local lock_stamp="$dst/.release-lock.sha256"
+  local cur_hash
+  cur_hash=$(sha256sum "$dst/pnpm-lock.yaml" | awk '{print $1}')
+  local need_root=0
+  if [ ! -d "$dst/apps/hostd/node_modules" ] || [ ! -d "$dst/apps/relay/node_modules" ] || [ ! -f "$lock_stamp" ] || [ "$(cat "$lock_stamp" 2>/dev/null || true)" != "$cur_hash" ]; then
+    need_root=1
+  fi
+  if [ "$need_root" -eq 1 ]; then
+    echo "==> Syncing workspace dev/runtime node_modules in ext4 build cache"
+    (
+      cd "$dst"
+      if ! pnpm install --frozen-lockfile --ignore-scripts --offline --config.confirmModulesPurge=false; then
+        pnpm install --frozen-lockfile --ignore-scripts --config.confirmModulesPurge=false
+      fi
+    )
+    printf '%s\n' "$cur_hash" > "$lock_stamp"
+  fi
+
+  # Compare against .modules.yaml so warm ext4 node_modules aren't reinstalled needlessly.
+  local mob_stamp="$dst/apps/mobile/.release-lock.sha256"
+  local mob_hash
+  mob_hash=$(sha256sum "$dst/apps/mobile/pnpm-lock.yaml" | awk '{print $1}')
+  local mob_need=0
+  if [ ! -d "$dst/apps/mobile/node_modules" ]; then
+    mob_need=1
+  elif [ -f "$mob_stamp" ] && [ "$(cat "$mob_stamp" 2>/dev/null || true)" != "$mob_hash" ]; then
+    mob_need=1
+  elif [ ! -f "$mob_stamp" ] && [ "$dst/apps/mobile/pnpm-lock.yaml" -nt "$dst/apps/mobile/node_modules/.modules.yaml" ]; then
+    mob_need=1
+  fi
+  if [ "$mob_need" -eq 1 ]; then
+    echo "==> Syncing mobile node_modules in ext4 build cache"
+    (
+      cd "$dst/apps/mobile"
+      if ! pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts --offline --config.confirmModulesPurge=false; then
+        pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts --config.confirmModulesPurge=false
+      fi
+    )
+  fi
+  printf '%s\n' "$mob_hash" > "$mob_stamp"
+}
+
+run_checks() {
+  local dst="$1"
+  local scope="$2"
+  if [ "$scope" = "none" ]; then
+    echo "==> Skipping checks (--tests none)"
+    return 0
+  fi
+
+  echo "==> Running typecheck & unit tests on ext4 (scope=$scope)"
+  (
+    cd "$dst"
+    "$dst/packages/protocol/node_modules/.bin/tsc" -p "$dst/packages/protocol"
+    node --no-warnings --test "$dst"/packages/protocol/test/*.test.ts
+
+    if [ "$scope" = "all" ] || [ "$scope" = "server" ]; then
+      "$dst/packages/update/node_modules/.bin/tsc" -p "$dst/packages/update"
+      "$dst/apps/hostd/node_modules/.bin/tsc" -p "$dst/apps/hostd"
+      "$dst/apps/relay/node_modules/.bin/tsc" -p "$dst/apps/relay"
+      (cd "$dst/packages/update" && node --no-warnings --test test/*.test.ts)
+      (cd "$dst/apps/hostd" && node --no-warnings --test test/*.test.ts)
+      (cd "$dst/apps/relay" && node --no-warnings --test test/*.test.ts)
+      (cd "$dst" && node --no-warnings --test scripts/test/*.test.mjs)
+    fi
+
+    if [ "$scope" = "all" ] || [ "$scope" = "mobile" ]; then
+      (
+        cd "$dst/apps/mobile"
+        ./node_modules/.bin/tsc --noEmit
+        ./node_modules/.bin/eslint "src/**/*.{ts,tsx}" "modules/xiaoaixiaoai-native/index.ts"
+        node --no-warnings --test test/*.test.mjs
+      )
+    fi
+  )
+}
+
+build_web_if_requested() {
+  local src="$1"
+  local dst="$2"
+  local do_web="$3"
+  [ "$do_web" = "1" ] || return 0
+  echo "==> Building apps/web dist"
+  (
+    cd "$dst/apps/web"
+    if [ ! -d "$dst/apps/web/node_modules" ]; then
+      if ! pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts --offline --config.confirmModulesPurge=false; then
+        pnpm install --frozen-lockfile --ignore-workspace --ignore-scripts --config.confirmModulesPurge=false
+      fi
+    fi
+    ./node_modules/.bin/tsc --noEmit
+    ./node_modules/.bin/vite build
+  )
+  rsync -a --delete "$dst/apps/web/dist/" "$src/apps/web/dist/"
+}
+
+build_apk() {
+  local src="$1"
+  local dst="$2"
+  local version="$3"
+  local version_code="$4"
+  local force_prebuild="$5"
+
+  require_env XIAOAI_WSL_JAVA_HOME XIAOAI_WSL_ANDROID_HOME XIAOAI_WSL_GRADLE_USER_HOME XIAOAI_WSL_SIGNING_JSON
+  if [ ! -f "$XIAOAI_WSL_SIGNING_JSON" ]; then
+    echo "missing signing config: $XIAOAI_WSL_SIGNING_JSON" >&2
+    exit 1
+  fi
+
+  if [ "$force_prebuild" = "1" ] || [ ! -d "$dst/apps/mobile/android" ]; then
+    echo "==> Running expo prebuild --platform android --no-install"
+    (
+      cd "$dst/apps/mobile"
+      ./node_modules/.bin/expo prebuild --platform android --no-install
+    )
+  fi
+
+  local gradle_file="$dst/apps/mobile/android/app/build.gradle"
+  node -e '
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    const code = process.argv[2];
+    const name = process.argv[3];
+    const orig = fs.readFileSync(file, "utf8");
+    const next = orig
+      .replace(/versionCode\s+\d+/, "versionCode " + code)
+      .replace(/versionName\s+"[^"]*"/, "versionName \"" + name + "\"");
+    if (!next.includes("versionCode " + code) || !next.includes("versionName \"" + name + "\"")) {
+      throw new Error("failed to stamp versionCode/versionName in " + file);
+    }
+    fs.writeFileSync(file, next);
+  ' "$gradle_file" "$version_code" "$version"
+  grep -nE 'versionCode|versionName' "$gradle_file"
+
+  echo "==> Building signed release APK v$version (versionCode $version_code)"
+  python3 - "$dst/apps/mobile/android" "$RUN_TMP" "$XIAOAI_WSL_SIGNING_JSON" "${XIAOAI_WSL_MAVEN_PROXY:-}" <<'PY'
+import json, os, subprocess, sys
+
+project_dir, tmp_dir, signing_path, maven_proxy = sys.argv[1:5]
+with open(signing_path, encoding="utf-8") as fh:
+    s = json.load(fh)
+
+env = os.environ.copy()
+env["XIAOAI_SIGNING_STORE"] = s["storeFile"]
+env["XIAOAI_SIGNING_STORE_PASSWORD"] = s["storePassword"]
+env["XIAOAI_SIGNING_KEY_ALIAS"] = s["keyAlias"]
+env["XIAOAI_SIGNING_KEY_PASSWORD"] = s["keyPassword"]
+
+jvmargs = f"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -XX:-UsePerfData -Djava.io.tmpdir={tmp_dir}"
+gradle_args = [
+    ":app:assembleRelease",
+    "-PreactNativeArchitectures=arm64-v8a",
+    "-Pexpo.webp.animated=true",
+    "--no-parallel",
+    jvmargs,
+]
+
+if maven_proxy and os.path.isfile(maven_proxy):
+    cmd = [sys.executable, maven_proxy, "--project", project_dir, "--", *gradle_args]
+    rc = subprocess.run(cmd, env=env).returncode
+else:
+    cmd = ["./gradlew", "--no-daemon", "-I", "../deps/local-maven.gradle", *gradle_args]
+    rc = subprocess.run(cmd, cwd=project_dir, env=env).returncode
+sys.exit(rc)
+PY
+
+  local apk_out="$dst/apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+  local apk_dst="$src/dist/xiaoaixiaoai-$version-android-arm64.apk"
+  mkdir -p "$src/dist"
+  cp -f "$apk_out" "$apk_dst"
+
+  echo "==> Verifying APK badging, permissions, and signature"
+  aapt2 dump badging "$apk_dst" | sed -n '1,4p'
+  aapt2 dump permissions "$apk_dst" | grep -E 'POST_NOTIFICATIONS|VIBRATE|RECORD_AUDIO'
+  apksigner verify --print-certs "$apk_dst"
+}
+
+cmd_build() {
+  require_env XIAOAI_SRC_WSL XIAOAI_WSL_BUILD_DIR XIAOAI_RELEASE_VERSION XIAOAI_RELEASE_VERSION_CODE
+  setup_tmp
+  setup_toolchain_path
+
+  local src="$XIAOAI_SRC_WSL"
+  local dst="$XIAOAI_WSL_BUILD_DIR"
+  local version="$XIAOAI_RELEASE_VERSION"
+  local version_code="$XIAOAI_RELEASE_VERSION_CODE"
+  local test_scope="${XIAOAI_TEST_SCOPE:-auto}"
+  local do_apk="${XIAOAI_BUILD_APK:-1}"
+  local do_tarball="${XIAOAI_BUILD_TARBALL:-1}"
+  local do_web="${XIAOAI_BUILD_WEB:-0}"
+  local force_prebuild="${XIAOAI_FORCE_PREBUILD:-0}"
+
+  echo "==> Syncing source tree to ext4 build dir"
+  sync_source_to_build_dir "$src" "$dst"
+  ensure_ext4_deps "$dst"
+  build_web_if_requested "$src" "$dst" "$do_web"
+  run_checks "$dst" "$test_scope"
+
+  local sum_files=()
+  if [ "$do_apk" = "1" ]; then
+    build_apk "$src" "$dst" "$version" "$version_code" "$force_prebuild"
+    sum_files+=("xiaoaixiaoai-$version-android-arm64.apk")
+  fi
+
+  if [ "$do_tarball" = "1" ]; then
+    echo "==> Packing server & host bundle v$version"
+    mkdir -p "$src/dist"
+    (cd "$dst" && bash scripts/pack-release.sh "$src/dist")
+    local tar_file="$src/dist/xiaoaixiaoai-$version.tar.gz"
+    if tar -tzf "$tar_file" | grep -qE '(^|/)\.env(\.|$)'; then
+      echo "ERROR: .env file leaked into $tar_file" >&2
+      exit 1
+    fi
+    sum_files+=("xiaoaixiaoai-$version.tar.gz")
+  fi
+
+  if [ "${#sum_files[@]}" -gt 0 ]; then
+    echo "==> Writing SHA256SUMS"
+    (
+      cd "$src/dist"
+      sha256sum "${sum_files[@]}" > SHA256SUMS
+      sha256sum -c SHA256SUMS
+      cat SHA256SUMS
+    )
+  fi
+}
+
+cmd_deploy_relay() {
+  require_env XIAOAI_SRC_WSL XIAOAI_RELEASE_VERSION XIAOAI_RELAY_SSH_TARGET XIAOAI_RELAY_SSH_KEY_WSL \
+    XIAOAI_RELAY_APP_DIR XIAOAI_RELAY_STORAGE_DIR XIAOAI_RELAY_SERVICE XIAOAI_RELAY_HEALTH_URL
+  setup_tmp
+
+  local dist="$XIAOAI_SRC_WSL/dist"
+  local version="$XIAOAI_RELEASE_VERSION"
+  local apk_name="xiaoaixiaoai-$version-android-arm64.apk"
+  local tar_name="xiaoaixiaoai-$version.tar.gz"
+  local key_tmp="$RUN_TMP/ssh_key"
+  cp -f "$XIAOAI_RELAY_SSH_KEY_WSL" "$key_tmp"
+  chmod 600 "$key_tmp"
+
+  local ssh_args=(-i "$key_tmp" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+  local ssh_cmd
+  printf -v ssh_cmd '%q ' ssh "${ssh_args[@]}"
+  local remote_stage="/root/rel-$version"
+
+  echo "==> Checking rsync and seeding delta APK base on relay"
+  ssh "${ssh_args[@]}" -n "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
+    "$remote_stage" "$XIAOAI_RELAY_STORAGE_DIR" "$apk_name" "${XIAOAI_BUILD_APK:-1}" <<'ENDSEED'
+set -euo pipefail
+stage="$1"
+storage="$2"
+apk_name="$3"
+want_apk="$4"
+command -v rsync >/dev/null
+rm -rf "$stage"
+mkdir -p "$stage"
+if [ "$want_apk" = "1" ] && [ -d "$storage" ]; then
+  prev_apk=$(ls -1t "$storage"/xiaoaixiaoai-*-android-arm64.apk 2>/dev/null | head -n 1 || true)
+  if [ -n "$prev_apk" ] && [ -f "$prev_apk" ]; then
+    cp -f "$prev_apk" "$stage/$apk_name"
+    echo "seeded delta base from $(basename "$prev_apk")"
+  fi
+fi
+ENDSEED
+
+  if [ "${XIAOAI_BUILD_APK:-1}" = "1" ]; then
+    echo "==> Delta-syncing $apk_name via rsync"
+    rsync -av --no-whole-file --stats -e "$ssh_cmd" "$dist/$apk_name" "$XIAOAI_RELAY_SSH_TARGET:$remote_stage/$apk_name"
+  fi
+
+  local upload_files=("$dist/SHA256SUMS")
+  if [ "${XIAOAI_BUILD_TARBALL:-1}" = "1" ]; then
+    upload_files+=("$dist/$tar_name")
+  fi
+  echo "==> Uploading bundle and SHA256SUMS to relay"
+  scp "${ssh_args[@]}" "${upload_files[@]}" "$XIAOAI_RELAY_SSH_TARGET:$remote_stage/"
+
+  echo "==> Verifying checksums, installing release, and restarting $XIAOAI_RELAY_SERVICE"
+  ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
+    "$remote_stage" "$version" "$XIAOAI_RELAY_APP_DIR" "$XIAOAI_RELAY_STORAGE_DIR" "$XIAOAI_RELAY_SERVICE" "$XIAOAI_RELAY_HEALTH_URL" "${XIAOAI_BUILD_APK:-1}" "${XIAOAI_BUILD_TARBALL:-1}" <<'ENDDEPLOY'
+set -euo pipefail
+stage="$1"
+version="$2"
+app_dir="$3"
+storage_dir="$4"
+service_name="$5"
+health_url="$6"
+want_apk="$7"
+want_tar="$8"
+
+cd "$stage"
+sha256sum -c SHA256SUMS
+
+if [ "$want_tar" = "1" ]; then
+  tar_name="xiaoaixiaoai-$version.tar.gz"
+  rm -rf "$app_dir/$version.tmp" "$app_dir/$version"
+  mkdir -p "$app_dir/$version.tmp"
+  tar -xzf "$tar_name" --strip-components=1 -C "$app_dir/$version.tmp"
+  chown -R xiaoaixiaoai:xiaoaixiaoai "$app_dir/$version.tmp"
+  mv "$app_dir/$version.tmp" "$app_dir/$version"
+  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "$tar_name" "$storage_dir/"
+fi
+
+if [ "$want_apk" = "1" ]; then
+  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "xiaoaixiaoai-$version-android-arm64.apk" "$storage_dir/"
+fi
+
+install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 SHA256SUMS "$storage_dir/"
+(cd "$storage_dir" && sha256sum -c SHA256SUMS)
+
+unit_file="/etc/systemd/system/$service_name"
+if [ "$want_tar" = "1" ] && [ -f "$unit_file" ]; then
+  sed -i "s|WorkingDirectory=$app_dir/.*|WorkingDirectory=$app_dir/$version|" "$unit_file"
+  grep -q "WorkingDirectory=$app_dir/$version" "$unit_file"
+  systemctl daemon-reload
+fi
+systemctl restart "$service_name"
+
+ok=0
+for _ in $(seq 1 20); do
+  if body=$(curl -fsS "$health_url" 2>/dev/null) && echo "$body" | grep -q "\"version\":\"$version\""; then
+    echo "SYSTEMD=$(systemctl is-active "$service_name")"
+    echo "HEALTH=$body"
+    ok=1
+    break
+  fi
+  sleep 1
+done
+
+rm -rf "$stage"
+[ "$ok" -eq 1 ] || { echo "relay health check did not report version $version" >&2; exit 1; }
+base_url="${health_url%/v1/health}"
+curl -fsS "$base_url/v1/releases/SHA256SUMS"
+ENDDEPLOY
+}
+
+cmd_deploy_wsl_hostd() {
+  require_env XIAOAI_SRC_WSL XIAOAI_RELEASE_VERSION XIAOAI_WSL_USER XIAOAI_WSL_HOSTD_DIR XIAOAI_WSL_HOSTD_SERVICE
+  local version="$XIAOAI_RELEASE_VERSION"
+  local tar_path="$XIAOAI_SRC_WSL/dist/xiaoaixiaoai-$version.tar.gz"
+  local target_dir="$XIAOAI_WSL_HOSTD_DIR/xiaoaixiaoai-$version"
+  local tmp_dir="$target_dir.tmp"
+  local unit_file="/home/$XIAOAI_WSL_USER/.config/systemd/user/$XIAOAI_WSL_HOSTD_SERVICE"
+
+  echo "==> Upgrading WSL hostd ($XIAOAI_WSL_HOSTD_SERVICE) to v$version"
+  runuser -u "$XIAOAI_WSL_USER" -- bash -c 'set -euo pipefail
+    rm -rf "$1" "$2"
+    mkdir -p "$1"
+    tar -xzf "$3" --strip-components=1 -C "$1"
+    mv "$1" "$2"
+  ' _ "$tmp_dir" "$target_dir" "$tar_path"
+  sed -i "s|xiaoaixiaoai-[0-9][0-9A-Za-z.-]*/apps/hostd/src/cli\\.ts|xiaoaixiaoai-$version/apps/hostd/src/cli.ts|" "$unit_file"
+  grep -q "xiaoaixiaoai-$version/apps/hostd/src/cli.ts" "$unit_file"
+  systemctl -M "$XIAOAI_WSL_USER@.host" --user daemon-reload
+  systemctl -M "$XIAOAI_WSL_USER@.host" --user restart "$XIAOAI_WSL_HOSTD_SERVICE"
+  sleep 2
+  local state
+  state=$(systemctl -M "$XIAOAI_WSL_USER@.host" --user is-active "$XIAOAI_WSL_HOSTD_SERVICE")
+  echo "WSL_HOSTD_STATE=$state"
+  [ "$state" = "active" ]
+}
+
+case "$cmd" in
+  build) cmd_build "$@" ;;
+  deploy-relay) cmd_deploy_relay "$@" ;;
+  deploy-wsl-hostd) cmd_deploy_wsl_hostd "$@" ;;
+  *)
+    echo "unknown command: $cmd" >&2
+    exit 2
+    ;;
+esac

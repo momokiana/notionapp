@@ -52,11 +52,11 @@ export function parseRuntimeTaskFrame(value: unknown): RuntimeTaskEvent | undefi
   return { eventId: e.eventId, requestId: e.requestId.toLowerCase(), kind };
 }
 
-const COPY: Record<RuntimeTaskEvent["kind"], Pick<Notice, "kind" | "title" | "body" | "verdict">> = {
-  progress: { kind: "progress", title: "项目会话 · 已观察到执行步骤", body: "在这轮请求中观察到一个执行步骤。" },
-  attention: { kind: "blocked", verdict: "decide", title: "项目会话 · 需要你确认", body: "这轮请求需要你查看并决定下一步。" },
-  completed: { kind: "done", title: "项目会话 · 此轮已结束", body: "此轮已结束。请在会话详情查看结果。" },
-  stopped: { kind: "done", verdict: "stopped", title: "项目会话 · 此轮已停止", body: "此轮已停止，未确认结果。" },
+const COPY: Record<RuntimeTaskEvent["kind"], Pick<Notice, "kind" | "title" | "body" | "verdict" | "stage">> = {
+  progress: { kind: "progress", verdict: "working", stage: "推进中", title: "项目会话 · 推进中", body: "这一轮已经有新的执行步骤正在推进。" },
+  attention: { kind: "blocked", verdict: "decide", stage: "等你拍板", title: "项目会话 · 等你拍板", body: "这轮请求停在确认节点，需要你查看并决定下一步。" },
+  completed: { kind: "done", verdict: "review", stage: "本轮完成", title: "项目会话 · 本轮完成", body: "这一轮执行已收尾，可以点进会话详情核对产出与改动。" },
+  stopped: { kind: "done", verdict: "stopped", stage: "中途停下", title: "项目会话 · 中途停下", body: "这一轮已中途停下，暂未确认最终结果。" },
 };
 
 export function runtimeTaskNotice(id: string, kind: RuntimeTaskEvent["kind"], ts: number, runtimeTask: RuntimeTaskNoticeTarget): Notice {
