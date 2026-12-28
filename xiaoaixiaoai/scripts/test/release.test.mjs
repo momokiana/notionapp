@@ -102,6 +102,20 @@ test("parseReleaseArgs defaults safely to dry-run and rejects conflicting flags"
   assert.throws(() => parseReleaseArgs(["0.3.8", "--tests", "bogus"]), /Invalid --tests/);
 });
 
+test("refreshing downloads pins the APK, requires a complete release and leaves local services alone", () => {
+  const args = ["0.3.15", "--publish", "--refresh-downloads"];
+  const sha = "AB".repeat(32);
+  const opts = parseReleaseArgs([...args, sha]);
+  assert.equal(opts.refresh, sha.toLowerCase());
+  assert.equal(opts.skipLocal, true);
+  assert.equal(opts.skipRelay, false);
+  assert.equal(parseReleaseArgs(["0.3.15", "--publish"]).refresh, undefined);
+  assert.throws(() => parseReleaseArgs([...args, "xyz"]), /SHA-256/);
+  for (const flag of ["--prebuild", "--no-apk", "--no-tarball"]) {
+    assert.throws(() => parseReleaseArgs([...args, sha, flag]), /requires both artifacts/);
+  }
+});
+
 test("validatePlan fails closed when required config keys are missing", () => {
   const opts = parseReleaseArgs(["0.3.8", "--publish"]);
   const missing = validatePlan(opts, {});

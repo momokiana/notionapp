@@ -28,7 +28,7 @@ import {
 } from "@xiaoaixiaoai/protocol";
 import { VERSION } from "@xiaoaixiaoai/update";
 import { localAppData, onPath } from "./platform.ts";
-import { RuntimeError } from "./runtime-sessions.ts";
+import { RuntimeError } from "./runtime-errors.ts";
 import { lineSplitter } from "./util.ts";
 
 const THREAD_LIST_LIMIT = 80;
@@ -115,7 +115,7 @@ function cleanLabel(value: unknown, fallback: string): string {
   return (chars.length > 120 ? `${chars.slice(0, 119).join("")}…` : label) || fallback;
 }
 
-function projectForCwd(cwd: string | null | undefined): { id: string; title: string } {
+export function projectForCwd(cwd: string | null | undefined): { id: string; title: string } {
   const raw = typeof cwd === "string" ? cwd.trim().replace(/[\\/]+$/, "") : "";
   if (!raw) return { id: "cxp_default", title: "Codex" };
   const hash = createHash("sha256").update(raw.toLowerCase()).digest("hex").slice(0, 12);
@@ -124,7 +124,7 @@ function projectForCwd(cwd: string | null | undefined): { id: string; title: str
 }
 
 /** Read at most `maxBytes` from the end of a potentially huge (>1.8 GB) rollout file, never whole-file. */
-function readTailLines(filePath: string, maxBytes: number): string[] {
+export function readTailLines(filePath: string, maxBytes: number): string[] {
   if (!filePath || !existsSync(filePath)) return [];
   const fd = openSync(filePath, "r");
   try {
@@ -543,7 +543,7 @@ function pageAfter<T extends { id: string }>(items: T[], after?: string): { page
 
 const searchKey = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 
-function normalizeCwd(p: string): string {
+export function normalizeCwd(p: string): string {
   const raw = p.replace(/^\\\\\?\\/, "");
   try { return realpathSync(raw).toLowerCase(); } catch { return resolve(raw).toLowerCase(); }
 }

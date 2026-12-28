@@ -12,6 +12,7 @@ import { StarlightPortrait } from "../components/Starlight";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { completePairing, defaultDeviceName, friendlyError } from "../lib/session";
+import { usePairRedirect } from "../lib/usePairRedirect";
 import { useSettings } from "../lib/store";
 
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");
@@ -29,6 +30,7 @@ export default function ConnectScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [paired, setPaired] = useState(false);
+  usePairRedirect(paired);
   // An invite link copied from a chat or the invite page: offered as a one-tap connect.
   const [clip, setClip] = useState<{ server: string; code: string } | null>(null);
   const [clipDismissed, setClipDismissed] = useState<string | null>(null);
@@ -57,7 +59,6 @@ export default function ConnectScreen() {
       await completePairing(srv, code, name);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
       setPaired(true);
-      setTimeout(() => router.replace("/"), 1200);
     } catch (e) {
       setError(friendlyError(e));
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
@@ -84,7 +85,7 @@ export default function ConnectScreen() {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
         <ScrollView
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={{ paddingTop: insets.top + space.xxl, paddingHorizontal: space.xl, paddingBottom: space.xxl, gap: space.xl }}
+          contentContainerStyle={{ paddingTop: insets.top + space.xxl, paddingHorizontal: space.xl, paddingBottom: insets.bottom + space.xxl, gap: space.lg }}
         >
           <View style={{ alignItems: "center", gap: space.md }}>
             <StarlightPortrait size={96} mood="default" />
@@ -93,7 +94,7 @@ export default function ConnectScreen() {
               <Sparkle size={16} />
             </View>
             <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>
-              把每台电脑上的 agent 装进口袋{"\n"}随时看看它们在忙什么，需要你时马上回一句
+              我是爱弥斯，等你好久啦。{"\n"}连上你的电脑，聊天、看原话都在这里。
             </Text>
           </View>
 
@@ -107,7 +108,7 @@ export default function ConnectScreen() {
                 {bare(clip.server)} · <Text style={{ fontFamily: fonts.mono, color: p.ink }}>{clip.code}</Text>
               </Text>
               <View style={{ flexDirection: "row", gap: space.sm }}>
-                <Button mode="contained" icon="link-variant" onPress={() => pair(clip.server, clip.code)} loading={busy} disabled={busy} style={{ flex: 1, borderRadius: radius.pill }}>
+                <Button mode="contained" buttonColor={p.primary} textColor={p.onPrimary} icon="link-variant" onPress={() => pair(clip.server, clip.code)} loading={busy} disabled={busy} style={{ flex: 1, borderRadius: radius.pill }}>
                   用它连接
                 </Button>
                 <Button mode="text" textColor={p.ink} onPress={() => setClipDismissed(clip.code)} disabled={busy}>
@@ -120,9 +121,9 @@ export default function ConnectScreen() {
           <Card style={{ padding: space.xl, gap: space.md }}>
             <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
             <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20 }}>
-              扫一下已连上的手机里“设备 → 邀请设备”的二维码，或电脑上 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 13 }}>xiaoaixiaoai pair</Text> 显示的二维码，一步连上。新服务器就扫它启动时显示的二维码。收到邀请链接的话，直接点开它。
+              扫已连接手机“设备”里的邀请二维码，或扫电脑上 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 13 }}>xiaoaixiaoai pair</Text> 显示的码。有邀请链接也可以直接打开。
             </Text>
-            <Button mode="contained" icon="qrcode-scan" onPress={() => router.push("/scan")} contentStyle={{ height: 50 }} style={{ borderRadius: radius.pill }} labelStyle={{ fontSize: 16 }}>
+            <Button mode="contained" buttonColor={p.primary} textColor={p.onPrimary} icon="qrcode-scan" onPress={() => router.push("/scan")} contentStyle={{ height: 50 }} style={{ borderRadius: radius.pill }} labelStyle={{ fontSize: 16 }}>
               扫码配对
             </Button>
 
@@ -227,7 +228,7 @@ export default function ConnectScreen() {
           </Button>
         </ScrollView>
       </KeyboardAvoidingView>
-      {paired ? <PairSuccess sub="爱弥斯开始帮你盯着啦" /> : null}
+      {paired ? <PairSuccess sub="接通啦，我在这边。" /> : null}
     </PageBackground>
   );
 }

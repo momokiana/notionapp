@@ -254,7 +254,7 @@ export function adminPage(): string {
 
           <div class="card">
             <h2>
-              <span>模型顺位与实时测速 <span class="muted" style="font-size:12px;font-weight:400">首位为主模型，改完即刻热切换</span></span>
+              <span>模型顺位与实时测速 <span class="muted" style="font-size:12px;font-weight:400">Astra 只使用首选模型，故障时停止智能处理。其他模型须手动切换。</span></span>
               <span class="row-wrap">
                 <span id="modelMsg" class="muted" style="font-size:12px"></span>
                 <button class="sm" id="probeBtn">全部测速</button>
@@ -265,7 +265,7 @@ export function adminPage(): string {
             </div>
             <div class="row-wrap">
               <select id="addModelProvider"></select>
-              <input id="addModelId" placeholder="输入模型 ID，比如 deepseek-chat / claude-sonnet-4-6" style="flex:1;min-width:min(220px,100%)">
+              <input id="addModelId" placeholder="输入 Astra 模型 ID，如 gpt-6.3-astra" style="flex:1;min-width:min(220px,100%)">
               <label class="muted" style="font-size:12.5px"><input type="checkbox" id="addModelPrimary"> 设为主模型</label>
               <button id="addModelBtn">+ 加入顺位</button>
             </div>
@@ -544,19 +544,11 @@ export function adminPage(): string {
     const canToggleReply = Boolean(o.voice?.provider === "local" || o.assistant.replyMode === "voice");
     $("voicePanel").innerHTML =
       '<div class="probe-row"><div><b>回复播报模式</b><div class="muted" style="font-size:12px">当前：' + (o.assistant.replyMode === "voice" ? "双轨语音播报" : "纯文字") + (!canToggleReply ? "（未启用本地语音通道）" : "") + '</div></div><button class="ghost sm" id="toggleReplyBtn"' + (canToggleReply ? "" : " disabled") + '>切到' + (o.assistant.replyMode === "voice" ? "纯文字" : "双轨语音") + '</button></div>' +
-      '<div class="probe-row"><div><b>动手前确认</b><div class="muted" style="font-size:12px">当前：' + (o.assistant.confirm === "always" ? "每次先问再做" : "直接执行") + '</div></div><button class="ghost sm" id="toggleConfirmBtn">切到' + (o.assistant.confirm === "always" ? "直接做" : "先问") + '</button></div>' +
+      '<div class="probe-row"><div><b>消息投递</b><div class="muted" style="font-size:12px">已配对电脑的会话自动可用。明确委托可直接发送，拟稿和需核对的内容保留在消息卡中。</div></div></div>' +
       '<div class="probe-row"><div><b>语音通道</b><div class="muted" style="font-size:12px">' + esc(o.voice ? (o.voice.provider + " · " + o.voice.model) : "未启用") + " · Windows语音宿主 " + (o.assistant.voiceHostOnline ? "在线" : "未连") + '</div></div><span class="pill ' + voicePillCls + '">' + voicePillText + "</span></div>";
     $("toggleReplyBtn").onclick = async () => {
       try {
         await api("/v1/assistant/settings", { method: "POST", body: JSON.stringify({ replyMode: o.assistant.replyMode === "voice" ? "text" : "voice" }) });
-        await loadOverview();
-      } catch (e) {
-        alert(e.message);
-      }
-    };
-    $("toggleConfirmBtn").onclick = async () => {
-      try {
-        await api("/v1/assistant/settings", { method: "POST", body: JSON.stringify({ confirm: o.assistant.confirm === "always" ? "never" : "always" }) });
         await loadOverview();
       } catch (e) {
         alert(e.message);
@@ -781,7 +773,7 @@ export function adminPage(): string {
     const order = cfg.order || [];
     $("modelOrderTable").querySelector("tbody").innerHTML = order.map((item, idx) =>
       "<tr>" +
-        '<td><span class="pill ' + (idx === 0 ? "pink" : "") + '">' + (idx === 0 ? "主模型" : ("备用 " + idx)) + "</span></td>" +
+        '<td><span class="pill ' + (idx === 0 ? "pink" : "") + '">' + (idx === 0 ? "当前首选" : ("候选 " + idx)) + "</span></td>" +
         '<td><b>' + esc(item.model) + '</b><div class="muted" style="font-size:12px">' + esc(item.provider) + " · " + esc(item.protocol) + (item.endpointHost ? (" · " + esc(item.endpointHost)) : "") + "</div></td>" +
         '<td><span class="pill" data-probe-badge="' + idx + '">尚未测速</span></td>' +
         '<td><div class="row-wrap">' +
@@ -949,7 +941,7 @@ export function adminPage(): string {
       $("addModelPrimary").checked = false;
       renderModelsConfig(next);
       await loadOverview();
-      flashModelMsg("已加入顺位并热切换生效");
+      flashModelMsg("已更新模型列表，只有首位生效。");
     } catch (e) {
       alert(e.message);
     }

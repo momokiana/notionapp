@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  effectiveAgentStatus,
+  effectiveAgentStatus, conversationHead, deliveryText,
   type Agent,
   type ConvEvent,
   type Device,
@@ -222,6 +222,10 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [anchor, setAnchor] = useState<string | null>();
+  const [uncertain, setUncertain] = useState(false);
+  const sequence = useRef(0);
+  const stale = anchor !== undefined && anchor !== conversationHead(events);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const effStatus = effectiveAgentStatus(agent);
@@ -229,6 +233,7 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
   const loadData = useCallback(
     async (opts: { silent?: boolean } = {}) => {
       if (!socket) return;
+      const current = ++sequence.current;
       if (!opts.silent) setLoading(true);
       setError(null);
       try {
@@ -238,6 +243,8 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
             ...(activeSub ? { sub: activeSub } : {}),
             limit: 60,
           });
+          if (sequence.current !== current) return;
+          if (!activeSub && agent.sessionKey && res.sessionKey !== agent.sessionKey) throw new Error("原会话已改变。");
           setEvents(res.events);
           setMore(res.more);
           setNextBefore(res.nextBefore ?? null);
@@ -257,7 +264,7 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
         if (!opts.silent) setLoading(false);
       }
     },
-    [socket, agent.deviceId, agent.localId, agent.canSend, agent.readOnlyReason, viewMode, activeSub],
+    [socket, agent.deviceId, agent.localId, agent.sessionKey, agent.canSend, agent.readOnlyReason, viewMode, activeSub],
   );
 
   const loadChildren = useCallback(async () => {
@@ -272,11 +279,14 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
 
   useEffect(() => {
     setActiveSub(undefined);
+    setDraft("");
+    setAnchor(undefined);
+    setUncertain(false);
     setEvents([]);
     setTerminalText("");
     setPendingQuestions([]);
     setViewMode("chat");
-  }, [agent.key]);
+  }, [agent.key, agent.sessionKey]);
 
   useEffect(() => {
     void loadData();
@@ -352,16 +362,36 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
   }, [events]);
 
   const handleSend = async () => {
-    const text = draft.trim();
-    if (!socket || !text || sending) return;
+    const text = draft;
+    if (!socket || !text.trim() || sending || activeSub || pendingQuestions.length || stale || uncertain) return;
     setSending(true);
     try {
-      await socket.rpc(agent.deviceId, "terminal.send", { agent: agent.localId, text, enter: true });
+      if (agent.source === "runtime") {
+        if (!agent.originalWindow || !agent.sessionKey || !canSend || error) {
+          await navigator.clipboard.writeText(text);
+          onToast("当前无法直发。已复制，未发送。");
+          return;
+        }
+        const requestId = crypto.randomUUID();
+        const request = {agent:agent.key, session:agent.sessionKey, input:text, requestId, after:conversationHead(events)};
+        const receipt = await socket.rpc(agent.deviceId,"runtimeSessions.submit",request)
+          .catch(() => socket.rpc(agent.deviceId,"runtimeSessions.receipt",request));
+        if (receipt?.requestId !== requestId || (receipt.status === "accepted" && !receipt.turnId)) throw new Error("unverified");
+        onToast(deliveryText(receipt));
+        if (receipt.status !== "accepted") {
+          setUncertain(receipt.status !== "rejected");
+          return;
+        }
+      } else {
+        const queued = await socket.rpc(agent.deviceId, "terminal.send", { agent: agent.key, text, enter: true });
+        onToast(queued.queueId ? "电脑已排队，尚未确认接收。" : "投递结果待核对，请勿重发。");
+      }
       setDraft("");
-      onToast("已发送给 Agent");
+      setAnchor(undefined);
       window.setTimeout(() => void loadData({ silent: true }), 800);
-    } catch (err) {
-      onToast(`发送失败：${(err as Error).message}`);
+    } catch {
+      setUncertain(true);
+      onToast("结果未确认，请先核对原会话，勿重复发送。");
     } finally {
       setSending(false);
     }
@@ -399,7 +429,7 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
                 const r = (Math.random() * 16) | 0;
                 return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
               });
-        await socket.rpc(agent.deviceId, "runtimeSessions.answer", {
+        const receipt = await socket.rpc(agent.deviceId, "runtimeSessions.answer", {
           runtime: parts[0],
           projectId: parts[1]!,
           sessionId: parts[2]!,
@@ -407,13 +437,14 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
           callId: pq.callId,
           answers,
         });
+        if (receipt?.accepted !== true || receipt.requestId !== reqId) throw new Error("未取得回执，请核对原问题");
       } else {
-        await socket.rpc(agent.deviceId, "terminal.send", { agent: agent.localId, text: summary, enter: true });
+        throw new Error("无法绑定原问题，请在电脑处理");
       }
       onToast("已提交回复");
       window.setTimeout(() => void loadData({ silent: true }), 900);
     } catch (err) {
-      onToast(`提交失败：${(err as Error).message}`);
+      onToast(`请核对原问题，不要重复提交。${(err as Error).message}`);
     }
   };
 
@@ -593,7 +624,11 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
 
       {/* Composer */}
       <div className="composer-wrap">
-        {!canSend ? (
+        {stale || uncertain ? <div role="alert">
+          {uncertain ? "结果未确认，请核对原会话，勿重复发送。" : "原话已变，旧草稿不可发送。"}
+          <button type="button" onClick={() => { setDraft(""); setAnchor(undefined); setUncertain(false); void loadData(); }}>清空草稿并刷新</button>
+        </div> : null}
+        {activeSub || pendingQuestions.length > 0 || (!canSend && agent.source !== "runtime") ? (
           <div style={{ fontSize: 12.5, color: "var(--muted)", textAlign: "center", padding: "6px 0" }}>
             {readOnlyReason || "该会话当前为只读状态，暂不可直接发送消息"}
           </div>
@@ -603,16 +638,20 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
               className="composer-textarea"
               rows={2}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              disabled={sending}
+              onChange={(e) => {
+                setAnchor(e.target.value ? anchor === undefined ? conversationHead(events) : anchor : undefined);
+                setDraft(e.target.value);
+              }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (!e.nativeEvent.isComposing && e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleSend();
                 }
               }}
-              placeholder="直接向这个 Agent 发送指令（Enter 发送，Shift+Enter 换行）"
+              placeholder={agent.source === "runtime" && !agent.originalWindow ? "原窗口未核验，按 Enter 复制草稿" : "回复原会话（Enter 发送，Shift+Enter 换行）"}
             />
-            <button type="button" className="icon-btn primary" disabled={sending || !draft.trim()} onClick={() => void handleSend()}>
+            <button type="button" className="icon-btn primary" disabled={sending || uncertain || stale || !draft.trim()} onClick={() => void handleSend()}>
               {sending ? <Loader2 size={15} /> : <Send size={15} />}
             </button>
           </div>

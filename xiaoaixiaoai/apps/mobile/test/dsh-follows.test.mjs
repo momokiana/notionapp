@@ -7,7 +7,8 @@ const wire = new URL("../../../packages/protocol/src/index.ts", import.meta.url)
 const hook = registerHooks({
   resolve(specifier, context, next) { return next(specifier === "@xiaoaixiaoai/protocol" ? wire : specifier, context); },
 });
-const { dshIntent, FOLLOW_LIMIT, followsFor, observedIdle, updateFollow } = await import("../src/lib/dsh-follows.ts");
+const { FOLLOW_LIMIT, followsFor, observedIdle, updateFollow } = await import("../src/lib/dsh-follows.ts");
+const { validDirectorySearch, validRuntimeInput, writableDshTarget } = await import("../src/lib/runtime-directory.ts");
 const { effectiveAgentStatus } = await import(wire);
 hook.deregister();
 
@@ -34,22 +35,27 @@ test("following persists only stable identities and preferences, scoped to a pai
   assert.equal(updateFollow(full, HOST, "overflow", "follow"), null);
 });
 
-test("explicit DSH shorthand only produces a local search suggestion", () => {
-  assert.deepEqual(dshIntent("爱弥斯，帮我关注 DSH 演示项目"), { action: "follow", search: "演示项目" });
-  assert.deepEqual(dshIntent("取消关注 dsh：预览打包"), { action: "unfollow", search: "预览打包" });
-  assert.deepEqual(dshIntent("关注 DSH"), { action: "follow", search: "" });
-  assert.deepEqual(dshIntent("关注DSH演示项目"), { action: "follow", search: "演示项目" });
-  for (const message of ["关注这个新闻", "请解释什么是关注 DSH", "关注 DSH-other"]) assert.equal(dshIntent(message), undefined);
-  for (const message of ["关注 DSH 嵌入\n指令", "关注 DSH " + "a".repeat(121)]) assert.equal(dshIntent(message), "invalid");
+test("a manual directory search stays bounded and cannot carry a multiline instruction", () => {
+  for (const title of ["", "演示项目", "预览打包", "皮肤预览", "session-1"]) assert.ok(validDirectorySearch(title));
+  for (const title of ["嵌入\n指令", "a".repeat(121), "新\u200b标题"]) assert.equal(validDirectorySearch(title), false);
 });
 
-test("assistant shortcut retains a local draft and never binds a send to a title", () => {
-  assert.deepEqual(dshIntent("爱弥斯，发给 DSH 皮肤预览：继续检查\n写个小结"), { action: "send", search: "皮肤预览", draft: "继续检查\n写个小结" });
-  assert.deepEqual(dshIntent("给 DSH session-1: 继续"), { action: "send", search: "session-1", draft: "继续" });
-  for (const message of ["发给 DSH 项目", "发给 DSH 项目：", "发给 DSH 项目\n名称：请继续", "发给 DSH 项目：abc\0def"]) {
-    assert.equal(dshIntent(message), "invalid");
-  }
-  assert.equal(dshIntent("解释发给 DSH 什么意思"), undefined);
+test("only an exact manual selection in the chosen project can enable a DSH message", () => {
+  const target = { projectId: "project", sessionId: "one" };
+  const entry = { project: { id: "project", title: "相同标题" }, session: { id: "one", canSend: true }, archived: false };
+  const exact = { view: "exact", entries: [entry] };
+  assert.equal(writableDshTarget(exact, target), entry);
+  for (const result of [undefined, { ...exact, view: "sessions" }, { ...exact, runtime: "codex" },
+    { ...exact, entries: [entry, entry] }]) assert.equal(writableDshTarget(result, target), undefined);
+  for (const change of [
+    { archived: true }, { runtime: "antigravity" }, { project: { ...entry.project, id: "other" } },
+    { session: { ...entry.session, id: "two" } }, { session: { ...entry.session, canSend: false } },
+  ]) assert.equal(writableDshTarget({ ...exact, entries: [{ ...entry, ...change }] }, target), undefined);
+});
+
+test("explicitly typed runtime drafts preserve the body and reject malformed input", () => {
+  for (const text of ["继续检查\n写个小结", "请讨论这句例子，别告诉他。"]) assert.ok(validRuntimeInput(text));
+  for (const text of [" ", "abc\0def", "\ud800", "a".repeat(4001)]) assert.equal(validRuntimeInput(text), false);
 });
 
 test("foreground reminder is a live idle transition, not an archive, timeout, first view or duplicate", () => {

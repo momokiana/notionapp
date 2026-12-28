@@ -18,7 +18,7 @@ import { useLedgerSync } from "../lib/ledger";
 import { IconTile } from "../components/ui";
 import { useHarnessIconSync } from "../lib/harnessRemote";
 import { Portal, Snackbar } from "react-native-paper";
-import { useDshForegroundNotice, useDshIntent } from "../lib/dsh-runtime";
+import { useDshForegroundNotice } from "../lib/dsh-runtime";
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -34,25 +34,25 @@ function useRelayLink() {
   const deviceId = useSettings((s) => s.deviceId);
   useEffect(() => {
     if (!hydrated) return;
-    const intent = useDshIntent.getState().pending;
-    if (intent && (intent.server !== server || intent.viewer !== deviceId)) useDshIntent.setState({ pending: null });
     if (!server) {
       stopLink();
       return;
     }
     let cancelled = false;
     (async () => {
-      const token = isMockServer(server) ? "mock-token" : await loadToken();
+      const token = isMockServer(server) ? "mock-token" : await loadToken(server, deviceId);
       if (!cancelled && token) startLink(server, token);
     })();
     return () => {
       cancelled = true;
+      stopLink();
     };
   }, [hydrated, server, deviceId]);
 }
 
 function Navigator() {
   const p = usePalette();
+  const hasServer = useSettings((s) => !!s.server);
   useRelayLink();
   useAlertSync();
   useLedgerSync();
@@ -81,16 +81,23 @@ function Navigator() {
       >
         <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         <Stack.Screen name="connect" options={{ headerShown: false, gestureEnabled: false }} />
+        <Stack.Protected guard={hasServer} redirectTo="/connect">
+          <Stack.Screen name="settings" options={{ title: "设置" }} />
+          <Stack.Screen name="devices" options={{ title: "我的设备" }} />
+          <Stack.Screen name="agents" options={{ title: "会话目录" }} />
+        </Stack.Protected>
         <Stack.Screen name="scan" options={{ title: "扫一扫", animation: "slide_from_bottom" }} />
         <Stack.Screen name="pair" options={{ title: "连接", animation: "fade" }} />
         <Stack.Screen name="join" options={{ title: "让它加入", animation: "fade" }} />
         <Stack.Screen name="pair-new" options={{ title: "邀请设备", animation: "slide_from_bottom" }} />
+        <Stack.Screen name="projects" options={{ title: "项目分工" }} />
+        <Stack.Screen name="work" options={{ title: "委托与回执" }} />
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
         <Stack.Screen name="dsh-task" options={{ headerShown: false }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
         <Stack.Screen name="plugins" options={{ title: "功能插件", headerBackTitle: "返回" }} />
         <Stack.Screen name="ledger" options={{ title: "微信账单与攒钱", headerBackTitle: "返回" }} />
-        <Stack.Screen name="persona" options={{ title: "爱弥斯人设与记忆库", headerBackTitle: "返回" }} />
+        <Stack.Screen name="persona" options={{ title: "记忆与性格", headerBackTitle: "返回" }} />
       </Stack>
       <Portal>
         <Snackbar visible={dsh.notice > 0} onDismiss={dsh.dismiss} duration={4500} wrapperStyle={{ bottom: 64 }}>

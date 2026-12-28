@@ -14,7 +14,8 @@ import {
   normalizeSpokenForTts,
   stripPartialMoodPrefix,
 } from "../src/assistant/speech.ts";
-import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
+import { directoryRead, emptyDirectory, response, tool } from "./commitment-fixture.ts";
+import type { Llm } from "../src/assistant/llm.ts";
 
 const ADMIN = "dual-track-test-admin-token-0123456789";
 
@@ -80,15 +81,13 @@ test("chatSpeechSentences strips markdown/code/urls and splits sentences cleanly
   assert.ok(joined.includes("代码写在消息里了"));
 });
 
-test("mood tag extraction, partial draft guard, fallback inference, and spoken normalization", () => {
+test("mood tag extraction, partial draft guard, neutral default, and spoken normalization", () => {
   assert.deepEqual(extractVoiceMood("[mood:soft] 辛苦啦，早点睡。"), { mood: "soft", text: "辛苦啦，早点睡。" });
   assert.deepEqual(extractVoiceMood("【语气:开心】 搞定啦！"), { mood: "cheerful", text: "搞定啦！" });
   assert.equal(stripPartialMoodPrefix("[mood:so"), "");
   assert.equal(stripPartialMoodPrefix("[mood:soft] 在呢"), "在呢");
-  assert.equal(inferVoiceMood("不好意思，测试报错挂了"), "serious");
-  assert.equal(inferVoiceMood("忙了一整天辛苦啦，早点休息吧"), "soft");
-  assert.equal(inferVoiceMood("太好了，全部跑通啦"), "cheerful");
-  assert.equal(inferVoiceMood("哈哈，这波同步率满分吧"), "tease");
+  assert.equal(inferVoiceMood("测试报错挂了"), "daily");
+  assert.equal(inferVoiceMood("通知", {verdict:"failed"}), "serious");
   assert.equal(inferVoiceMood("目前两个会话都在空闲"), "daily");
   assert.equal(normalizeSpokenForTts("v0.3.7 进度 85% 了……好耶~"), "零点三点七 进度 百分之85 了，好耶。");
   assert.equal(normalizeSpokenForTts("哇，太好了，全部搞定~"), "太好了，全部搞定。");
@@ -114,34 +113,18 @@ test("replyMode defaults: text when voice disabled, voice when voice enabled", a
 let dir: string;
 let relay: Relay;
 let base: string;
-let llmMode: "plain" | "tool_to_text" | "tool_to_voice" = "plain";
+let llmMode: "directory" | "plain" | "tool_to_text" | "tool_to_voice" = "plain";
 let llmText = "已收到，两个会话都在运行。";
 const voiceCalls: Array<{ method: string; params: Record<string, any> }> = [];
 let synthDelayMs = 0;
 
-const llm: Llm = async (req: LlmRequest): Promise<LlmResult> => {
-  const hasToolResult = req.messages.some(
-    (m) => Array.isArray(m.content) && m.content.some((b) => b.type === "tool_result"),
-  );
-  if (!hasToolResult && llmMode === "tool_to_text") {
-    return {
-      content: [{ type: "tool_use", id: "call-1", name: "set_reply_mode", input: { mode: "text" } }],
-      stopReason: "tool_use",
-      model: "test",
-    };
-  }
-  if (!hasToolResult && llmMode === "tool_to_voice") {
-    return {
-      content: [{ type: "tool_use", id: "call-2", name: "set_reply_mode", input: { mode: "voice" } }],
-      stopReason: "tool_use",
-      model: "test",
-    };
-  }
-  return {
-    content: [{ type: "text", text: llmText }],
-    stopReason: "end_turn",
-    model: "test",
-  };
+let modelCalls = 0;
+const llm: Llm = async req => {
+  modelCalls++;
+  if (llmMode === "directory") return directoryRead(req);
+  if (llmMode !== "plain" && typeof req.messages.at(-1)?.content === "string")
+    return tool("set_reply_mode", { mode: llmMode === "tool_to_text" ? "text" : "voice" });
+  return response(llmText);
 };
 
 before(async () => {
@@ -179,7 +162,7 @@ async function pair(kind: "host" | "viewer", name: string) {
   return (await api("/v1/pair", { body: { code, name, kind } })).json as { token: string; device: { id: string } };
 }
 
-test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, replay and stop", async () => {
+test("dual-track chat, mode switching (tool only), push-to-talk, replay and stop", async () => {
   const host = await pair("host", "WinGPU");
   const phone = await pair("viewer", "Phone");
   const hs = await Sock.open(base, host.token);
@@ -224,13 +207,14 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   assert.equal(initState.json.settings.replyMode, "voice");
 
   // 1. Normal text chat in dual-track mode streams assistant_item (spoken: true) + assistant_speech frames.
-  llmMode = "plain";
-  llmText = "目前两个会话都在运行。没有卡住的。";
+  llmMode = "directory";
+  llmText = emptyDirectory;
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "现在怎么样" } });
   const aItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
     (f) => f.type === "assistant_item" && f.item.role === "assistant" && !f.item.error && f.item.spoken === true,
   );
   assert.equal(aItem.item.text, llmText);
+  assert.equal(aItem.item.replyOrigin, "records");
 
   const spStart = await vs.next<Extract<ServerFrame, { type: "assistant_speech" }>>(
     (f) => f.type === "assistant_speech" && f.itemId === aItem.item.id && f.phase === "start",
@@ -252,7 +236,7 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "切到纯文字" } });
   await vs.next((f) => f.type === "assistant_reset");
   const quietItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText,
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text.startsWith("已切换为纯文字模式"),
   );
   assert.equal(quietItem.item.spoken, undefined);
   assert.equal((await api("/v1/assistant", { token: phone.token })).json.settings.replyMode, "text");
@@ -262,9 +246,13 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   // 3. Per-bubble manual replay works even while replyMode is "text", and stop cancels mid-stream.
   synthDelayMs = 150;
   llmText = "第一句先停在这里。第二句等会被停掉。";
-  const manual = await api("/v1/assistant/speak", {
+  const forged = await api("/v1/assistant/speak", {
     token: phone.token,
     body: { itemId: quietItem.item.id, text: llmText },
+  });
+  assert.equal(forged.status, 409);
+  const manual = await api("/v1/assistant/speak", {
+    token: phone.token, body: { itemId: quietItem.item.id, text: quietItem.item.text },
   });
   assert.equal(manual.status, 200);
   const manualStart = await vs.next<Extract<ServerFrame, { type: "assistant_speech" }>>(
@@ -285,36 +273,25 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "切回语音" } });
   await vs.next((f) => f.type === "assistant_reset");
   const backVoiceItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText && f.item.spoken === true,
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text.startsWith("已切换为语音加文字双轨模式") && f.item.spoken === true,
   );
   await vs.next(
     (f) => f.type === "assistant_speech" && f.itemId === backVoiceItem.item.id && f.phase === "done",
   );
 
-  // 5. Deterministic fallback regex switches mode even if LLM didn't invoke set_reply_mode.
+  // A phrase alone cannot mutate the mode if no structured call occurred.
   llmMode = "plain";
-  voiceCalls.length = 0;
-  llmText = "之后只打字回你。";
-  await api("/v1/assistant/messages", { token: phone.token, body: { text: "接下来用文字" } });
-  await vs.next((f) => f.type === "assistant_reset");
-  const fbTextItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText,
-  );
-  assert.equal(fbTextItem.item.spoken, undefined);
-  assert.equal((await api("/v1/assistant", { token: phone.token })).json.settings.replyMode, "text");
-
-  // Deterministic fallback regex back to voice:
-  voiceCalls.length = 0;
-  llmText = "好呀，接下来用语音回你。";
-  await api("/v1/assistant/messages", { token: phone.token, body: { text: "接下来用语音" } });
-  await vs.next((f) => f.type === "assistant_reset");
-  const fbVoiceItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText && f.item.spoken === true,
-  );
-  await vs.next((f) => f.type === "assistant_speech" && f.itemId === fbVoiceItem.item.id && f.phase === "done");
+  llmText = "接下来用文字。";
+  const beforeChat = modelCalls;
+  await api("/v1/assistant/messages", {token: phone.token,body:{text:"接下来用文字"}});
+  await vs.next(f => f.type === "assistant_item" && f.item.text === llmText &&
+    f.item.replyOrigin === "conversation" && f.item.spoken === true);
+  assert.equal(modelCalls - beforeChat, 1);
+  assert.equal((await api("/v1/assistant",{token:phone.token})).json.settings.replyMode, "voice");
 
   // 6. Push-to-talk POST /v1/assistant/voice transcribes, creates user item via="voice", and replies in dual-track.
-  llmText = "现在没有会话在忙呢。";
+  llmMode = "directory";
+  llmText = emptyDirectory;
   const pttRes = await api("/v1/assistant/voice", {
     token: phone.token,
     body: { audioBase64: Buffer.alloc(1600, 1).toString("base64"), sampleRate: 16000 },
@@ -323,12 +300,13 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   assert.equal(pttRes.json.text, "帮我看一下现在谁在忙");
   assert.equal(pttRes.json.item.via, "voice");
   const pttReply = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText && f.item.spoken === true,
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text.endsWith(llmText) && f.item.spoken === true,
   );
   await vs.next((f) => f.type === "assistant_speech" && f.itemId === pttReply.item.id && f.phase === "done");
 
   // 7. Explicit [mood:...] tag is stripped from visible bubble while routed to voice.synthesize across prefetched clauses.
   voiceCalls.length = 0;
+  llmMode = "plain";
   llmText = "[mood:soft] 忙了一整天辛苦啦，早点休息。明天我再陪你接着看。";
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "睡前聊两句" } });
   const softItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
@@ -338,6 +316,7 @@ test("dual-track chat, mode switching (tool & fallback & API), push-to-talk, rep
   const synthCalls = voiceCalls.filter((c) => c.method === "voice.synthesize");
   assert.equal(synthCalls.length, 2);
   assert.ok(synthCalls.every((c) => c.params.mood === "soft"));
+  assert.equal(synthCalls.map(c => c.params.text).join(""), softItem.item.text);
 
   hs.close();
   vs.close();

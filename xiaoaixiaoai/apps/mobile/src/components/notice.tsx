@@ -1,23 +1,27 @@
+import { BriefBody, OriginalLinks } from "./Secretary";
 /**
  * Something the assistant tells the person without being asked: an agent
  * finished, needs them, or a reminder is due. In the chat it reads as the
  * assistant talking — its sentence first — not as a system card.
  */
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
 import Markdown from "react-native-markdown-display";
-import type { AssistantItem, Notice, NoticeHighlight } from "@xiaoaixiaoai/protocol";
-import { findAgent, useSettings } from "../lib/store";
+import { parseAgentKey, type AssistantItem, type Notice, type NoticeHighlight } from "@xiaoaixiaoai/protocol";
+import { useLive, useSettings } from "../lib/store";
+import { useAssistant } from "../lib/assistant";
+import { agentCardLink, currentAgentCardLink } from "../lib/inbox";
+import { actionDelivery } from "../lib/delivery-evidence";
 import type { ReplyQuote } from "../lib/quote";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
-import { mdStyles } from "./chat";
+import { mdStyles } from "./chat-ui";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { ArtworkGallery } from "./media";
-import { MessageActions } from "./quote-ui";
+import { MessageMeta } from "./companion/MessageMeta";
 
 export interface NoticeLook {
   icon: CuteIconName;
@@ -129,28 +133,59 @@ export function NoticeIcon({ look, size }: { look: { icon: CuteIconName; fg: str
 }
 
 /** "查看会话": opens the agent's own screen, from a notice or from what the assistant did to it. */
-export function AgentLink({ agentKey, label = "去看看" }: { agentKey: string; label?: string }) {
+export function AgentLink({ item, onView, sharedLinks }: {
+  item: AssistantItem; onView: (item: AssistantItem) => void; sharedLinks?: boolean;
+}) {
   const p = usePalette();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={() => router.push({ pathname: "/agent/[key]", params: { key: agentKey } })}
-      hitSlop={8}
-      style={({ pressed }) => ({ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 2, minHeight: 30, paddingLeft: 11, paddingRight: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.accentContainer : p.dark ? p.surface2 : "#FFF1F6" })}
-    >
+  const agentKey = item.notice?.agent ?? item.action?.agent ?? "";
+  const device = parseAgentKey(agentKey)?.deviceId ?? "";
+  const agent = useLive((s) => s.agents[device]?.find((a) => a.key === agentKey));
+  const affairs = useAssistant((s) => s.affairs);
+  if (!agent) return null;
+  if (item.agentSessionKey && item.agentSessionKey !== agent.sessionKey) {
+    return <Text style={{ color: p.muted, fontSize: 12 }}>原会话已切换</Text>;
+  }
+  const target = agentCardLink(item, agent, affairs);
+  if (!target) {
+    return <Text style={{ color: p.muted, fontSize: 12 }}>暂时无法核对原会话</Text>;
+  }
+  const { params, followId } = target;
+  const receipt = item.action && actionDelivery(item.action);
+  const original = receipt?.status === "accepted" && params && receipt.originalId;
+  const reply = original && receipt?.replyId;
+  const current = () => {
+    const state = useAssistant.getState();
+    const live = useLive.getState().agents[device]?.find((a) => a.key === agentKey);
+    return currentAgentCardLink(item, agent, target, live, state.items, state.affairs);
+  };
+  const link = (label: string, onPress: () => void) => (
+    <Pressable accessibilityRole="button" onPress={onPress}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 2, minHeight: 44, paddingLeft: 11, paddingRight: 7, borderRadius: radius.pill, backgroundColor: pressed ? p.accentContainer : p.dark ? p.surface2 : "#FFF1F6" })}>
       <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13 }}>{label}</Text>
       <CuteIcon name="chevronRight" size={14} color={p.accentText} strokeWidth={2.6} />
     </Pressable>
   );
-}
-
-function clock(ts: number): string {
-  const d = new Date(ts);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return (
+    <View style={{ flexDirection: "row", gap: space.sm, flexWrap: "wrap", maxWidth: "100%" }}>
+      {original && params ? link("看代发原文", () => {
+        if (current()) router.push({ pathname: "/conversation", params: { ...params, event: original } });
+      }) : null}
+      {!sharedLinks && (!original || reply) ? link(reply ? "看同轮回信" : target.label, () => {
+        if (!current()) return;
+        if (params) router.push({ pathname: "/conversation", params });
+        else router.push({ pathname: "/agent/[key]", params: { key: agentKey } });
+      }) : null}
+      {!sharedLinks && target.canDraft ? link("拟回复", () => { if (current()) onView(item); }) : null}
+      {followId ? link("查看跟进", () => {
+        if (current()) router.navigate({ pathname: "/affairs", params: { affair: followId } });
+      }) : null}
+    </View>
+  );
 }
 
 export const NoticeBubble = memo(function NoticeBubble({
   item,
+  onView,
   speaking,
   onToggleSpeak,
   onCopy,
@@ -159,6 +194,7 @@ export const NoticeBubble = memo(function NoticeBubble({
   onError,
 }: {
   item: AssistantItem;
+  onView: (item: AssistantItem) => void;
   speaking?: boolean;
   onToggleSpeak?: () => void;
   onCopy?: (text: string) => void;
@@ -180,10 +216,15 @@ export const NoticeBubble = memo(function NoticeBubble({
       list_item: { marginBottom: 3 },
     };
   }, [p, scale, look.fg]);
-  const agent = n.agent ? findAgent(n.agent) : undefined;
   const details = n.details?.trim();
+  const [expanded,setExpanded]=useState(false);
+  const important=n.kind==="blocked" || n.verdict==="decide" || n.verdict==="failed" || !!item.sources?.length;
+  const extra=!!(details || n.highlights?.length);
+  const show=important || expanded;
   const titleParts = n.title.split(" · ");
-  const subject = titleParts.length > 1 ? titleParts[0]! : n.title;
+  const subject = n.affairId && n.agent
+    ? n.title.replace(/ · (?:请查看|遇到问题|有回信)$/, "")
+    : titleParts.length > 1 ? titleParts[0]! : n.title;
   const copyText = [n.title, n.body, details].filter(Boolean).join("\n") || item.text;
   const quoteText = [n.body || n.title, details].filter(Boolean).join("\n") || item.text;
   const quoteAuthor = subject || "通知";
@@ -201,14 +242,8 @@ export const NoticeBubble = memo(function NoticeBubble({
           borderColor: p.divider,
           overflow: "hidden",
           flexDirection: "row",
-          shadowColor: p.shadow,
-          shadowOpacity: p.dark ? 0 : 0.1,
-          shadowRadius: 8,
-          shadowOffset: { width: 0, height: 3 },
-          elevation: p.dark ? 0 : 1,
         }}
       >
-        <View style={{ width: 4, backgroundColor: look.accent }} />
         <View style={{ flex: 1, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm + 2, gap: 9 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <View
@@ -228,9 +263,9 @@ export const NoticeBubble = memo(function NoticeBubble({
                 {look.label}
               </Text>
             </View>
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 80, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 14.5 }}>
+            {subject && subject !== look.label ? <Text numberOfLines={2} style={{ flex: 1, minWidth: 80, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 14.5 }}>
               {subject}
-            </Text>
+            </Text> : null}
           </View>
 
           {n.body ? (
@@ -239,7 +274,7 @@ export const NoticeBubble = memo(function NoticeBubble({
             </Text>
           ) : null}
 
-          {n.highlights?.length ? (
+          {show && n.highlights?.length ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {n.highlights.map((h, idx) => {
                 const c = highlightColors(h.tone, p);
@@ -266,7 +301,7 @@ export const NoticeBubble = memo(function NoticeBubble({
             </View>
           ) : null}
 
-          {details ? (
+          {show && details ? (
             <View
               style={{
                 backgroundColor: p.surface2,
@@ -277,48 +312,38 @@ export const NoticeBubble = memo(function NoticeBubble({
                 paddingVertical: space.sm,
               }}
             >
-              <Markdown style={styles}>{fixCjkEmphasis(details)}</Markdown>
+              {item.sources?.length ? <BriefBody text={details} sources={item.sources} scale={scale}/> :
+                <Markdown style={styles}>{fixCjkEmphasis(details)}</Markdown>}
             </View>
           ) : null}
 
           {n.images?.length ? <ArtworkGallery images={n.images} onSaved={onSaved} onError={onError} /> : null}
 
-          {agent ? (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 2 }}>
-              <AgentLink agentKey={agent.key} label="查看会话详情" />
-            </View>
-          ) : null}
+          {!details ? <OriginalLinks sources={item.sources}/> : null}
+          {n.agent || (extra && !important) ? <View style={{flexDirection:"row",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+            {n.agent?<AgentLink item={item} onView={onView}/>:null}
+            {extra && !important ? <Pressable accessibilityRole="button" accessibilityState={{expanded}}
+              onPress={()=>setExpanded(v=>!v)} style={{minHeight:44,flexDirection:"row",gap:4,alignItems:"center"}}>
+              <Text style={{color:p.skyText,fontSize:13}}>{expanded?"收起":"详情"}</Text>
+              <CuteIcon name={expanded?"chevronDown":"chevronRight"} size={14} color={p.skyText}/>
+            </Pressable>:null}
+          </View>:null}
+          {n.affairId && !n.agent ? <Pressable accessibilityRole="button" onPress={()=>router.navigate({pathname:"/affairs",params:{affair:n.affairId!}})}
+            style={{minHeight:44,alignSelf:"flex-start",flexDirection:"row",alignItems:"center",gap:6}}>
+            <CuteIcon name="bell" color={p.accentText} size={16}/>
+            <Text style={{color:p.accentText,fontSize:14,fontFamily:fonts.bodySemi}}>查看提醒或改期</Text>
+          </Pressable> : null}
         </View>
       </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 4 }}>
-        <CuteIcon name="bell" size={12} color={p.faint} strokeWidth={2.4} />
-        <Text style={{ color: p.faint, fontSize: 11 }}>{clock(item.ts)} · 进展汇报</Text>
-        {onToggleSpeak ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={speaking ? "停止语音播报" : "语音播报这条通知"}
-            onPress={onToggleSpeak}
-            hitSlop={8}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 3,
-              paddingHorizontal: 8,
-              paddingVertical: 2,
-              borderRadius: radius.pill,
-              backgroundColor: speaking || pressed ? p.skyContainer : p.surface2,
-            })}
-          >
-            <CuteIcon name={speaking ? "volumeOff" : "volume"} size={12} color={speaking ? p.skyText : p.muted} strokeWidth={2.3} />
-            <Text style={{ color: speaking ? p.skyText : p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{speaking ? "停止" : "播报"}</Text>
-          </Pressable>
-        ) : null}
-        <MessageActions
-          onCopy={onCopy && copyText ? () => onCopy(copyText) : undefined}
-          onQuote={onQuote && quoteText ? () => onQuote({ author: quoteAuthor, text: quoteText }) : undefined}
-        />
-      </View>
+      <MessageMeta
+        item={item}
+        label={n.kind === "reminder" && !n.agent ? "约定提醒" : "进展汇报"}
+        speaking={speaking}
+        onToggleSpeak={onToggleSpeak}
+        onCopy={onCopy && copyText ? () => onCopy(copyText) : undefined}
+        onQuote={onQuote && quoteText ? () => onQuote({ author: quoteAuthor, text: quoteText }) : undefined}
+      />
     </View>
   );
 });

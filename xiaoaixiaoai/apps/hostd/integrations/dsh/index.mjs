@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { HttpFault, readJson, serveSocket, validSocketPath } from "./socket.mjs";
 import { createTaskEvents } from "./task-events.mjs";
 
@@ -82,9 +82,11 @@ function archivedIds(registry) {
 }
 
 function rootAgents(agents) {
-  const roots = agents.roots();
+  // DSH 0.3 exposes list() instead of roots(). Durable origin marks children.
+  // isTopLevel also checks the exact registry object and all three session IDs.
+  const roots = typeof agents.roots === "function" ? agents.roots() : agents.list?.();
   if (!Array.isArray(roots)) throw new HttpFault(503, "unavailable");
-  return new Set(roots);
+  return new Set(roots.filter(agent => agent?.session?.header && agent.session.header.origin === undefined));
 }
 
 function isTopLevel(agent, id, roots) {
@@ -266,6 +268,9 @@ function sessionRow(ctx, foreground, config, agents, roots, projectId, id, row, 
     state: archived ? "inactive" : row.formatStatus === "migration-required" ? "attention" : waitingQuestion ? "attention" : available ? agent.status :
       agent === undefined ? "inactive" : "unknown",
     canSend: !archived && (available || resumable) && config.canWrite(projectId, id),
+    // A short desktop turn can start and finish between two directory reads.
+    // Only expose the native session timestamp, never the time of this read.
+    ...(Number.isSafeInteger(row.updatedAt) && row.updatedAt > 0 ? { updatedAt: row.updatedAt } : {}),
     ...(subs && subs.working > 0 ? { subagents: subs.total, subagentsWorking: subs.working } : {}),
   };
 }
@@ -495,7 +500,17 @@ function sliceMessagesPreservingContext(messages, limit) {
   return [...prefix, ...tail.slice(-keepFromTail)];
 }
 
+// An event sequence alone is reused after forks and history replacement.
+function chatId(role, seq, turnId, text) {
+  return createHash("sha256").update(JSON.stringify([role, seq, turnId, text])).digest("hex");
+}
+
 function foldSessionDetail(events, foregroundEntries, agent, canSend, limit) {
+  let turn;
+  let final;
+  let open = false;
+  let approval = new Set();
+  const inputs = [];
   const messages = [];
   const toolNames = new Map();
   const toolArgs = new Map();
@@ -508,6 +523,21 @@ function foldSessionDetail(events, foregroundEntries, agent, canSend, limit) {
     const seq = Number.isSafeInteger(event.seq) ? event.seq : i;
     const ts = Number.isSafeInteger(event.time) ? event.time : undefined;
     switch (event.type) {
+      case "approval/asked": approval.add(data?.id); break;
+      case "approval/decided": approval.delete(data?.id); break;
+      case "turn/start":
+        open = true;
+        turn = Number.isSafeInteger(data?.turn) && data.turn >= 0 && Number.isSafeInteger(event.seq)
+          ? { number: data.turn, id: `dsh-${data.turn}-${seq}` } : undefined;
+        final = undefined;
+        break;
+      case "turn/end":
+        if (turn && data?.turn === turn.number) {
+          if (final && data.reason?.kind === "completed") delete final.partial;
+          open = false;
+        }
+        turn = final = undefined;
+        break;
       case "request/header": {
         const tools = data?.header?.tools;
         timed = Array.isArray(tools) && tools.some((t) =>
@@ -582,19 +612,32 @@ function foldSessionDetail(events, foregroundEntries, agent, canSend, limit) {
       }
       case "user/message": {
         const source = data?.source;
-        if (source?.kind === "user-question-reply") {
-          if (typeof source.callId === "string") activeTimed.delete(source.callId);
-          const text = formatQuestionReplyText(data?.content);
-          if (text) messages.push({ id: `dsh-u-${seq}`, role: "user", text, ...(ts !== undefined ? { ts } : {}) });
-        } else if (source?.kind === "user" || source?.kind === "task" || source?.kind === "orchestrator" || source?.kind === "subagent") {
-          const text = blocksText(data?.content);
-          if (text) messages.push({ id: `dsh-u-${seq}`, role: "user", text, ...(ts !== undefined ? { ts } : {}) });
-        }
+        if (source?.kind === "user-question-reply") activeTimed.delete(source.callId);
+        if (!["user","user-question-reply","task","orchestrator","subagent"].includes(source?.kind)) break;
+        const raw = source.kind === "user" && Array.isArray(data.content) && data.content.length === 1 &&
+          data.content[0]?.type === "text" ? data.content[0].text : undefined;
+        const exact = typeof raw === "string" && !!raw.trim() && raw.isWellFormed() && raw.length <= MAX_MESSAGE_TEXT;
+        const text = exact ? raw : source.kind === "user-question-reply"
+          ? formatQuestionReplyText(data.content) : blocksText(data.content);
+        const turnId = turn?.id;
+        const msg = { id: chatId("user",seq,turnId,text), role: "user", text: text || "（非文字消息）",
+          ...(turnId ? { turnId } : {}), ...(!exact ? { partial:true } : {}), ...(ts !== undefined ? { ts } : {}) };
+        messages.push(msg);
+        inputs.push({ msg, requestId: source.kind === "user" ? source.rpcId : undefined });
+        final = undefined;
         break;
       }
       case "assistant/message": {
         const text = blocksText(data?.message?.content);
-        if (text) messages.push({ id: `dsh-a-${seq}`, role: "assistant", text, ...(ts !== undefined ? { ts } : {}) });
+        const turnId = turn && turn.number === data?.turn ? turn.id : undefined;
+        final = undefined;
+        if (text) {
+          const msg = { id: chatId("assistant",seq,turnId,text), role: "assistant", text,
+            ...(turnId ? { turnId } : {}), ...(open ? { partial:true } : {}),
+            ...(text.length >= MAX_MESSAGE_TEXT ? { truncated:true } : {}), ...(ts !== undefined ? { ts } : {}) };
+          messages.push(msg);
+          if (turnId && !data.interrupted) final = msg;
+        }
         break;
       }
     }
@@ -612,7 +655,7 @@ function foldSessionDetail(events, foregroundEntries, agent, canSend, limit) {
     seenCalls.add(item.callId);
     pendingQuestions.push({ callId: item.callId, state: canSend ? item.state : "readonly", questions: item.questions });
   }
-  return { messages: sliceMessagesPreservingContext(messages, limit), pendingQuestions };
+  return { messages: limit == null ? messages : sliceMessagesPreservingContext(messages, limit), pendingQuestions, inputs, blocked: open || approval.size > 0 };
 }
 
 function detailTargetProject(ctx, config, projectId, sessionId) {
@@ -650,18 +693,17 @@ async function detail(ctx, foreground, config, request, signal) {
   const session = sessionRow(ctx, foreground, config, agents, roots, resolvedProject.id, input.sessionId, row, fromArchive);
   if (!session) throw new HttpFault(404, "target_not_found");
   if (ambiguous) session.canSend = false;
-  if (Number.isSafeInteger(row.updatedAt) && row.updatedAt > 0) session.updatedAt = row.updatedAt;
   const agent = agents.get(input.sessionId);
   let events = [];
-  if (typeof ctx.sessionController.inspect === "function") {
+  if (typeof agent?.session?.snapshotEvents === "function") {
+    events = agent.session.snapshotEvents();
+  } else if (typeof ctx.sessionController.inspect === "function") {
     try {
       const inspected = await ctx.sessionController.inspect(input.sessionId, signal);
       if (Array.isArray(inspected?.events)) events = inspected.events;
     } catch (error) {
       if (signal.aborted) throw error;
     }
-  } else if (typeof agent?.session?.snapshotEvents === "function") {
-    events = agent.session.snapshotEvents();
   }
   const fgEntries = [...foreground.values()].filter((e) => e.sessionId === input.sessionId && !e.settled);
   const folded = foldSessionDetail(events, fgEntries, agent, session.canSend, limit);
@@ -706,15 +748,49 @@ function writeTarget(ctx, config, projectId, sessionId) {
   return { workspace, agent, session: agent.session };
 }
 
-async function send(ctx, config, taskEvents, request, signal) {
+// Original-session requests are admitted only into a currently loaded root.
+function originalPage(ctx, config, target, projectId, sessionId) {
+  const { agent, session } = target;
+  if (!agent || typeof session?.snapshotEvents !== "function" ||
+      detailTargetProject(ctx,config,projectId,sessionId).ambiguous) throw new HttpFault(409,"target_not_live");
+  // Keep the anchor for the in-process proof even after long tool runs.
+  // The wire detail response remains independently paged and byte-limited.
+  return foldSessionDetail(session.snapshotEvents(), [], agent, false, null);
+}
+
+function checkHead(page, agent, after, requestId) {
+  const head = page.messages.findLast(m => m.role === "user" || m.role === "assistant");
+  if (agent.status !== "idle" || agent.inbox?.nextTurn?.length !== 0 || agent.inbox?.nextStep?.length !== 0 ||
+      page.blocked || page.pendingQuestions.length || page.inputs.some(x => x.requestId === requestId) ||
+      !head?.turnId || head.id !== after || head.role !== "assistant" || head.partial || head.truncated) {
+    throw new HttpFault(409, "target_changed");
+  }
+}
+
+function receipt(page, requestId, after, text) {
+  const matches = page.inputs.filter(x => x.requestId === requestId);
+  const msg = matches[0]?.msg;
+  const anchor = page.messages.findIndex(m => m.id === after && m.role === "assistant");
+  if (matches.length !== 1 || !msg?.turnId || msg.partial || msg.text !== text || anchor < 0 ||
+      page.messages.indexOf(msg) <= anchor || page.messages[anchor].turnId === msg.turnId ||
+      page.inputs.some(x => x.msg !== msg && x.msg.turnId === msg.turnId)) return { requestId, status:"unknown" };
+  return { requestId, status:"accepted", turnId:msg.turnId };
+}
+
+async function send(ctx, foreground, config, taskEvents, request, signal, operation = "legacy") {
   const input = await readJson(request, signal);
-  if (!hasOnly(input, ["projectId", "sessionId", "requestId", "text"]) || Object.keys(input).length !== 4 ||
+  const original = operation !== "legacy";
+  const keys = ["projectId", "sessionId", "requestId", "text"];
+  if (original) keys.push("after");
+  if (!hasOnly(input, keys) || Object.keys(input).length !== keys.length ||
+      (original && (typeof input.after !== "string" || !/^[0-9a-f]{64}$/.test(input.after))) ||
       !isId(input.projectId) || !isId(input.sessionId) || !isRequestId(input.requestId) ||
       typeof input.text !== "string" || input.text.length > 4000 || !input.text.isWellFormed() ||
       !input.text.trim() || input.text.includes("\0")) throw new HttpFault(400, "invalid_request");
   const { projectId, sessionId, text } = input;
   const requestId = input.requestId.toLowerCase();
   const before = writeTarget(ctx, config, projectId, sessionId);
+  if (original && !before.agent) throw new HttpFault(409, "target_not_live");
   const items = await summaries(ctx, signal);
   const matches = items.filter((row) => row?.sessionId === sessionId);
   if (matches.length !== 1 || !ordinary(matches[0]) || !(before.agent ? live(matches[0], before.agent) : cold(matches[0]))) {
@@ -726,6 +802,15 @@ async function send(ctx, config, taskEvents, request, signal) {
     throw new HttpFault(409, "target_changed");
   }
   signal.throwIfAborted();
+  if (original) {
+    const page = originalPage(ctx, config, now, projectId, sessionId);
+    if (operation === "receipt") return receipt(page, requestId, input.after, text);
+    const descendants = summarizeSubagents(indexSummaries(items), ctx.agents).get(sessionId);
+    if (matches[0].running || descendants?.working || text.trimStart().startsWith("/")) {
+      throw new HttpFault(409, "target_changed");
+    }
+    checkHead(page, now.agent, input.after, requestId);
+  }
   if (!now.agent) {
     // Only this exact, explicitly selected existing ordinary session may be
     // activated. DSH's Host API resumes its exact durable ID or fails; it does
@@ -743,6 +828,7 @@ async function send(ctx, config, taskEvents, request, signal) {
   // controller takes the current Agent before awaiting and rejects a later
   // replacement rather than admitting text to a different Agent.
   signal.throwIfAborted();
+  if (sessionHasPendingQuestion(ctx, foreground, sessionId, now.agent)) throw new HttpFault(409, "target_not_live");
   // A claim or a discarded queue item can be emitted inside prompt's call.
   const tracking = taskEvents?.track(requestId, now.agent, now.session);
   if (tracking) signal.addEventListener("abort", tracking.discard, { once: true });
@@ -758,6 +844,7 @@ async function send(ctx, config, taskEvents, request, signal) {
   } finally {
     if (tracking) signal.removeEventListener("abort", tracking.discard);
   }
+  if (original) return { status:"queued", requestId };
   return { accepted: true, requestId };
 }
 
@@ -809,14 +896,9 @@ async function answer(ctx, foreground, config, taskEvents, request, signal) {
   }
   const active = ctx.get?.("sessionProjections")?.stateOf?.(now.session, "userQuestions")?.questions?.active;
   const targetQuestion = Array.isArray(active) ? active.find((q) => q?.callId === callId && q?.state === "continued") : undefined;
-  let clean = null;
-  if (targetQuestion) {
-    clean = validateAnswerBatch(normalizeQuestions(targetQuestion.questions), input.answers);
-    if (!clean) throw new HttpFault(400, "invalid_request");
-  } else {
-    // Allow synthetic mocks without projection if answer items carry well-formed shape.
-    clean = { answers: input.answers };
-  }
+  if (!targetQuestion || queuedQuestionReplies(now.agent).has(callId)) throw new HttpFault(409, "target_not_live");
+  const clean = validateAnswerBatch(normalizeQuestions(targetQuestion.questions), input.answers);
+  if (!clean) throw new HttpFault(400, "invalid_request");
   signal.throwIfAborted();
   const tracking = taskEvents?.track(requestId, now.agent, now.session);
   try {
@@ -1048,9 +1130,13 @@ export default {
           if (request.method !== "POST") throw new HttpFault(405, "method_not_allowed");
           return detail(ctx, foreground, config, request, signal);
         }
+        if (request.url === "/v6/submit" || request.url === "/v6/receipt") {
+          if (request.method !== "POST") throw new HttpFault(405, "method_not_allowed");
+          return send(ctx, foreground, config, taskEvents, request, signal, request.url === "/v6/submit" ? "submit" : "receipt");
+        }
         if (request.url === "/v1/send") {
           if (request.method !== "POST") throw new HttpFault(405, "method_not_allowed");
-          return send(ctx, config, taskEvents, request, signal);
+          return send(ctx, foreground, config, taskEvents, request, signal);
         }
         if (request.url === "/v4/answer") {
           if (request.method !== "POST") throw new HttpFault(405, "method_not_allowed");

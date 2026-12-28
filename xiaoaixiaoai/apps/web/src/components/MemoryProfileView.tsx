@@ -14,7 +14,7 @@ interface Props {
   memories: AssistantMemoryItem[];
   onRefreshMemories: (q?: string) => Promise<void>;
   onAddMemory: (input: { category: MemoryCategory; content: string; pinned?: boolean }) => Promise<void>;
-  onDeleteMemory: (id: string) => Promise<void>;
+  onDeleteMemory: (id: string, previous: number) => Promise<void>;
   onExportMemories: () => Promise<string>;
   onSaveProfile: (patch: {
     name?: string;
@@ -133,9 +133,10 @@ export function MemoryProfileView({
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async (item: AssistantMemoryItem) => {
+    if (!window.confirm(`确认删除这条长期记忆？聊天原文将保留。\n\n${item.content}`)) return;
     try {
-      await onDeleteMemory(id);
+      await onDeleteMemory(item.id, item.updatedAt);
       onToast("已删除该条记忆");
     } catch (err) {
       onToast(`删除失败：${(err as Error).message}`);
@@ -289,7 +290,7 @@ export function MemoryProfileView({
                     type="button"
                     className="mini-btn"
                     style={{ alignSelf: "flex-start" }}
-                    onClick={() => void handleDelete(m.id)}
+                    onClick={() => void handleDelete(m)}
                     title="删除记忆"
                   >
                     <Trash2 size={12} />

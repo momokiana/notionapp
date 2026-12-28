@@ -311,3 +311,83 @@ test("explicit admission rejection is definite and never reflects server content
   });
   assert.deepEqual(fake.methods(), [...PREFLIGHT, "turn/start"]);
 });
+
+
+test("original connection reads only the approved thread and recovers a lost receipt by client ID without replay", async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { randomUUID } = await import("node:crypto");
+  const { RuntimeSessions, encodeRuntimeSessionKey } = await import("../src/runtime-sessions.ts");
+  const { RuntimeEventSeqTracker } = await import("../src/runtime-bridge.ts");
+  const { reconcileDelivery } = await import("@xiaoaixiaoai/protocol");
+  const dir = mkdtempSync(join(tmpdir(),"ames-loop-"));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const text = INPUT.text;
+  function turn(id: string, clientId: string, response: string) {
+    return { id, status:"completed", itemsView:"full", startedAt:1000, items:[
+      { type:"userMessage", id:"user", clientId, content:[{ type:"text",text }] },
+      { type:"agentMessage", id:"reply", text:response, phase:"final_answer" },
+    ] };
+  }
+  const history = [turn("old",randomUUID(),"已经处理")];
+  const largeHistory = "x".repeat(300_000);
+  let cwd = "/example";
+  let drop = true;
+  const fake = await fixture(t, { onFrame(f,peer,reply) {
+    if (f.method === "thread/read" && f.params?.includeTurns) {
+      reply({thread:{id:THREAD,status:{type:"idle"},cwd,turns:history,largeHistory}});
+      return true;
+    }
+    if (f.method !== "turn/start") return;
+    assert.deepEqual(f.params?.input,[{type:"text",text}]);
+    assert.equal(f.params?.threadId,THREAD);
+    history.push(turn("turn"+history.length,String(f.params?.clientUserMessageId),"还在查"));
+    if (drop) peer.terminate();
+    else reply({turn:{id:history.at(-1)!.id,status:"inProgress"}});
+    return true;
+  }});
+  const open = () => new RuntimeSessions("viewer",{codex:fake.runtime([{...WRITE,verifiedWindowCwd:"/example"}])},dir);
+  const session = encodeRuntimeSessionKey("codex",PROJECT,THREAD);
+  const detail = { runtime:"codex",projectId:PROJECT,sessionId:THREAD };
+  let view = open();
+  const initial = await view.detail(detail);
+  const after = initial.messages.at(-1)!.id;
+  const req = {agent:"agent",session,after,input:text,requestId:randomUUID()};
+  const result = await view.original(req,"viewer",false);
+  assert.equal(result.status,"unknown");
+  assert.equal((await view.original(req,"viewer",false)).status,"unknown");
+  view.close();
+  view = open();
+  const receipt = await view.original(req,"viewer",true);
+  assert.equal(receipt.turnId,"turn1");
+  assert.deepEqual(await view.original(req,"viewer",false),receipt);
+  await assert.rejects(view.original({...req,input:"changed"},"viewer",true));
+  await assert.rejects(view.original(req,"another",true));
+  const read = await view.detail(detail);
+  const events = new RuntimeEventSeqTracker().toConvEvents(session,read);
+  const reconciled = reconcileDelivery(receipt,session,text,events);
+  assert.equal(reconciled.originalId,events[2]!.id);
+  assert.equal(reconciled.replyId,events[3]!.id);
+  assert.equal(reconcileDelivery(receipt,session,text,events.slice(0,2)).replyId,undefined);
+  assert.equal((await view.original({...req,requestId:randomUUID()},"viewer",false)).status,"rejected");
+  cwd = "/moved";
+  const fresh = { ...req, requestId:randomUUID(),after:events[3]!.id };
+  assert.equal((await view.original(fresh,"viewer",false)).status,"rejected");
+  cwd = "/example";
+  assert.equal(fake.methods().filter(m => m === "turn/start").length,1);
+  drop = false;
+  const accepted = await view.original({...fresh,requestId:randomUUID()},"viewer",false);
+  assert.equal(accepted.turnId,"turn2");
+  drop = true;
+  const final = { ...req,requestId:randomUUID(),after:(await view.detail(detail)).messages.at(-1)!.id };
+  assert.equal((await view.original(final,"viewer",false)).status,"unknown");
+  assert.equal((await view.detail(detail)).session.canSend,false);
+  cwd = "/changed";
+  assert.equal((await view.original(final,"viewer",true)).status,"unknown");
+  cwd = "/example";
+  assert.equal((await view.original(final,"viewer",true)).turnId,"turn3");
+  assert.equal((await view.detail(detail)).session.canSend,true);
+  assert.equal(fake.methods().filter(m => m === "turn/start").length,3);
+  assert.ok(!fake.methods().includes("thread/resume"));
+});

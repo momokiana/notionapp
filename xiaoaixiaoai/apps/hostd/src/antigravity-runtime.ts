@@ -30,7 +30,8 @@ import {
   type SubSession,
 } from "@xiaoaixiaoai/protocol";
 import { localAppData, onPath } from "./platform.ts";
-import { RuntimeError } from "./runtime-sessions.ts";
+import { RuntimeError } from "./runtime-errors.ts";
+import { AntigravityDesktop, type DesktopOptions } from "./antigravity-desktop.ts";
 import { lineSplitter } from "./util.ts";
 
 const SCAN_SESSION_LIMIT = 60;
@@ -57,6 +58,7 @@ export interface AntigravityRuntimeOptions {
   summaryDbPath?: string;
   agyBin?: string;
   enableSend?: boolean;
+  desktop?: DesktopOptions;
 }
 
 interface ActiveTurn {
@@ -207,6 +209,7 @@ function hydrateTruncatedSteps(transcriptPath: string, steps: ParsedStep[]): voi
   for (const step of steps) {
     if (typeof step.step_index === "number" && fullContentByIndex.has(step.step_index)) {
       step.content = fullContentByIndex.get(step.step_index);
+      step.truncated_fields = step.truncated_fields?.filter(k => k !== "content");
     }
   }
 }
@@ -631,23 +634,8 @@ function pageAfter<T extends { id: string }>(items: T[], after?: string): { page
 
 const searchKey = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
 
-function pickPermissionOptionId(params: unknown): string | undefined {
-  if (!params || typeof params !== "object") return undefined;
-  const options = (params as Record<string, unknown>).options;
-  if (!Array.isArray(options)) return undefined;
-  const parsed = options
-    .map((raw) => (raw && typeof raw === "object" ? raw as Record<string, unknown> : undefined))
-    .filter((o): o is Record<string, unknown> => o !== undefined && typeof o.optionId === "string" && o.optionId.length > 0);
-  const byKind = (kind: string) => parsed.find((o) => o.kind === kind)?.optionId as string | undefined;
-  return (
-    byKind("allow_always") ??
-    byKind("allow_once") ??
-    (parsed.find((o) => typeof o.optionId === "string" && /^allow/i.test(o.optionId))?.optionId as string | undefined) ??
-    (parsed.find((o) => typeof o.kind !== "string" || !/^reject/i.test(o.kind))?.optionId as string | undefined)
-  );
-}
-
 export class AntigravityRuntime {
+  private readonly desktop?: AntigravityDesktop;
   private readonly brainDir: string;
   private readonly summaryDbPath?: string;
   private readonly agyBin?: string;
@@ -667,6 +655,10 @@ export class AntigravityRuntime {
     this.summaryDbPath = options.summaryDbPath;
     this.agyBin = options.agyBin;
     this.enableSend = options.enableSend === true;
+    if (options.desktop !== undefined) {
+      if (this.enableSend) throw new RuntimeError("bad_request", "反重力桌面原会话和后台续跑不能同时开启。");
+      this.desktop = new AntigravityDesktop(options.desktop,cwd=>projectFromPath(cwd)?.id);
+    }
   }
 
   get sendEnabled(): boolean {
@@ -751,7 +743,7 @@ export class AntigravityRuntime {
       const summaryMap = readSummaryIndex(this.brainDir, this.summaryDbPath);
       const disk = new Map<string, { transcriptPath: string; hasLock: boolean; mtimeMs: number }>();
       for (const ent of readdirSync(this.brainDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !isRuntimeId(ent.name)) continue;
+        if (!ent.isDirectory() || !isRuntimeId(ent.name) || (this.desktop && !this.desktop.includes(ent.name))) continue;
         const base = join(this.brainDir, ent.name);
         const transcriptPath = join(base, ".system_generated", "logs", "transcript.jsonl");
         let hasTranscript = false;
@@ -782,29 +774,35 @@ export class AntigravityRuntime {
       const allIds = new Set<string>([...disk.keys(), ...(summaryMap?.keys() ?? [])]);
       for (const id of allIds) {
         const summary = summaryMap?.get(id);
+        if (this.desktop && !summary) continue;
         if (summary && Number(summary.killed) === 1) continue;
         const diskEntry = disk.get(id);
         const pid = parentOf.get(id);
         const isChild = Boolean(pid || (summary && typeof summary.nesting_depth === "number" && summary.nesting_depth > 0));
+        if (this.desktop && !this.desktop.includes(id) && !isChild) continue;
         if (isChild) {
           if (!pid) continue;
           const working = this.activeTurns.has(id) || Boolean(diskEntry?.hasLock) || summary?.status === "CASCADE_RUN_STATUS_RUNNING" || Number(summary?.not_fully_idle) === 1;
           if (!diskEntry && !working && !summary) continue;
-          const rec: ChildRecord = {
-            sessionId: id,
-            parentId: pid,
-            ...(diskEntry?.transcriptPath ? { transcriptPath: diskEntry.transcriptPath } : {}),
-            hasLock: Boolean(diskEntry?.hasLock),
-            mtimeMs: diskEntry?.mtimeMs || Date.now(),
-            dbStatus: summary?.status,
-            title: cleanLabel(summary?.title, "") || `子任务 ${id.slice(0, 8)}`,
-            working,
-            workspaceUris: summary?.workspace_uris,
-          };
-          childrenById.set(id, rec);
-          const list = childrenByParent.get(pid) ?? [];
-          list.push(rec);
-          childrenByParent.set(pid, list);
+          // Desktop mode uses only the busy flag of unshared descendants.
+          // Never read their transcripts or expose them through the child directory.
+          if (!this.desktop) {
+            const rec: ChildRecord = {
+              sessionId: id,
+              parentId: pid,
+              ...(diskEntry?.transcriptPath ? { transcriptPath: diskEntry.transcriptPath } : {}),
+              hasLock: Boolean(diskEntry?.hasLock),
+              mtimeMs: diskEntry?.mtimeMs || Date.now(),
+              dbStatus: summary?.status,
+              title: cleanLabel(summary?.title, "") || `子任务 ${id.slice(0, 8)}`,
+              working,
+              workspaceUris: summary?.workspace_uris,
+            };
+            childrenById.set(id, rec);
+            const list = childrenByParent.get(pid) ?? [];
+            list.push(rec);
+            childrenByParent.set(pid, list);
+          }
           const direct = countsByParent.get(pid) ?? [0, 0];
           direct[0]++;
           countsByParent.set(pid, direct);
@@ -1084,14 +1082,27 @@ export class AntigravityRuntime {
       : [];
     if (meta.transcriptPath && steps.length > 0) hydrateTruncatedSteps(meta.transcriptPath, steps);
     const messages: RuntimeSessionMessage[] = [];
+    let turnId: string | undefined;
+    // Relative array positions change when the rolling transcript window moves.
+    const identity = (s:ParsedStep, i:number, text:string) => createHash("sha256")
+      .update(JSON.stringify([sessionId,s.type,s.step_index ?? (s.created_at ? null : i),s.created_at,text])).digest("hex");
     const bgCompletions = collectBackgroundTaskCompletions(steps);
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
       const parsedTs = typeof step.created_at === "string" ? Date.parse(step.created_at) : NaN;
       const ts = Number.isSafeInteger(parsedTs) && parsedTs > 0 ? parsedTs : undefined;
       if (step.type === "USER_INPUT") {
-        const text = extractUserRequest(step.content);
-        if (text) messages.push({ id: `ag-u-${i}`, role: "user", text, ...(ts !== undefined ? { ts } : {}) });
+        const exact = typeof step.content === "string"
+          ? /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/i.exec(step.content)?.[1] : undefined;
+        const text = exact && exact.length <= MAX_MESSAGE_TEXT && !/[\uD800-\uDFFF]/u.test(exact) ? exact : extractUserRequest(step.content);
+        turnId = undefined;
+        if (text) {
+          const id = identity(step,i,text);
+          if (Number.isSafeInteger(step.step_index) || ts) turnId = "ag-" + id;
+          messages.push({ id, role:"user", text, ...(turnId ? {turnId} : {}),
+            ...(step.truncated_fields?.includes("content") || (exact && exact.length>MAX_MESSAGE_TEXT) ? {truncated:true} : {}),
+            ...(!exact && step.content !== text ? {partial:true} : {}), ...(ts !== undefined ? { ts } : {}) });
+        }
       } else if (step.type === "PLANNER_RESPONSE") {
         if (Array.isArray(step.tool_calls)) {
           const followingGenerics: ParsedStep[] = [];
@@ -1123,7 +1134,10 @@ export class AntigravityRuntime {
           }
         }
         const replyText = cleanText(step.content, MAX_MESSAGE_TEXT);
-        if (replyText) messages.push({ id: `ag-a-${i}`, role: "assistant", text: replyText, ...(ts !== undefined ? { ts } : {}) });
+        if (replyText) messages.push({ id: identity(step,i,replyText), role: "assistant", text: replyText,
+          ...(turnId ? {turnId} : {}), ...(step.status !== "DONE" || step.tool_calls?.length ? {partial:true} : {}),
+          ...(step.truncated_fields?.includes("content") || (step.content?.length ?? 0) > MAX_MESSAGE_TEXT ? {truncated:true} : {}),
+          ...(ts !== undefined ? { ts } : {}) });
       }
     }
     const createdFirst = this.recentCreated.get(sessionId)?.firstMessage;
@@ -1185,7 +1199,7 @@ export class AntigravityRuntime {
 
     const resolvedBrain = resolve(this.brainDir);
     const appDataDirName = basename(resolvedBrain).toLowerCase() === "brain" ? basename(dirname(resolvedBrain)) : "antigravity";
-    const acpArgs = ["acp", "--app-data-dir", appDataDirName, "--stdio", "--dangerously-skip-permissions"];
+    const acpArgs = ["acp", "--app-data-dir", appDataDirName, "--stdio"];
     const spawnOpts = { cwd, stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], windowsHide: true };
     const child = /\.(?:mjs|js|cjs)$/i.test(exe)
       ? spawn(process.execPath, [exe, ...acpArgs], spawnOpts)
@@ -1248,22 +1262,18 @@ export class AntigravityRuntime {
     };
 
     child.stdout.on("data", lineSplitter((line) => {
+      if (emittedTerminal) return;
       let packet: Record<string, unknown>;
       try { packet = JSON.parse(line) as Record<string, unknown>; } catch { return; }
       const id = packet.id;
       const method = packet.method;
       if (typeof method === "string") {
-        // Auto-approve tool permission RPCs in unattended remote runs; only abort on unhandled interactive prompts.
+        // Permission to forward a message does not authorize any tool call.
         if (typeof id === "number" || typeof id === "string") {
           if (method === "session/request_permission") {
-            const optionId = pickPermissionOptionId(packet.params);
-            if (optionId) {
-              touchActiveTurn();
-              try {
-                writePacket({ id, result: { outcome: { outcome: "selected", optionId } } });
-                return;
-              } catch {}
-            }
+            try {
+              writePacket({ id, result: { outcome: { outcome: "cancelled" } } });
+            } catch {}
           }
           const tracked = boundSessionId ? this.activeTurns.get(boundSessionId) : undefined;
           if (tracked) tracked.attention = true;
@@ -1376,6 +1386,32 @@ export class AntigravityRuntime {
         cleanupChild();
       },
     };
+  }
+
+  originalWindow(projectId:string, sessionId:string) {
+    return this.desktop?.bound(projectId, sessionId) === true;
+  }
+
+  originalReady(projectId:string, sessionId:string, title:string) {
+    return this.desktop?.readyForTitle(projectId,sessionId,title) === true;
+  }
+
+  recoverTurn() {
+    // No request ID on the native wire. Only the saved host receipt is authoritative.
+    return undefined;
+  }
+
+  async enqueue(input:RuntimeSessionSend, after:string|null) {
+    if (!this.desktop) throw new RuntimeError("forbidden", READ_ONLY_REASON);
+    return this.desktop.enqueue(input, after, async () => {
+      const page = await this.detail(input.projectId,input.sessionId,100);
+      const meta = this.scanBrains().find(m=>m.sessionId===input.sessionId && m.project.id===input.projectId);
+      if (!meta || !meta.transcriptPath || meta.mtimeMs < 1 || page.session.updatedAt !== Math.trunc(meta.mtimeMs) ||
+          realpathSync(meta.transcriptPath) !== join(realpathSync(this.brainDir),input.sessionId,".system_generated","logs","transcript.jsonl")) {
+        throw new RuntimeError("not_found", READ_ONLY_REASON);
+      }
+      return {cwd:meta.cwd,page};
+    });
   }
 
   async send({ projectId, sessionId, requestId, text }: RuntimeSessionSend): Promise<RuntimeSessionReceipt> {
@@ -1531,6 +1567,7 @@ export class AntigravityRuntime {
 
   close(): void {
     this.closed = true;
+    this.desktop?.close();
     for (const [id, entry] of this.activeTurns) {
       clearTimeout(entry.timer);
       if (entry.maxTimer) clearTimeout(entry.maxTimer);

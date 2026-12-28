@@ -60,7 +60,8 @@ test("status follows the event stream even though the subscribed connection answ
     // The fake process starts slowly on a busy machine: wait for its snapshot (the "done" event follows 80 ms after it).
     for (let i = 0; i < 400 && !hc.terminals.get("t1"); i++) await wait(5);
     assert.equal(HcAdapter.status(hc.terminals.get("t1")!), "working", "snapshot from the subscription");
-    await wait(700);
+    // The list is fetched by a second process. Wait for its event, including on a busy runner.
+    for (let i = 0; i < 400 && changes.length < 2; i++) await wait(5);
     // A message-only update did not count as a change; the finished turn came with the list that followed.
     assert.equal(HcAdapter.status(hc.terminals.get("t1")!), "done");
     assert.deepEqual(changes.slice(0, 2), ["working", "done"]);

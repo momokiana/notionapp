@@ -59,6 +59,17 @@ test("provider:model entries across presets, a default provider, colons inside m
   assert.deepEqual(s.summary.assistant, ["deepseek", "openai", "ollama", "mygw"]);
 });
 
+test("an invalid first slot disables decisions without promoting another configured Astra", () => {
+  for (const first of ["openai:gpt-6-astra", "gpt-login:gpt-6-astra", "ollama:", ""]) {
+    const s = loadModelSetup({ POCKET_ASSISTANT_MODELS: `${first},ollama:gpt-6.3-astra` });
+    assert.deepEqual(s.errors, []);
+    assert.equal(s.assistant, undefined);
+    assert.deepEqual(s.summary.assistant, []);
+    assert.deepEqual(s.extraProviders?.map(p => p.provider), ["ollama"]);
+    assert.match(s.warnings.join(""), /primary model unavailable/);
+  }
+});
+
 test("config file: env wins per setting, the file fills the rest; a broken file is fatal", () => {
   const file = {
     assistant: {

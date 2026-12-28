@@ -7,19 +7,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import type { ServerFrame } from "@xiaoaixiaoai/protocol";
 import { Relay } from "../src/server.ts";
-import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
+import { directoryRead, emptyDirectory, response } from "./commitment-fixture.ts";
+import type { Llm } from "../src/assistant/llm.ts";
 
 const ADMIN = "local-voice-test-admin-token-0123456789";
 let relay: Relay;
 let base: string;
 let dir: string;
-let nextReply = "一切正常，三个项目都在空闲状态。继续吗？";
+let nextReply = emptyDirectory;
+let utterance = "现在几个项目在忙";
 
-const llm: Llm = async (_req: LlmRequest): Promise<LlmResult> => ({
-  content: [{ type: "text", text: `${nextReply}\n---\n状态正常` }],
-  stopReason: "end_turn",
-  model: "test",
-});
+let modelCalls = 0;
+const llm: Llm = async req => {
+  modelCalls++;
+  return nextReply === emptyDirectory ? directoryRead(req) : response(`${nextReply}\n---\n状态正常`);
+};
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "pocket-local-voice-"));
@@ -149,7 +151,7 @@ test("LocalVoiceCall bridges warmup, VAD, transcribe, LLM turn, 48kHz audio chun
       return;
     }
     if (f.method === "voice.transcribe") {
-      hostWs.send(JSON.stringify({ type: "rpc_result", id: f.id, result: { text: "现在几个项目在忙" } }));
+      hostWs.send(JSON.stringify({ type: "rpc_result", id: f.id, result: { text: utterance } }));
       return;
     }
     if (f.method === "voice.synthesize") {
@@ -192,7 +194,7 @@ test("LocalVoiceCall bridges warmup, VAD, transcribe, LLM turn, 48kHz audio chun
   const started1 = await live.next((f) => f.action === "response.audio.started");
   const ctx1 = await live.next((f) => f.action === "response.audio.context");
   const outDone = await live.next((f) => f.action === "output.transcript.done");
-  assert.equal(outDone.data.text, "一切正常，三个项目都在空闲状态。继续吗？");
+  assert.equal(outDone.data.text, emptyDirectory);
   await live.next((f) => f.action === "response.audio.done");
   await live.next((f) => f.action === "response.ended" && f.data?.status === "completed");
   assert.ok(live.binary.some((b) => b.length === 15360));
@@ -202,11 +204,12 @@ test("LocalVoiceCall bridges warmup, VAD, transcribe, LLM turn, 48kHz audio chun
   await delay(40);
   const thread1 = await api("/v1/assistant", { token: viewer.token });
   assert.ok(
-    thread1.json.items.some((it: any) => it.role === "assistant" && it.text === "一切正常，三个项目都在空闲状态。继续吗？"),
+    thread1.json.items.some((it: any) => it.role === "assistant" && it.text === emptyDirectory && it.replyOrigin === "records"),
     "full reply should be recorded after playback.completed",
   );
 
   // Turn 2: barge-in AFTER response.audio.done while phone has NOT sent playback.completed yet.
+  utterance = "帮我读两句台词。";
   nextReply = "第一句先告诉你，第二句还没来得及说出口就已经被打断了。";
   live.ws.send(makeLoudPcm16k(8), { binary: true });
   live.ws.send(makeSilencePcm16k(22), { binary: true });
@@ -236,12 +239,14 @@ test("LocalVoiceCall bridges warmup, VAD, transcribe, LLM turn, 48kHz audio chun
   slowSynth = false;
   calls.length = 0;
   nextReply = "[mood:serious] 注意一下，v0.3.7 有个检查点挂了。先别合并！";
+  const beforeChat = modelCalls;
   live.ws.send(makeLoudPcm16k(8), { binary: true });
   live.ws.send(makeSilencePcm16k(22), { binary: true });
   await live.next((f) => f.action === "input.transcript.done");
   const startedMood = await live.next((f) => f.action === "response.audio.started");
   const moodOutDone = await live.next((f) => f.action === "output.transcript.done" && f.data?.run_id === startedMood.data.run_id);
   assert.equal(moodOutDone.data.text, "注意一下，v0.3.7 有个检查点挂了。先别合并！");
+  assert.equal(modelCalls - beforeChat, 1);
   await live.next((f) => f.action === "response.audio.done");
   await live.next((f) => f.action === "response.ended" && f.data?.status === "completed");
   live.ws.send(JSON.stringify({ action: "playback.completed", run_id: startedMood.data.run_id, turn_id: startedMood.data.turn_id }));

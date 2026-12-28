@@ -154,7 +154,7 @@ export const AgentRow = memo(function AgentRow({
   );
 });
 
-const TILES: Array<{ s: AgentStatus; label: string; icon: "heart-outline" | "play-circle-outline" | "check-circle-outline" }> = [
+const TILES: { s: AgentStatus; label: string; icon: "heart-outline" | "play-circle-outline" | "check-circle-outline" }[] = [
   { s: "blocked", label: "需要你", icon: "heart-outline" },
   { s: "working", label: "工作中", icon: "play-circle-outline" },
   { s: "done", label: "已完成", icon: "check-circle-outline" },

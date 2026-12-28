@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { XiaoaiNative } from "../../modules/xiaoaixiaoai-native";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
-import { isMockServer, mockAssistant } from "./mock";
+import { isMockServer } from "./mock";
 import { applog } from "./applog";
 
 export type CallStatus = "idle" | "connecting" | "ready" | "ended";
@@ -20,6 +20,8 @@ export type CallPhase = "connecting" | "speaking" | "thinking" | "muted" | "list
 /** One caption of the current call. Text is always the whole line so far, never a piece. */
 export interface CallLine {
   id: string;
+  /** A relay-provided link to a matching, complete assistant transcript. */
+  itemId?: string;
   role: "user" | "assistant";
   text: string;
   /** False while the line is still being said. */
@@ -129,7 +131,9 @@ export function applyCallEvent(action: string | undefined, d: Record<string, any
     case "output.transcript.done": {
       if (!text.trim()) break;
       const id = `a:${d.run_id ?? d.turn_id ?? "current"}`;
-      useVoice.setState((s) => ({ lines: upsertLine(s.lines, { id, role: "assistant", text, final: action === "output.transcript.done" }) }));
+      const final = action === "output.transcript.done";
+      const itemId = final && typeof d.itemId === "string" ? d.itemId : undefined;
+      useVoice.setState((s) => ({ lines: upsertLine(s.lines, { id, role: "assistant", text, itemId, final }) }));
       break;
     }
     case "response.audio.started":
@@ -143,7 +147,7 @@ export function applyCallEvent(action: string | undefined, d: Record<string, any
       lastOutAt = 0;
       useVoice.setState((s) => ({
         speaking: false,
-        lines: text.trim() ? upsertLine(s.lines, { id, role: "assistant", text: `${text.trim()}…`, final: true }) : s.lines.map((l) => (l.id === id ? { ...l, final: true } : l)),
+        lines: text.trim() ? upsertLine(s.lines, { id, role: "assistant", text: `${text.trim()}…`, final: true }) : s.lines.map((l) => (l.id === id ? { ...l, itemId: undefined, final: true } : l)),
       }));
       break;
     }
@@ -211,10 +215,14 @@ function wire() {
   if (s.active) useVoice.setState({ status: "ready", muted: s.muted, startedAt: Date.now() });
 }
 wire();
+useSettings.subscribe((current, previous) => {
+  if (!previous.hydrated || !previous.deviceId) return;
+  if (current.deviceId !== previous.deviceId || current.server !== previous.server) hangup();
+});
 
 /** Starts a call; resolves with an error message when it cannot. */
 export async function startCall(): Promise<string | null> {
-  const server = useSettings.getState().server;
+  const { server, deviceId } = useSettings.getState();
   if (isMockServer(server)) {
     startDemoCall();
     return null;
@@ -227,7 +235,7 @@ export async function startCall(): Promise<string | null> {
     buttonPositive: "允许",
   });
   if (granted !== PermissionsAndroid.RESULTS.GRANTED) return "没有麦克风权限，没法语音。可以在系统设置里打开";
-  const token = await loadToken();
+  const token = await loadToken(server, deviceId);
   if (!token) return "这台手机还没配对";
   useVoice.setState({ status: "connecting", message: null, muted: false, startedAt: null, ...QUIET });
   XiaoaiNative.startCall(server, token);
@@ -263,14 +271,12 @@ export function dismissCallMessage() {
 
 let demo: { timers: ReturnType<typeof setTimeout>[]; ticker: ReturnType<typeof setInterval> } | null = null;
 
-const DEMO_SCRIPT: { who: "user" | "assistant"; text: string; task?: string; notice?: boolean }[] = [
+const DEMO_SCRIPT: { who: "user" | "assistant"; text: string; task?: string }[] = [
   { who: "assistant", text: "哎，我在。" },
   { who: "user", text: "帮我看看谁跑完了" },
   { who: "assistant", text: "迁移脚本跑完了，测试全过。登录页那个还在等你点确认。", task: "谁跑完了" },
   { who: "user", text: "登录页那个它在问什么" },
   { who: "assistant", text: "它想删掉旧的样式文件，问你同不同意。", task: "登录页在问什么" },
-  // Nobody asked: an agent finished meanwhile and the assistant brings it up.
-  { who: "assistant", text: "对了，刚才又有一个跑完了，测试全过，没有要你处理的。", notice: true },
 ];
 
 function startDemoCall() {
@@ -311,11 +317,6 @@ function startDemoCall() {
         at(t, () => applyCallEvent("relay.task", task));
         t += 2600;
         at(t, () => applyCallEvent("relay.task", { ...task, status: "done" }));
-      }
-      if (line.notice) {
-        t += 2500;
-        at(t, () => mockAssistant.notice("done"));
-        t += 600;
       }
       at(t, () => {
         out = 0.8;

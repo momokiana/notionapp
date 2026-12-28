@@ -278,6 +278,29 @@ test("stream subscriptions stay between caller and target host", async () => {
   p.close();
 });
 
+test("a replacement host must republish its directory and cannot inherit a pending read", async (t) => {
+  const host = await pair("host", "returning host");
+  const phone = await pair("viewer", "viewer");
+  const h = await Client.open(host.token);
+  const p = await Client.open(phone.token);
+  t.after(() => { h.close(); p.close(); });
+  await h.next("snapshot");
+  await p.next("snapshot");
+  const agents = [{ source: "hc", localId: "sample", harness: "codex", status: "done", isShell: false }];
+  h.send({ type: "agents", agents });
+  await p.next("agents", f => f.deviceId === host.device.id && f.agents.length === 1);
+  p.send({ type: "rpc", id: "read", to: host.device.id, method: "session.events", params: { agent: "sample" } });
+  await h.next("rpc");
+  const next = await Client.open(host.token);
+  t.after(() => next.close());
+  const snapshot = await next.next("snapshot");
+  assert.equal(snapshot.agents.some(a => a.deviceId === host.device.id), false);
+  assert.equal((await p.next("rpc_result", f => f.id === "read")).error?.code, "offline");
+  await p.next("agents", f => f.deviceId === host.device.id && !f.agents.length);
+  next.send({ type: "agents", agents });
+  await p.next("agents", f => f.deviceId === host.device.id && f.agents.length === 1);
+});
+
 test("a phone that reconnects gets its streams back; the host stops the old ones", async () => {
   const host = await pair("host", "resub host");
   const phone = await pair("viewer", "resub phone");
@@ -336,7 +359,10 @@ test("revoking a device closes its socket and invalidates the token", async () =
 test("desktop web bundle is served at /app/ with SPA fallback and traversal protection", async (t) => {
   const webRoot = mkdtempSync(join(tmpdir(), "pocket-web-"));
   const relayDir = mkdtempSync(join(tmpdir(), "pocket-web-relay-"));
-  t.after(() => {
+  let webRelay: Relay | undefined;
+  t.after(async () => {
+    // Windows cannot unlink the SQLite files until the relay releases them.
+    await webRelay?.close();
     rmSync(webRoot, { recursive: true, force: true });
     rmSync(relayDir, { recursive: true, force: true });
   });
@@ -345,11 +371,8 @@ test("desktop web bundle is served at /app/ with SPA fallback and traversal prot
   writeFileSync(join(webRoot, "assets", "app.js"), "console.log('ok');");
   writeFileSync(join(relayDir, "secret.txt"), "top-secret");
 
-  const webRelay = new Relay({ dbPath: join(relayDir, "w.db"), adminToken: ADMIN, webDir: webRoot, log: () => {} });
+  webRelay = new Relay({ dbPath: join(relayDir, "w.db"), adminToken: ADMIN, webDir: webRoot, log: () => {} });
   const port = await webRelay.listen(0, "127.0.0.1");
-  t.after(async () => {
-    await webRelay.close();
-  });
   const webBase = `http://127.0.0.1:${port}`;
 
   const redir = await fetch(`${webBase}/app`, { redirect: "manual" });

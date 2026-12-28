@@ -46,10 +46,14 @@ export class RuntimeEventSeqTracker {
       };
       if (msg.role === "user") {
         const meta = assign(msg.id);
-        events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos, kind: "user_message", text: msg.text });
+        events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos,
+          ...(msg.turnId ? { turnId: msg.turnId } : {}), ...(msg.truncated ? { truncated: true } : {}),
+          ...(msg.partial ? { partial: true } : {}), kind: "user_message", text: msg.text });
       } else if (msg.role === "assistant") {
         const meta = assign(msg.id);
-        events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos, kind: "assistant_message", text: msg.text });
+        events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos,
+          ...(msg.turnId ? { turnId: msg.turnId } : {}), ...(msg.truncated ? { truncated: true } : {}),
+          ...(msg.partial ? { partial: true } : {}), kind: "assistant_message", text: msg.text });
       } else if (msg.role === "tool") {
         const callMeta = assign(`${msg.id}:call`);
         const resMeta = assign(`${msg.id}:res`);

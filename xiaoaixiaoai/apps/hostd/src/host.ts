@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   RUNTIME_SESSION_TEXT_LIMIT,
   agentKey,
+  canReplyToAgent,
   parseAgentKey,
   rowsChange,
   type Agent,
@@ -47,7 +48,6 @@ import {
   entrySearchPriority,
   extractSearchHit,
   formatRuntimeTerminalText,
-  matchQuestionAnswer,
   nextRuntimeState,
   parseRuntimeSearchQuery,
   type RuntimeAgentState,
@@ -59,7 +59,7 @@ import { VERSION } from "@xiaoaixiaoai/update";
 export const HOSTD_VERSION = VERSION;
 
 /** Calls that change something here: logged when they work too. */
-const MUTATING = new Set(["terminal.send", "terminal.keys", "terminal.put", "agent.create", "terminal.interrupt", "terminal.kill", "herdr.command", "sessions.resume", "runtimeSessions.send", "runtimeSessions.answer"]);
+const MUTATING = new Set(["runtimeSessions.submit", "terminal.send", "terminal.keys", "terminal.put", "agent.create", "terminal.interrupt", "terminal.kill", "herdr.command", "sessions.resume", "runtimeSessions.send", "runtimeSessions.answer"]);
 
 /** What a call was about, short: never more than 200 characters of anyone's message. */
 function callSummary(params: unknown, result?: unknown): Record<string, unknown> | undefined {
@@ -283,7 +283,11 @@ export class Host {
               subagentsWorking,
             });
           }
-          const canSend = !this.opts.readOnly && entry.sendConfigured;
+          const originalWindow = this.opts.runtimeSessions?.originalWindow(entry.runtime, entry.projectId, entry.session.id);
+          const configured = entry.runtime === "antigravity"
+            ? this.opts.runtimeSessions?.antigravityDesktopReady(entry.projectId,entry.session.id,entry.session.title)
+            : entry.sendConfigured;
+          const canSend = !this.opts.readOnly && !!configured && !!originalWindow && entry.session.state === "idle" && !subagentsWorking;
           const readOnlyReason = this.opts.readOnly
             ? "这台电脑当前为只读模式。"
             : !canSend
@@ -311,6 +315,7 @@ export class Host {
             ...(entry.session.modelQuota ? { modelQuota: entry.session.modelQuota } : {}),
             sessionKey: encodeRuntimeSessionKey(entry.runtime, entry.projectId, entry.session.id),
             canSend,
+            ...(originalWindow ? { originalWindow: true as const } : {}),
             ...(readOnlyReason ? { readOnlyReason } : {}),
             updatedAt: entry.session.updatedAt ?? state.since,
           });
@@ -369,7 +374,10 @@ export class Host {
 
   private publishNow(): void {
     this.agents = this.collect();
-    const data = JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 })));
+    // A verified runtime window can complete a whole turn between scans.
+    // Other sources (e.g. Herdr) may stamp every snapshot with Date.now().
+    const data = JSON.stringify(this.agents.map((a) =>
+      a.source === "runtime" && a.originalWindow ? a : { ...a, updatedAt: 0 }));
     if (data === this.lastPublished) return;
     this.lastPublished = data;
     this.send({ type: "agents", agents: this.agents });
@@ -587,7 +595,9 @@ export class Host {
     const events = this.runtimeEventSeq.toConvEvents(sessionKey, detail);
     const canSend =
       !this.opts.readOnly &&
-      (detail.session.canSend || detail.pendingQuestions.some((q) => q.state !== "readonly"));
+      (detail.session.canSend || detail.pendingQuestions.some((q) => q.state !== "readonly") ||
+        (target.runtime === "antigravity" && view.antigravityDesktopReady(target.projectId,target.sessionId,detail.session.title) &&
+          detail.session.state === "idle" && !detail.session.subagentsWorking && !detail.pendingQuestions.length));
     const readOnlyReason = !canSend
       ? (detail.readOnlyReason ?? "当前会话处于只读状态，仅支持查看消息记录。")
       : undefined;
@@ -598,17 +608,22 @@ export class Host {
     try {
       if (!this.isAllowedCaller(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
       if (this.opts.runtimeOnly) {
+        const runtime = this.opts.runtimeSessions;
         const baseAllowed = ["runtimeSessions.list", "runtimeSessions.browse", "runtimeSessions.detail", "runtimeSessions.answer", "runtimeSessions.send", "host.info", "agents.list"];
-        const publishAllowed = this.opts.runtimeSessions?.publishAgents === true
-          ? ["session.events", "session.children", "agent.seen", "terminal.read", "terminal.send", "terminal.interrupt", "spaces.list", "agent.create"]
+        const publishAllowed = runtime?.publishAgents === true
+          ? ["runtimeSessions.submit", "runtimeSessions.receipt", "session.events", "session.children", "agent.seen", "terminal.read", "terminal.send", "terminal.interrupt", "spaces.list", "agent.create"]
           : [];
-        const assistantAllowed = f.from === "relay" && this.opts.runtimeSessions?.allowAssistant === true
+        const assistantAllowed = f.from === "relay" && runtime?.allowAssistant === true
           ? ["sessions.list", "sessions.search", "sessions.read", "sessions.usage", "spaces.list", "agent.create", "terminal.interrupt"]
           : [];
-        const voiceAllowed = f.from === "relay" && this.opts.runtimeSessions?.localVoice?.enabled === true
+        const voiceAllowed = f.from === "relay" && runtime?.localVoice?.enabled === true
           ? ["voice.warmup", "voice.transcribe", "voice.synthesize", "voice.cancel", "voice.release"]
           : [];
-        if (!baseAllowed.includes(f.method) && !publishAllowed.includes(f.method) && !assistantAllowed.includes(f.method) && !voiceAllowed.includes(f.method)) {
+        if (f.method === "media.get") {
+          if (f.from !== "relay" || !runtime?.allowAssistant || !runtime.publishAgents || !runtime.imageOutputDirs.length) {
+            throw new RpcFailure("forbidden", "共享项目的图片读取需要电脑端授权助理和图片输出目录。");
+          }
+        } else if (!baseAllowed.includes(f.method) && !publishAllowed.includes(f.method) && !assistantAllowed.includes(f.method) && !voiceAllowed.includes(f.method)) {
           throw new RpcFailure("unsupported", "这台电脑仅提供共享的项目会话，不开放终端。");
         }
       }
@@ -849,59 +864,6 @@ export class Host {
     return { id, position };
   }
 
-  private async dispatchRuntimeQueueItem(a: Agent, text: string): Promise<void> {
-    const view = this.opts.runtimeSessions;
-    if (!view) throw new RpcFailure("unsupported", "电脑端没有开启项目会话连接。");
-    const target = this.runtimeTargetOf(a);
-    let pending: RuntimeSessionDetail["pendingQuestions"] = [];
-    try {
-      const detail = await view.detail({ runtime: target.runtime, projectId: target.projectId, sessionId: target.sessionId, limit: 10 });
-      pending = detail.pendingQuestions;
-    } catch {
-      pending = [];
-    }
-    const actionable = pending.find((pq) => pq.state !== "readonly" && pq.questions.length === 1);
-    if (actionable) {
-      await view.answer({
-        runtime: target.runtime,
-        projectId: target.projectId,
-        sessionId: target.sessionId,
-        requestId: randomUUID(),
-        callId: actionable.callId,
-        answers: [matchQuestionAnswer(actionable.questions[0]!, text)],
-      });
-      void this.refreshRuntimeAgents();
-      return;
-    }
-    try {
-      await view.send({ runtime: target.runtime, projectId: target.projectId, sessionId: target.sessionId, requestId: randomUUID(), input: text });
-      void this.refreshRuntimeAgents();
-      return;
-    } catch (e) {
-      if (!(e instanceof RuntimeError && e.code === "not_found" && (target.runtime === "codex" || target.runtime === "antigravity"))) throw e;
-    }
-    // Codex local runtime rejects `thread/resume` writes while an active turn is still in progress: wait briefly until idle.
-    const deadline = Date.now() + 180_000;
-    while (!this.stopped && this.sendQueues.has(a.key) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500));
-      let detail: RuntimeSessionDetail;
-      try {
-        detail = await view.detail({ runtime: target.runtime, projectId: target.projectId, sessionId: target.sessionId, limit: 2 });
-      } catch {
-        continue;
-      }
-      if (detail.session.canSend) {
-        await view.send({ runtime: target.runtime, projectId: target.projectId, sessionId: target.sessionId, requestId: randomUUID(), input: text });
-        void this.refreshRuntimeAgents();
-        return;
-      }
-      if (detail.session.state !== "running" && detail.session.state !== "attention") {
-        throw new RuntimeError("forbidden", detail.readOnlyReason ?? "当前会话已转为只读状态，未能发送消息。");
-      }
-    }
-    throw new RuntimeError("timeout", "等待上一轮结束超时，消息未发送。");
-  }
-
   private async drainSendQueue(a: Agent): Promise<void> {
     const q = this.sendQueues.get(a.key);
     if (!q) return;
@@ -909,7 +871,11 @@ export class Host {
       const item = q[0]!;
       this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
       try {
-        if (a.source === "runtime") await this.dispatchRuntimeQueueItem(a, item.text);
+        this.writable();
+        const current = this.resolve(a.key);
+        if (current.sessionKey !== a.sessionKey || current.status === "blocked" || current.source === "runtime" || current.isShell) {
+          throw new RpcFailure("forbidden", "会话状态已变化，请核对最新问题。");
+        }
         else if (a.source === "hc") await this.hc.send(a.localId, item.text, item.enter);
         else await this.herdr.send(a.localId, item.text, item.enter);
         this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0 });
@@ -1092,6 +1058,23 @@ export class Host {
       this.writable();
       return view.answer(p);
     },
+    "runtimeSessions.submit": async (p, from) => {
+      const view = this.runtimeAccess(from);
+      this.writable();
+      const a = this.resolve(p.agent);
+      if (a.key !== p.agent || !a.originalWindow || a.sessionKey !== p.session || !canReplyToAgent(a)) {
+        return { requestId: p.requestId, status: "rejected", reason: "原会话不可写或正在等待处理。请先核对。" };
+      }
+      const receipt = await view.original(p, from, false);
+      void this.refreshRuntimeAgents();
+      return receipt;
+    },
+    "runtimeSessions.receipt": async (p, from) => {
+      const view = this.runtimeAccess(from);
+      const a = this.resolve(p.agent);
+      if (a.key !== p.agent || a.sessionKey !== p.session) throw new RpcFailure("forbidden", "会话已切换。");
+      return view.original(p, from, true);
+    },
     "runtimeSessions.send": async (p, from) => {
       const view = this.runtimeAccess(from);
       this.writable();
@@ -1113,15 +1096,13 @@ export class Host {
     "terminal.send": async (p, from) => {
       this.writable();
       const a = this.resolve(p.agent);
+      if (p.expectedSessionKey !== undefined && (!p.expectedSessionKey || a.sessionKey !== p.expectedSessionKey ||
+        !canReplyToAgent(a) || this.sendQueues.has(a.key))) {
+        throw new RpcFailure("forbidden", "会话或任务状态已变，请查看最新对话再回复。");
+      }
       if (typeof p.text !== "string" || p.text.length > 20_000) throw new RpcFailure("bad_request", "text is required");
-      if (a.source === "runtime") {
-        this.runtimeAccess(from);
-        if (a.canSend === false) {
-          throw new RpcFailure("forbidden", a.readOnlyReason ?? "当前会话仅支持查看，不能发送消息。");
-        }
-        if (p.text.length > RUNTIME_SESSION_TEXT_LIMIT || /[\uD800-\uDFFF]/u.test(p.text) || p.text.includes("\0") || !p.text.trim()) {
-          throw new RpcFailure("bad_request", `消息内容无效或超过 ${RUNTIME_SESSION_TEXT_LIMIT} 字符限制。`);
-        }
+      if (a.source === "runtime" || a.status === "blocked" || a.isShell) {
+        throw new RpcFailure("forbidden", "普通消息不能操作运行时或回答提示。请在原会话核对。");
       }
       const status = a.status;
       const queued = this.enqueueSend(a, p.text, p.enter !== false);
@@ -1132,7 +1113,7 @@ export class Host {
         this.watchWaits();
         this.publish();
       }
-      const reportedStatus: AgentStatus = a.source === "runtime" && status === "blocked" ? "working" : status;
+      const reportedStatus = status;
       return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: reportedStatus, waiting };
     },
     "terminal.keys": async (p) => {
@@ -1171,17 +1152,24 @@ export class Host {
         throw new RpcFailure("internal", `图片没能放到这台电脑上：${msg}`);
       }
     },
-    "media.get": async (p) => {
+    "media.get": async (p, from) => {
       if (typeof p?.path !== "string" || !p.path.trim()) {
         throw new RpcFailure("bad_request", "需要提供图片路径 path");
       }
-      const agent = typeof p.agent === "string" && p.agent.trim() ? this.agents.find((x) => x.key === p.agent || x.localId === p.agent) : undefined;
-      const cwds = this.agents.map((x) => x.cwd).filter((c): c is string => Boolean(c));
+      let cwd: string | undefined;
+      let roots: readonly string[];
+      if (this.opts.runtimeOnly) {
+        const runtime = this.runtimeAccess(from);
+        if (this.resolve(p.agent).source !== "runtime") throw new RpcFailure("forbidden", "图片必须来自当前共享的项目会话。");
+        roots = runtime.imageOutputDirs;
+      } else {
+        const agent = typeof p.agent === "string" && p.agent.trim() ? this.agents.find((x) => x.key === p.agent || x.localId === p.agent) : undefined;
+        cwd = agent?.cwd;
+        const cwds = this.agents.map((x) => x.cwd).filter((c): c is string => Boolean(c));
+        roots = defaultImageRoots([this.filesDir, ...cwds]);
+      }
       try {
-        return await readSafeImage(p.path, {
-          cwd: agent?.cwd,
-          extraRoots: defaultImageRoots([this.filesDir, ...cwds]),
-        });
+        return await readSafeImage(p.path, { cwd, extraRoots: roots });
       } catch (e) {
         const msg = (e as Error).message;
         throw new RpcFailure(/找不到/.test(msg) ? "not_found" : "forbidden", msg);

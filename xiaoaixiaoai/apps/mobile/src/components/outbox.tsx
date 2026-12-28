@@ -16,6 +16,7 @@ import { TypingDots } from "./ui";
  */
 export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey: string; time: string }) {
   const p = usePalette();
+  if (send.state === "unknown") return <Text style={{color:p.muted}}>结果未确认，请核对原会话，勿重复发送</Text>;
   if (send.state === "failed") {
     const pill = { minHeight: 30, paddingHorizontal: space.md, borderRadius: radius.pill, flexDirection: "row" as const, alignItems: "center" as const, gap: 3 };
     return (
@@ -51,7 +52,7 @@ export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey
   }
   if (send.state === "queued") {
     return (
-      <View accessible accessibilityLiveRegion="polite" accessibilityLabel="排队中，它这一轮做完才会看到" style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+      <View accessible accessibilityLiveRegion="polite" accessibilityLabel="已排队，尚未确认接收" style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
         <MaterialCommunityIcons name="timer-sand" size={12} color={p.accentText} />
         <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>排队中</Text>
       </View>
@@ -59,7 +60,7 @@ export function SendMark({ send, agentKey, time }: { send: PendingSend; agentKey
   }
   const sent = send.state === "sent";
   return (
-    <View accessible accessibilityLabel={sent ? `已发送 ${time}` : "正在发送"} style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+    <View accessible accessibilityLabel={sent ? `终端已接收 ${time}` : "正在发送"} style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
       {sent ? <Text style={{ color: p.faint, fontSize: 11 }}>{time}</Text> : null}
       <MaterialCommunityIcons name={sent ? "check" : "clock-outline"} size={12} color={p.faint} />
     </View>

@@ -17,7 +17,14 @@ const fakeLlm: Llm = async (req) => {
   return {
     content: answered
       ? [{ type: "text", text: "synthetic reminder recorded" }]
-      : [{ type: "tool_use", id: "synthetic-reminder-call", name: "set_reminder", input: { text: typeof last === "string" ? last : "synthetic", in_minutes: 0.001 } }],
+      : [
+          {
+            type: "tool_use",
+            id: "synthetic-reminder-call",
+            name: "set_reminder",
+            input: { text: typeof last === "string" ? last.split("分钟后 ")[1] : "synthetic", in_minutes: 0.001 },
+          },
+        ],
     stopReason: answered ? "end_turn" : "tool_use",
     model: "synthetic-no-network",
   };
@@ -30,16 +37,29 @@ class Sock {
   readonly ws: WebSocket;
   constructor(ws: WebSocket) {
     this.ws = ws;
-    ws.on("message", (raw) => { this.frames.push(JSON.parse(raw.toString()) as Frame); for (const f of this.listeners) f(); });
-    ws.on("close", (code) => { this.closed = code; for (const f of this.listeners) f(); });
+    ws.on("message", (raw) => {
+      this.frames.push(JSON.parse(raw.toString()) as Frame);
+      for (const f of this.listeners) f();
+    });
+    ws.on("close", (code) => {
+      this.closed = code;
+      for (const f of this.listeners) f();
+    });
     ws.on("error", () => {});
   }
   private until<T>(pick: () => T | undefined, ms: number): Promise<T | undefined> {
     const ready = pick();
     if (ready !== undefined) return Promise.resolve(ready);
     return new Promise((resolve) => {
-      const finish = (v: T | undefined) => { clearTimeout(timer); this.listeners.delete(check); resolve(v); };
-      const check = () => { const v = pick(); if (v !== undefined) finish(v); };
+      const finish = (v: T | undefined) => {
+        clearTimeout(timer);
+        this.listeners.delete(check);
+        resolve(v);
+      };
+      const check = () => {
+        const v = pick();
+        if (v !== undefined) finish(v);
+      };
       const timer = setTimeout(() => finish(undefined), ms);
       this.listeners.add(check);
       check();
@@ -50,49 +70,100 @@ class Sock {
     assert.ok(f, "synthetic loopback frame not received");
     return f;
   }
-  closeCode(ms = 750) { return this.until(() => this.closed ?? undefined, ms); }
-  leaked(marker: string) { return this.frames.some((f) => f.type === "notice" && f.notice?.body.includes(marker)); }
+  closeCode(ms = 750) {
+    return this.until(() => this.closed ?? undefined, ms);
+  }
+  leaked(marker: string) {
+    return this.frames.some((f) => f.type === "notice" && f.notice?.body.includes(marker));
+  }
 }
 
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "chat014-notify-fixture-"));
-  const relay = new Relay({ dbPath: join(dir, "relay.db"), llm: fakeLlm, assistantConfirm: "never", assistantTiming: { reminderTickMs: 5, promptEpoch: 0 }, log: () => {} });
+  const relay = new Relay({
+    dbPath: join(dir, "relay.db"),
+    llm: fakeLlm,
+    assistantConfirm: "never",
+    assistantTiming: { reminderTickMs: 5, promptEpoch: 0 },
+    log: () => {},
+  });
   const port = await relay.listen(0, "127.0.0.1");
   const base = `http://127.0.0.1:${port}`;
   const a = relay.store.createDevice({ name: "synthetic-a", kind: "viewer" });
   const b = relay.store.createDevice({ name: "synthetic-b", kind: "viewer" });
   const sockets: Sock[] = [];
   let stopped = false;
-  const stop = async () => { if (!stopped) { stopped = true; await relay.close(); } };
-  t.after(async () => { for (const s of sockets) s.ws.terminate(); await stop(); rmSync(dir, { recursive: true, force: true }); });
+  const stop = async () => {
+    if (!stopped) {
+      stopped = true;
+      await relay.close();
+    }
+  };
+  t.after(async () => {
+    for (const s of sockets) s.ws.terminate();
+    await stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
   const api = async (path: string, token: string, body?: unknown, method = body ? "POST" : "GET") => {
-    const response = await fetch(base + path, { method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-    return { status: response.status, json: await response.json() as any };
+    const response = await fetch(base + path, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: response.status, json: (await response.json()) as any };
   };
   const open = async (device: Device, path = "/v1/notify") => {
-    const ws = new WebSocket(base.replace("http", "ws") + path, { headers: { Authorization: `Bearer ${device.token}` } });
-    const sock = new Sock(ws); sockets.push(sock);
-    await new Promise<void>((resolve, reject) => { ws.once("open", resolve); ws.once("error", reject); });
+    const ws = new WebSocket(base.replace("http", "ws") + path, {
+      headers: { Authorization: `Bearer ${device.token}` },
+    });
+    const sock = new Sock(ws);
+    sockets.push(sock);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", resolve);
+      ws.once("error", reject);
+    });
     await sock.frame((f) => f.type === (path.startsWith("/v1/notify") ? "hello" : "welcome"));
     return sock;
   };
   const remind = async (marker: string, observer: Sock) => {
-    assert.equal((await api("/v1/assistant/messages", b.token, { text: marker })).status, 200);
+    // A bare marker is conversation, not permission to call set_reminder.
+    assert.equal(
+      (await api("/v1/assistant/messages", b.token, { text: `设置提醒，0.001 分钟后 ${marker}` })).status,
+      200,
+    );
     return observer.frame((f) => f.type === "notice" && !!f.notice?.body.includes(marker));
   };
-  const denied = (token?: string) => new Promise<number>((resolve, reject) => {
-    const ws = new WebSocket(base.replace("http", "ws") + "/v1/notify", { headers: token ? { Authorization: `Bearer ${token}` } : {} });
-    sockets.push(new Sock(ws));
-    const timer = setTimeout(() => { ws.terminate(); reject(Error("synthetic auth rejection timed out")); }, 1500);
-    ws.on("unexpected-response", (_req, res) => { clearTimeout(timer); res.resume(); ws.terminate(); resolve(res.statusCode!); });
-    ws.once("open", () => { clearTimeout(timer); ws.terminate(); reject(Error("unexpected admitted notification socket")); });
-  });
+  const denied = (token?: string) =>
+    new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(base.replace("http", "ws") + "/v1/notify", {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      sockets.push(new Sock(ws));
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(Error("synthetic auth rejection timed out"));
+      }, 1500);
+      ws.on("unexpected-response", (_req, res) => {
+        clearTimeout(timer);
+        res.resume();
+        ws.terminate();
+        resolve(res.statusCode!);
+      });
+      ws.once("open", () => {
+        clearTimeout(timer);
+        ws.terminate();
+        reject(Error("unexpected admitted notification socket"));
+      });
+    });
   return { relay, a, b, api, open, remind, denied, stop };
 }
 
 test("delete revokes every notify socket of A while B still receives real reminder notices", async (t) => {
   const f = await fixture(t);
-  const main = await f.open(f.a, "/v1/ws"), a1 = await f.open(f.a), a2 = await f.open(f.a), b = await f.open(f.b);
+  const main = await f.open(f.a, "/v1/ws"),
+    a1 = await f.open(f.a),
+    a2 = await f.open(f.a),
+    b = await f.open(f.b);
   await f.remind("before-delete", b);
   await a1.frame((x) => x.type === "notice" && !!x.notice?.body.includes("before-delete"));
   await a2.frame((x) => x.type === "notice" && !!x.notice?.body.includes("before-delete"));
@@ -109,7 +180,9 @@ test("delete revokes every notify socket of A while B still receives real remind
 
 test("re-pairing the same viewer closes old notify siblings, not the replacement or B", async (t) => {
   const f = await fixture(t);
-  const a1 = await f.open(f.a), a2 = await f.open(f.a), b = await f.open(f.b);
+  const a1 = await f.open(f.a),
+    a2 = await f.open(f.a),
+    b = await f.open(f.b);
   const closed = [a1.closeCode(), a2.closeCode()];
   const code = await f.api("/v1/pair/codes", f.b.token, { kind: "viewer" });
   assert.equal(code.status, 200);
@@ -125,7 +198,8 @@ test("re-pairing the same viewer closes old notify siblings, not the replacement
 
 test("approved join replacement also revokes the old viewer notification channel", async (t) => {
   const f = await fixture(t);
-  const a = await f.open(f.a), b = await f.open(f.b);
+  const a = await f.open(f.a),
+    b = await f.open(f.b);
   const closed = a.closeCode();
   const ticket = await f.api("/v1/join", f.a.token, { name: "synthetic-a", kind: "viewer" });
   assert.equal(ticket.status, 200);
@@ -141,7 +215,10 @@ test("approved join replacement also revokes the old viewer notification channel
 
 test("replacing a main socket or closing one notify sibling does not revoke valid subscribers", async (t) => {
   const f = await fixture(t);
-  const main = await f.open(f.a, "/v1/ws"), a1 = await f.open(f.a), a2 = await f.open(f.a), b = await f.open(f.b);
+  const main = await f.open(f.a, "/v1/ws"),
+    a1 = await f.open(f.a),
+    a2 = await f.open(f.a),
+    b = await f.open(f.b);
   const closed = main.closeCode();
   await f.open(f.a, "/v1/ws");
   assert.equal(await closed, 4000);

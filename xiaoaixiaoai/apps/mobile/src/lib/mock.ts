@@ -3,17 +3,25 @@
  * Lets the whole UI be demoed without a relay or a computer.
  */
 import {
-  PUT_LIMITS, DSH_ARCHIVE, DSH_UNFILED, DSH_DIRECTORY_PAGE_SIZE, isRuntimeRequestId, RUNTIME_SESSION_TEXT_LIMIT,
+  PUT_LIMITS, DSH_ARCHIVE, DSH_UNFILED, DSH_DIRECTORY_PAGE_SIZE, isRuntimeRequestId,
   type DshDirectoryEntry, type DshDirectoryReply, type DshDirectoryRequest,
   agentKey,
+  AGENT_CAPABILITIES,
+  assistantPlaybackText,
+  type AgentGrant,
+  grantTarget,
   pairLink,
   rowsChange,
+  sameProjectTarget,
   type Agent,
-  type AssistantConfirm,
   type AssistantItem,
   type AssistantMemoryItem,
   type AssistantPersonaConfig,
   type AssistantState,
+  type AssistantSpeakRequest,
+  type AssistantWork,
+  type AssistantWorkCommand,
+  type AssistantReplyCorrection,
   type MemoryCategory,
   type PersonaPresetSummary,
   type Reminder,
@@ -22,7 +30,6 @@ import {
   type Device,
   type DeviceKind,
   type JoinRequest,
-  type Notice,
   type PairCode,
   type PairResponse,
   type RpcMethod,
@@ -31,6 +38,9 @@ import {
   type TerminalStreamParams,
 } from "@xiaoaixiaoai/protocol";
 import { useLive } from "./store";
+import { correctionTarget } from "./assistant-sync.ts";
+import { currentWorkCommand } from "./assistant-work.ts";
+import { validRuntimeInput, writableDshTarget } from "./runtime-directory.ts";
 import { isWide } from "./ansi";
 import type { Link } from "./relay";
 
@@ -134,8 +144,14 @@ function makeAgents(): Agent[] {
     }),
     ag(HOST_A, "t4m", "omp", "working", "博客平台 登录鉴权重构", "博客平台 / 1", "/Users/me/code/blog-platform", 3 * MIN, { sessionKey: "omp:demo-3", model: "gpt-5.5", turn: 2 }),
     ag(HOST_A, "t4q", "omp", "done", "notes-cli 0.2.8 发布检查", "notes-cli / 1", "/Users/me/code/notes-cli", 25 * MIN, { sessionKey: "omp:demo-4", turn: 6 }),
+    ag(HOST_A, "t62", "antigravity", "idle", "网站移动端布局", "博客平台 / 2", "/Users/me/code/blog-platform", 8 * MIN, {
+      sessionKey:"antigravity:demo-view",turn:4,
+    }),
+    ag(HOST_B, "t63", "dsh", "working", "导出和弦清单", "和弦本 / 2", "/srv/chord-book", 17 * MIN, {
+      sessionKey:"dsh:demo-export",turn:5,
+    }),
     ag(HOST_A, "t52", "codex", "idle", "API 网关用量面板", "api-gateway / 2", "/Users/me/code/api-gateway", 70 * MIN, {
-      model: "gpt-6.2-sol",
+      sessionKey:"codex:demo-stats",model: "gpt-6.2-sol",
       turn: 1,
       modelQuota: { available: true, primary: { remainingPercent: 21, windowMinutes: 10080, resetsAt: now() + 3 * 3_600_000, label: "7天" }, balance: "25422.92" },
     }),
@@ -156,8 +172,9 @@ function makeAgents(): Agent[] {
   ];
 }
 
+const demoEpoch = now();
 function conversation(session: string): ConvEvent[] {
-  const t0 = now() - 12 * MIN;
+  const t0 = demoEpoch - 12 * MIN;
   let i = 0;
   const e = (body: Record<string, unknown>, dt: number): ConvEvent => ({ id: `${session}#${i++}`, session, ts: t0 + dt, ...body }) as ConvEvent;
   return [
@@ -368,8 +385,26 @@ function listen(sinks: Map<string, Set<(event: unknown) => void>>, key: string, 
   };
 }
 
+const samples:Record<string,[string,string,number]>={
+  "claude:demo-2":["新的渲染方式现在怎么样了？","第一轮对照跑完了，正在看低帧率时的表现。",3],
+  "omp:demo-3":["登录这边进度怎么样？","重试逻辑已改好，还在验证多设备退出。",12],
+  "omp:demo-4":["导出检查完告诉我。","中文导出和同步冲突都测过了。还有两条迁移说明要你过目。",25],
+  "opencode:demo-5":["看看日志归档会影响哪些服务。","我先核对目录和保留周期，还没清理任何文件。",2],
+  "claude:demo-6":["检查服务重启的影响。","两台设备还在使用。现在重启还是等到今晚？",6],
+  "codex:demo-stats":["帮我核对用量。","按日汇总已经核对完，今天的记录没有重复。",70],
+  "dsh:demo-export":["今天能导出和弦清单吗？","示例文件已经导出，还在核对变调夹的位置。",17],
+  "antigravity:demo-view":["手机上还有文字被截断吗？","小屏布局已经改好，长标题会自动换行。",8],
+};
 function baseConversation(session: string): ConvEvent[] {
-  return session === "claude:demo-1" ? [...history(session), ...conversation(session)] : conversation(session);
+  if(session==="claude:demo-1") return [...history(session),...conversation(session)];
+  const sample=samples[session];
+  if(!sample) return [];
+  const [request,response,minutes]=sample;
+  const ts=demoEpoch-minutes*MIN;
+  return [
+    {id:session+"-ask",session,turnId:"turn-"+session,ts:ts-MIN,kind:"user_message",text:request},
+    {id:session+"-reply",session,turnId:"turn-"+session,ts,kind:"assistant_message",text:response},
+  ];
 }
 
 /** Adds an event to a demo conversation and streams it, at the position the page query gives it too. */
@@ -472,6 +507,7 @@ function publish() {
 export function mockLink(): Link {
   devices = makeDevices();
   agents = makeAgents();
+  seedDesk();
   sent = {};
   typed = {};
   held = {};
@@ -530,12 +566,15 @@ export function mockLink(): Link {
           const a = params as { requestId?: string };
           return { accepted: true, requestId: isRuntimeRequestId(a.requestId) ? a.requestId.toLowerCase() : "00000000-0000-4000-8000-000000000000" };
         }
+        case "runtimeSessions.submit":
+        case "runtimeSessions.receipt":
+          return { requestId: (params as {requestId:string}).requestId, status: "rejected", reason: "演示模式仅保留草稿。" };
         case "runtimeSessions.send": {
           const t = params as { runtime?: string; projectId?: string; sessionId?: string; requestId?: string; input?: string };
           if (_to !== HOST_A || t.runtime !== "dsh" || typeof t.sessionId !== "string" || !isRuntimeRequestId(t.requestId) ||
-              typeof t.input !== "string" || !t.input.trim() || t.input.length > RUNTIME_SESSION_TEXT_LIMIT || /[\0\uD800-\uDFFF]/u.test(t.input)) throw new Error("演示会话未授权发送");
+              typeof t.projectId !== "string" || typeof t.input !== "string" || !validRuntimeInput(t.input)) throw new Error("演示会话未授权发送");
           const target = demoDirectory({ view: "exact", sessionIds: [t.sessionId] });
-          if (target.view !== "exact" || !target.entries.some((e) => !e.archived && e.project.id === t.projectId && e.session.canSend)) throw new Error("演示会话未授权发送");
+          if (!writableDshTarget(target, { projectId: t.projectId, sessionId: t.sessionId })) throw new Error("演示会话未授权发送");
           return { accepted: true, requestId: t.requestId.toLowerCase() };
         }
         case "agents.list":
@@ -684,14 +723,27 @@ export const mockApi = {
 };
 
 // ---------------------------------------------------------------------------
-// Demo assistant: canned answers over the demo agents, so the assistant screen
-// can be tried without a relay. It never touches anything real.
+// The demo supports deterministic controls only. No local understanding or drafts.
 // ---------------------------------------------------------------------------
 
 type AssistantSink = { upsert: (item: AssistantItem) => void; busy: (busy: boolean, label?: string) => void; reset: (s: AssistantState) => void };
 let assistantItems: AssistantItem[] = [];
+// Pre-existing, independent examples. No demo text or voice input creates
+// work, generates a receipt, or sends anything to another session.
+let demoWorks: AssistantWork[] = [
+  { id: "demo-scarf", title: "明晚取围巾", details: ["晚上七点二十三分，先别设提醒。"], state: "paused", version: 1, updatedAt: now() },
+  { id: "demo-bread", title: "记得买面包", details: ["时间还没定。"], state: "open", version: 1, updatedAt: now() },
+];
 /** Seeded on first use; cancelling them all shows the empty state. */
 let assistantReminders: Reminder[] | null = null;
+function demoScopes(): AgentGrant[] {
+  return agents.flatMap((a, i) => {
+    if (a.isShell || !a.sessionKey) return [];
+    const link = demoProjects.find(p => sameProjectTarget(p, a));
+    return [{ source: "pairing", target: grantTarget(a, link), issuedBy: a.deviceId,
+      capabilities: [...AGENT_CAPABILITIES], version: link?.updatedAt ?? i + 1, expiresAt: null }];
+  });
+}
 
 /** What the demo starts with: a time that also watches an agent, a long one tomorrow, and two that only watch. */
 function demoReminders(): Reminder[] {
@@ -716,7 +768,6 @@ function remindersNow(): Reminder[] {
   assistantReminders = (assistantReminders ?? demoReminders()).filter((r) => !r.dueAt || r.dueAt > now());
   return assistantReminders;
 }
-let assistantConfirm: AssistantConfirm = "never";
 let assistantReplyMode: "text" | "voice" = "text";
 let assistantSink: AssistantSink | null = null;
 const MOCK_AEMEATH_TEXT =
@@ -754,10 +805,20 @@ const mockPresets: PersonaPresetSummary[] = [
 ];
 let mockMemories: AssistantMemoryItem[] = [
   {
+    id: "mem_demo_music",
+    category: "preference",
+    slotKey: "favorite_pastime",
+    content: "我喜欢听歌。",
+    importance: 2,
+    source: "user",
+    createdAt: now() - 3600_000,
+    updatedAt: now() - 3600_000,
+  },
+  {
     id: "mem_demo1",
-    category: "relationship",
-    slotKey: "user_bond",
-    content: "哥哥是爱弥斯最亲密最依赖的人（象征着如「爸爸」般的守护者）",
+    category: "preference",
+    slotKey: "reply_style",
+    content: "聊工作时先说要我决定什么，细节等我问。",
     importance: 3,
     pinned: true,
     source: "user",
@@ -768,7 +829,7 @@ let mockMemories: AssistantMemoryItem[] = [
     id: "mem_demo2",
     category: "habit",
     slotKey: "coffee_pref",
-    content: "咖啡习惯喝冰美式不加糖",
+    content: "早上习惯喝冰美式，不加糖。",
     importance: 2,
     pinned: false,
     source: "assistant",
@@ -788,16 +849,65 @@ function aput(item: AssistantItem) {
   assistantSink?.upsert(item);
 }
 
+const demoAffairs: import("@xiaoaixiaoai/protocol").Affair[] = [];
+const demoReading: Record<string, string> = {};
+let demoQuiet = 0;
+let demoProjects: NonNullable<AssistantState["projects"]> = [];
+let demoBriefing: AssistantState["briefing"];
+let seeded=false;
+function seedDesk() {
+  if (seeded) return;
+  seeded=true;
+  for(const [session,project,role,goal] of [
+    ["claude:demo-1","和弦本","迁移","确认旧脚本的处理方式"],
+    ["dsh:demo-export","和弦本","导出","核对变调夹的位置"],
+    ["antigravity:demo-view","博客平台","移动端","小屏上完整显示标题"],
+    ["omp:demo-3","博客平台","登录","多设备退出验证"],
+    ["codex:demo-stats","网关","用量","按日核对用量"],
+  ] as const){
+    const a=agents.find(x=>x.sessionKey===session);
+    if(!a)continue;
+    demoProjects.push({agent:a.key,session,project,role,goal,title:a.title!,device:a.deviceId,harness:a.harness,cwd:a.cwd,where:a.where,updatedAt:now()});
+    if (session==="dsh:demo-export" || session==="antigravity:demo-view") {
+      const data=samples[session]!;
+      demoAffairs.push({id:aid("f"),agent:a.key,session,kind:"follow",project,target:role,text:data[0],state:session==="dsh:demo-export"?"waiting":"replied",
+        latest:data[1],observed:session+"-reply",createdAt:now()-25*MIN,latestAt:now()-data[2]*MIN,nextCheck:now()+MIN,
+        ...(session === "dsh:demo-export" ? { onCompletion: true } : { dueAt: now() + 75*MIN, onlyIfPending: true, onlyIfNoReply: true }),
+        replyReceivedAt:now()-data[2]*MIN});
+    }
+  }
+  demoAffairs.push({id:"demo-parcel",kind:"reminder",text:"回家前取快递",createdAt:now(),dueAt:now()+35*MIN,state:"waiting"},
+    {id:"demo-photo",kind:"todo",text:"把周末拍的照片挑几张洗出来",createdAt:now(),state:"waiting"});
+}
 function demoState(): AssistantState {
+  // The fixture simulates an explicit opt-in only for its own unchanged
+  // example. Do not attempt to classify arbitrary edits on the phone.
+  const seed = mockMemories.find(m => m.id === "mem_demo_music" && m.category === "preference" &&
+    m.content === "我喜欢听歌。");
   return {
+    welcome: mockProfile.autoMemory && seed && demoQuiet <= now()
+      ? { topic: "music", expiresAt: Math.min(seed.expiresAt ?? Infinity, now() + 30 * MIN) }
+      : undefined,
+    projects: demoProjects, grants: demoScopes(), briefing: demoBriefing, timeZone: "Asia/Shanghai",
+    affairs: demoAffairs.slice(), reading: { ...demoReading }, quietUntil: demoQuiet,
     items: assistantItems.slice(),
+    visibleSends: [], draftSuggestions: [],
+    works: demoWorks.slice(),
     busy: false,
-    ready: true,
+    ready: false,
     voice: false,
-    model: "演示",
     reminders: remindersNow().slice(),
-    settings: { name: mockProfile.name, confirm: assistantConfirm, replyMode: assistantReplyMode },
+    supervisions: [],
+    settings: { name: mockProfile.name, confirm: "explicit", replyMode: assistantReplyMode },
   };
+}
+
+function demoMemoryVersion() {
+  return JSON.stringify(mockMemories.map((m) => [m.id, m.updatedAt]));
+}
+
+function noAstra(): never {
+  throw new Error("演示模式没有连接 Astra，不能拟稿或代发。");
 }
 
 export const mockAssistant = {
@@ -805,127 +915,96 @@ export const mockAssistant = {
     assistantSink = sink;
   },
   state: demoState,
+  playback({ itemId, text, adviceVersion }: AssistantSpeakRequest) {
+    const item = assistantItems.find(i => i.id === itemId);
+    const source = item && assistantPlaybackText(item, adviceVersion);
+    if (!source || (text !== undefined && text.trim() !== source)) throw new Error("请从原消息重新播放。");
+    return null;
+  },
+  excludeReply(command: AssistantReplyCorrection) {
+    const item = correctionTarget(assistantItems, command);
+    aput({ ...item, dialogue: { ...item.dialogue!, excluded: true } });
+    return demoState();
+  },
+  work(command: AssistantWorkCommand) {
+    if (!currentWorkCommand(demoWorks, command)) throw new Error("这件委托已变化，请核对最新内容。");
+    const state = ({ pause: "paused", resume: "open", takeover: "taken", cancel: "cancelled" } as const)[command.op];
+    demoWorks = demoWorks.map(w => w.id === command.id ? { ...w, state, version: w.version + 1, updatedAt: now() } : w);
+    return demoState();
+  },
+  interrupt(): never {
+    throw new Error("演示模式没有正在处理的提问。");
+  },
+  manage(c: import("@xiaoaixiaoai/protocol").AffairCommand) {
+    if (c.op === "bind" || c.op === "unbind") {
+      const a = agents.find(x => x.key === c.agent && x.sessionKey === c.session);
+      const rest = demoProjects.filter(x => x.agent !== c.agent || x.session !== c.session);
+      if (c.op === "bind" && a) {
+        demoProjects = [...rest, { ...c, title:a.title || a.harness, device:a.deviceId,
+          harness:a.harness, cwd:a.cwd, where:a.where, updatedAt:now() }];
+      } else if (c.op === "unbind") demoProjects = rest;
+    } else if (c.op === "briefing") {
+      demoBriefing = c.time ? { time:c.time, zone:"Asia/Shanghai", enabledAt:now() } : undefined;
+    } else if (c.op === "quiet") demoQuiet = c.until;
+    else if (c.op === "read") {
+      const key = JSON.stringify([c.agent, c.session]);
+      if (c.previous === undefined || (demoReading[key] ?? null) === c.previous) demoReading[key] = c.event;
+    }
+    else if (c.op === "create") {
+      const actor = c.kind === "follow" ? agents.find(a => !a.isShell && a.key === c.agent && a.sessionKey === c.session) : undefined;
+      if (c.kind === "follow" && (!actor || demoAffairs.some(f => f.agent === c.agent && f.session === c.session &&
+          f.state !== "done" && f.state !== "cancelled"))) throw new Error("请核对原会话和已有跟进。");
+      const link = actor && demoProjects.find(p => sameProjectTarget(p, actor));
+      demoAffairs.push({
+        ...c, id: aid("f"), state: "waiting", createdAt: now(), target: link?.role ?? actor?.title,
+        project: link?.project, onlyIfPending: !!(c.onlyIfPending || c.onlyIfNoReply),
+        origin: actor && { device: actor.deviceId, harness: actor.harness, cwd: actor.cwd, where: actor.where },
+      });
+    }
+    else {
+      let i = demoAffairs.findIndex(a => a.id === c.id);
+      if (i<0) {
+        const r=remindersNow().find(r=>r.id===c.id && !r.agent && r.dueAt);
+        if(r){demoAffairs.push({...r,kind:"reminder",state:"waiting"});i=demoAffairs.length-1;assistantReminders=remindersNow().filter(x=>x.id!==c.id);}
+      }
+      if (i >= 0) {
+        const item = { ...demoAffairs[i]! };
+        const status = item.state;
+        if (c.op === "pause" && status !== "paused") {
+          item.pausedFrom = status === "replied" || status === "decision" ? status : "waiting";
+          item.state = "paused";
+        } else if (c.op === "resume" && status === "paused") {
+          item.state = item.pausedFrom ?? "waiting";
+          item.pausedFrom = undefined;
+        } else if (c.op === "reschedule") {
+          item.dueAt = c.dueAt;
+          item.reportedAt = undefined;
+          if (status === "done") item.state = "waiting";
+        } else if (c.op === "cancel" || c.op === "done") item.state = c.op === "cancel" ? "cancelled" : "done";
+        demoAffairs[i] = item;
+      }
+    }
+    return demoState();
+  },
   say(text: string, via: "text" | "voice" = "text") {
     aput({ id: aid("u"), ts: now(), role: "user", text, via });
-    assistantSink?.busy(true, "在想");
-    // Once per demo: a little later the assistant speaks up on its own.
-    if (!assistantItems.some((x) => x.role === "notice")) setTimeout(() => mockAssistant.notice("done"), 5000);
-    setTimeout(() => {
-      const blocked = agents.filter((a) => a.status === "blocked" && !a.isShell);
-      const working = agents.filter((a) => a.status === "working" && !a.isShell);
-      const done = agents.filter((a) => a.status === "done" && !a.isShell);
-      if (/用语音|开口说/.test(text) && !/agent|codex/i.test(text)) {
-        assistantReplyMode = "voice";
-        aput({ id: aid("a"), ts: now(), role: "assistant", text: "好呀，接下来我会一边发文字气泡一边用语音回你。", via: "text", spoken: true });
-        assistantSink?.reset(demoState());
-      } else if (/用文字|别出声|不用语音|改打字/.test(text) && !/agent|codex/i.test(text)) {
-        assistantReplyMode = "text";
-        aput({ id: aid("a"), ts: now(), role: "assistant", text: "好的，接下来只发文字气泡。", via: "text" });
-        assistantSink?.reset(demoState());
-      } else if (/提醒|叫我/.test(text)) {
-        const r: Reminder = { id: aid("r"), text: text.replace(/^(帮我|请)?/, "").slice(0, 40), createdAt: now(), dueAt: now() + 10 * MIN };
-        assistantReminders = [...remindersNow(), r];
-        aput({ id: aid("a"), ts: now(), role: "assistant", text: "好，10 分钟后提醒你。", steps: ["设了一个提醒"], via: "text" });
-        assistantSink?.reset(demoState());
-      } else if (/发|回|继续|删|同意|批准/.test(text) && blocked[0]) {
-        const a = blocked[0];
-        // As the relay does it: the card names the agent and its computer, carries the message made from
-        // the person's words and those words; it runs at once unless "ask first" is on. Nothing real is sent.
-        const sent = "可以，删掉旧的迁移脚本吧。";
-        const ask = assistantConfirm === "always";
-        const name = a.where?.split(" / ")[0] || a.title;
-        aput({
-          id: aid("act"),
-          ts: now(),
-          role: "assistant",
-          text: "",
-          action: {
-            id: aid("x"),
-            kind: "send",
-            agent: a.key,
-            agentTitle: a.title,
-            agentName: name,
-            device: a.deviceId,
-            deviceName: devices.find((d) => d.id === a.deviceId)?.name,
-            text: sent,
-            said: text.trim() === sent ? undefined : text.trim(),
-            summary: `给「${a.title}」发送：${sent}`,
-            state: ask ? "pending" : "done",
-            result: ask ? undefined : "发了（演示，没有真的发）",
-            createdAt: now(),
-          },
-        });
-        aput({ id: aid("a"), ts: now() + 1, role: "assistant", text: ask ? "点确认就发。" : "发了，回了我告诉你。", steps: [`读了「${name}」的对话`, ...(ask ? [] : [`给「${name}」发了消息`])], via: "text" });
-      } else if (/等|需要|卡/.test(text)) {
-        aput({
-          id: aid("a"),
-          ts: now(),
-          role: "assistant",
-          text: blocked.length
-            ? `有 ${blocked.length} 个在等你：\n${blocked.map((a) => `- 「${a.title}」（${devices.find((d) => d.id === a.deviceId)?.name ?? "电脑"}）`).join("\n")}\n\n第一个在问要不要删旧的迁移脚本，要我替你回它吗？`
-            : "现在没有谁在等你。",
-          steps: [`看了 ${agents.length} 个 agent`],
-          via: "text",
-        });
-      } else {
-        aput({
-          id: aid("a"),
-          ts: now(),
-          role: "assistant",
-          text: `现在 ${working.length} 个在干活，${blocked.length} 个等你，${done.length} 个刚跑完。${blocked[0] ? `最急的是「${blocked[0].title}」。` : ""}想看哪个？`,
-          steps: [`看了 ${agents.length} 个 agent`],
-          via: "text",
-        });
-      }
-      assistantSink?.busy(false);
-    }, 900);
+    aput({ id: aid("a"), ts: now(), role: "assistant", error: true,
+      text: "演示模式没有连接 Astra。我还不能处理这条消息，你可以手动查看会话和管理事务。" });
   },
-  /** Something the assistant brings up by itself, as it does after looking at an agent that stopped. */
-  notice(which: "done" | "blocked" = "done") {
-    const a = agents.find((x) => x.status === which && !x.isShell);
-    if (!a) return;
-    const done = which === "done";
-    const notice: Notice = {
-      id: aid("n"),
-      kind: which,
-      ts: now(),
-      agent: a.key,
-      verdict: done ? "ok" : "decide",
-      stage: done ? "已跑通" : "等你拍板",
-      title: `${a.title} · ${done ? "已跑通" : "等你拍板"}`,
-      body: done ? `${a.title}全部搞定并跑过回归测试啦，没有需要你插手的地方。` : `${a.title}停在确认提示上，想删掉旧的迁移脚本，等你拍板。`,
-      highlights: done
-        ? [
-            { label: "耗时", value: "8 分钟", tone: "info" },
-            { label: "改动", value: "3 个文件", tone: "info" },
-            { label: "单测", value: "42/42 通过", tone: "ok" },
-          ]
-        : [
-            { label: "等待", value: "2 分钟", tone: "warn" },
-            { label: "卡点", value: "删除确认", tone: "warn" },
-          ],
-      details: done
-        ? "- **做了什么**：改了 3 个文件，都在它自己的分支上\n- **验证情况**：单元测试 42 个全部通过\n- **下一步**：还没合并，点进会话即可核对"
-        : "- **卡点原因**：询问要不要删掉旧的迁移脚本\n- **操作建议**：按回车确认删除，按 Esc 保留",
-    };
-    aput({ id: `item-${notice.id}`, ts: notice.ts, role: "notice", text: `${notice.body}\n\n${notice.details}`, notice });
-  },
-  decide(id: string, decision: "confirm" | "cancel") {
-    const it = assistantItems.find((x) => x.action?.id === id);
-    if (!it?.action || it.action.state !== "pending") return;
-    aput({ ...it, action: { ...it.action, state: decision === "confirm" ? "done" : "cancelled", result: decision === "confirm" ? "发了（演示，没有真的发）" : "不做了" } });
-  },
+  edit: noAstra,
+  compose: noAstra,
+  prepareReply: noAstra,
+  decide: noAstra,
   clear() {
     assistantItems = [];
+    demoWorks = [];
     assistantSink?.reset(demoState());
   },
   cancelReminder(id: string) {
     assistantReminders = remindersNow().filter((r) => r.id !== id);
     assistantSink?.reset(demoState());
   },
-  setConfirm(confirm: AssistantConfirm) {
-    assistantConfirm = confirm;
-  },
+  stopSupervision: noAstra,
   setReplyMode(mode: "text" | "voice") {
     assistantReplyMode = mode;
   },
@@ -938,6 +1017,7 @@ export const mockAssistant = {
     return { profile: { ...mockProfile }, presets: mockPresets.slice() };
   },
   memories(opts?: { category?: MemoryCategory; q?: string }) {
+    mockMemories=mockMemories.filter(m=>!m.expiresAt || m.expiresAt>now());
     let list = mockMemories.slice();
     const total = list.length;
     if (opts?.category) list = list.filter((m) => m.category === opts.category);
@@ -945,9 +1025,10 @@ export const mockAssistant = {
       const q = opts.q.trim().toLowerCase();
       list = list.filter((m) => m.content.toLowerCase().includes(q) || (m.slotKey ?? "").toLowerCase().includes(q));
     }
-    return { memories: list, total };
+    return { memories: list, total, version: demoMemoryVersion() };
   },
-  remember(input: { category: MemoryCategory; content: string; slotKey?: string; importance?: 1 | 2 | 3; pinned?: boolean }) {
+  remember(input: { category: MemoryCategory; content: string; slotKey?: string; importance?: 1 | 2 | 3; pinned?: boolean;ttlDays?:number }) {
+    if(input.slotKey && mockMemories.some(m=>m.category===input.category && m.slotKey===input.slotKey)) throw new Error("相同分类已有这个标识。");
     const t = now();
     const item: AssistantMemoryItem = {
       id: aid("mem_"),
@@ -956,6 +1037,7 @@ export const mockAssistant = {
       content: input.content.trim(),
       importance: input.importance ?? 2,
       ...(input.pinned ? { pinned: true } : {}),
+      ...(input.ttlDays?{expiresAt:t+86400000*input.ttlDays}:{}),
       source: "user",
       createdAt: t,
       updatedAt: t,
@@ -963,14 +1045,21 @@ export const mockAssistant = {
     mockMemories = [item, ...mockMemories];
     return { item, replaced: false };
   },
-  updateMemory(id: string, patch: Partial<AssistantMemoryItem>) {
-    mockMemories = mockMemories.map((m) => (m.id === id ? { ...m, ...patch, updatedAt: now() } : m));
+  updateMemory(id: string, patch: Partial<Omit<AssistantMemoryItem,"expiresAt">> & {expiresAt?:number|null;previous?:number}) {
+    const {expiresAt,previous,...values}=patch;
+    mockMemories = mockMemories.map(m=>{
+      if(m.id!==id)return m;
+      if(previous!==undefined && m.updatedAt!==previous)throw new Error("记忆已经变化。");
+      return {...m,...values,expiresAt:expiresAt===undefined?m.expiresAt:expiresAt??undefined,updatedAt:Math.max(now(), m.updatedAt + 1)};
+    });
     return mockMemories.find((m) => m.id === id)!;
   },
-  deleteMemory(id: string) {
+  deleteMemory(id: string, previous: number) {
+    if (!mockMemories.some((m) => m.id === id && m.updatedAt === previous)) throw new Error("记忆已经变化。");
     mockMemories = mockMemories.filter((m) => m.id !== id);
   },
-  clearMemories() {
+  clearMemories(previous: string) {
+    if (previous !== demoMemoryVersion()) throw new Error("记忆列表已经变化。");
     const n = mockMemories.length;
     mockMemories = [];
     return n;

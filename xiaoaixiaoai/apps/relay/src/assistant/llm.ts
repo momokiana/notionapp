@@ -6,8 +6,10 @@
  * the assistant's own tool loop remains unchanged.
  */
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
-import { resolve } from "node:path";
-import { GptLoginError, makeGptLoginDriver } from "./gpt-login.ts";
+import { makeGptLoginDriver } from "./gpt-login.ts";
+import { isAstraModel, parseArguments, record, valid, validateResponse } from "./model-protocol.ts";
+
+export { isAstraModel };
 
 export type ContentBlock =
   | { type: "text"; text: string }
@@ -26,6 +28,9 @@ export interface ToolDef {
 }
 
 export interface LlmRequest {
+  /** Only the primary personal assistant receives an owner planning turn.
+   * This local transport policy is never included in a provider payload. */
+  audience?: "owner";
   system: string;
   messages: Msg[];
   tools: ToolDef[];
@@ -46,7 +51,7 @@ export type Llm = (req: LlmRequest) => Promise<LlmResult>;
 export type Protocol = "anthropic" | "openai" | "pi-openai-oauth";
 export type AuthStyle = "bearer" | "x-api-key" | "api-key" | "none";
 
-/** One model at one provider: an entry of the fallback list. */
+/** One model at one provider: an explicitly configured transport. */
 export interface HttpLlmTarget {
   /** Provider id, for logs and health (never the key). */
   provider: string;
@@ -60,7 +65,7 @@ export interface HttpLlmTarget {
   headers?: Record<string, string>;
   /** OpenAI protocol: the name of the output limit (`max_tokens` unless the vendor wants the newer one). */
   maxTokensField?: "max_tokens" | "max_completion_tokens";
-  /** Merged into every request body last, e.g. `{"reasoning_effort":"low"}`. */
+  /** Scalar generation settings only. This cannot override routing, messages or tools. */
   extraBody?: Record<string, unknown>;
 }
 
@@ -82,12 +87,12 @@ export type LlmTarget = HttpLlmTarget | GptLoginTarget;
 export type LlmProvider = Omit<HttpLlmTarget, "model"> | Omit<GptLoginTarget, "model">;
 
 export interface LlmConfig {
-  /** Tried in order: the next one is used when one fails or stays silent too long. */
+  /** Only the selected primary receives this request. */
   targets: LlmTarget[];
   /** No first token of the answer within this long: give up on that model. */
   firstByteMs?: number;
   totalMs?: number;
-  /** Fallbacks and slow answers (never the key). */
+  /** Slow answers (never the key). */
   log?: (msg: string) => void;
 }
 
@@ -95,44 +100,22 @@ const SLOW_MS = 8_000;
 
 export class LlmError extends Error {}
 
-/** Drops raw tool-call markup (e.g. DeepSeek `<｜｜DSML｜｜ calls>…`) that a model printed as text. */
-export function stripToolMarkup(text: string): string {
-  const at = text.search(/<[|\uFF5C]+\s*DSML\s*[|\uFF5C]+/);
-  return at < 0 ? text : text.slice(0, at).trimEnd();
-}
-
 export function makeLlm(cfg: LlmConfig): Llm {
   const gpt = makeGptLoginDriver();
-  const withLogin = cfg.targets.some((t) => t.protocol === "pi-openai-oauth");
-  return async (req) => {
-    let last: unknown;
-    let visible = false;
-    let loginFile: string | undefined;
-    const request = { ...req, onText: (text: string) => { visible ||= !!text; req.onText?.(text); } };
-    for (const t of cfg.targets) {
-      if (req.signal?.aborted) throw new LlmError("cancelled");
-      if (loginFile && (t.protocol !== "pi-openai-oauth" || resolve(t.credentialsFile) !== loginFile)) throw last;
-      const t0 = Date.now();
-      const label = `${t.provider}:${t.model}`;
-      try {
-        const r = t.protocol === "pi-openai-oauth" ? await gpt(t, cfg, request) : await once(t, cfg, request);
-        const ms = Date.now() - t0;
-        if (ms > SLOW_MS) cfg.log?.(`${label} slow: ${ms}ms`);
-        return r;
-      } catch (e) {
-        last = e;
-        if (req.signal?.aborted) throw e;
-        cfg.log?.(`${label} failed after ${Date.now() - t0}ms: ${(e as Error).message.slice(0, 200)}`);
-        // Both directions of a chain touching GPT login must not concatenate drafts.
-        // Pure legacy HTTP chains retain their original behavior.
-        if (withLogin && visible) throw e;
-        if (t.protocol === "pi-openai-oauth") {
-          if (!(e instanceof GptLoginError) || !e.retryable || e.visible) throw e;
-          loginFile = resolve(t.credentialsFile);
-        }
-      }
+  const target = cfg.targets[0];
+  return async (request) => {
+    if (!target || !isAstraModel(target.model) || request.signal?.aborted) throw new LlmError("model unavailable");
+    const start = Date.now();
+    try {
+      const result = target.protocol === "pi-openai-oauth"
+        ? await gpt(target, cfg, request)
+        : await once(target, cfg, request);
+      if (Date.now() - start > SLOW_MS) cfg.log?.("primary model slow");
+      return result;
+    } catch {
+      // Provider errors may echo a private prompt. No forwarding or retry.
+      throw new LlmError(request.signal?.aborted ? "cancelled" : "primary model unavailable");
     }
-    throw last instanceof Error ? last : new LlmError("model unavailable");
   };
 }
 
@@ -151,13 +134,19 @@ async function once(t: HttpLlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<
     if (!gotContent) ac.abort();
   }, cfg.firstByteMs ?? 25_000);
   const totalTimer = setTimeout(() => ac.abort(), cfg.totalMs ?? 120_000);
-  const label = `${t.provider}:${t.model}`;
   const stream: Stream = { started: () => (gotContent = true) };
   try {
     const anthropic = t.protocol === "anthropic";
+    valid(anthropic || t.protocol === "openai");
     const base = t.baseUrl.replace(/\/+$/, "");
+    const body = anthropic ? anthropicBody(t, req) : openaiBody(t, req);
+    for (const [key, value] of Object.entries(t.extraBody ?? {})) {
+      valid(GENERATION_OPTIONS.has(key) && ["number", "string", "boolean"].includes(typeof value));
+      body[key] = value;
+    }
     const res = await fetch(anthropic ? `${base}/v1/messages` : `${base}/chat/completions`, {
       method: "POST",
+      redirect: "error",
       signal: ac.signal,
       headers: {
         "content-type": "application/json",
@@ -165,27 +154,17 @@ async function once(t: HttpLlmTarget, cfg: LlmConfig, req: LlmRequest): Promise<
         ...authHeaders(t),
         ...t.headers,
       },
-      body: JSON.stringify({ ...(anthropic ? anthropicBody(t, req) : openaiBody(t, req)), ...t.extraBody }),
+      body: JSON.stringify(body),
     });
     if (!res.ok || !res.body) {
-      const text = await res.text().catch(() => "");
-      throw new LlmError(`${label}: HTTP ${res.status} ${scrub(text, t.apiKey).slice(0, 200)}`);
+      await res.body?.cancel();
+      throw new LlmError("model request failed");
     }
-    const events = sse(res.body as unknown as AsyncIterable<Uint8Array>);
-    const r = anthropic ? await readAnthropic(events, t, req, stream) : await readOpenai(events, t, req, stream);
-    // Some models (DeepSeek) leak raw tool-call markup as text when called without tools; it is never an answer.
-    r.content = r.content
-      .map((b) => (b.type === "text" ? { ...b, text: stripToolMarkup(b.text) } : b))
-      .filter((b) => b.type !== "text" || b.text.trim().length > 0);
-    if (!gotContent || r.content.length === 0) {
-      const suffix = r.stopReason === "max_tokens" ? " (exhausted max_tokens)" : "";
-      throw new LlmError(`${label}: empty answer${suffix}`);
-    }
-    return r;
-  } catch (e) {
-    if (e instanceof LlmError) throw e;
-    if (ac.signal.aborted && !req.signal?.aborted) throw new LlmError(`${label}: no answer in time`);
-    throw new LlmError(`${label}: ${scrub((e as Error).message, t.apiKey)}`);
+    const events = sse(res.body, !anthropic);
+    const result = anthropic ? await readAnthropic(events, t, req, stream) : await readOpenai(events, t, req, stream);
+    ac.signal.throwIfAborted();
+    validateResponse(req, result.content, result.stopReason);
+    return result;
   } finally {
     clearTimeout(firstTimer);
     clearTimeout(totalTimer);
@@ -207,9 +186,14 @@ function authHeaders(t: HttpLlmTarget): Record<string, string> {
   }
 }
 
-/** `data:` payloads of a server-sent event stream, parsed; `[DONE]` and junk are skipped. */
-async function* sse(body: AsyncIterable<Uint8Array>): AsyncGenerator<any> {
-  const decoder = new TextDecoder();
+const GENERATION_OPTIONS = new Set([
+  "temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "seed",
+  "reasoning_effort", "verbosity", "enable_thinking", "max_tokens", "max_completion_tokens",
+]);
+
+/** Discard comments, never malformed data. A dropped delta could change a tool argument. */
+async function* sse(body: AsyncIterable<Uint8Array>, requireDone: boolean) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   let buf = "";
   for await (const chunk of body) {
     buf += decoder.decode(chunk, { stream: true });
@@ -219,14 +203,13 @@ async function* sse(body: AsyncIterable<Uint8Array>): AsyncGenerator<any> {
       buf = buf.slice(nl + 1);
       if (!line.startsWith("data:")) continue;
       const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        yield JSON.parse(data);
-      } catch {
-        /* a keep-alive or a broken line */
-      }
+      if (data === "[DONE]") return;
+      const event: unknown = JSON.parse(data);
+      valid(record(event) && !event.error);
+      yield event;
     }
   }
+  valid(!requireDone && !(buf + decoder.decode()).trim());
 }
 
 // ---------------------------------------------------------------------------
@@ -244,46 +227,65 @@ function anthropicBody(t: HttpLlmTarget, req: LlmRequest): Record<string, unknow
   };
 }
 
-async function readAnthropic(events: AsyncGenerator<any>, t: HttpLlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
-  const blocks: Array<{ type: string; text?: string; id?: string; name?: string; json?: string }> = [];
+async function readAnthropic(events: ReturnType<typeof sse>, t: HttpLlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+  const content: ContentBlock[] = [];
+  let started = false, complete = false, index = 0;
+  let current: Record<string, unknown> | undefined;
+  let json: string | undefined;
   let stopReason: string | null = null;
   for await (const d of events) {
-    switch (d.type) {
-      case "content_block_start": {
-        stream.started();
-        const b = d.content_block ?? {};
-        blocks[d.index] = { type: b.type, text: b.text ?? "", id: b.id, name: b.name, json: "" };
-        break;
-      }
-      case "content_block_delta": {
-        stream.started();
-        const b = blocks[d.index];
-        if (!b) break;
-        if (d.delta?.type === "text_delta" && typeof d.delta.text === "string") {
-          b.text += d.delta.text;
-          req.onText?.(d.delta.text);
-        } else if (d.delta?.type === "input_json_delta" && typeof d.delta.partial_json === "string") {
-          b.json += d.delta.partial_json;
-        }
-        break;
-      }
-      case "message_delta":
-        if (d.delta?.stop_reason) stopReason = d.delta.stop_reason;
-        break;
-      case "error":
-        throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error?.message ?? "stream error"), t.apiKey)}`);
+    if (d.type === "ping") continue;
+    valid(!complete);
+    if (d.type === "message_start") {
+      valid(!started && record(d.message) && d.message.model === t.model);
+      started = true;
+      continue;
     }
-  }
-  const content: ContentBlock[] = [];
-  for (const b of blocks) {
-    if (!b) continue;
-    if (b.type === "text" && b.text) content.push({ type: "text", text: b.text });
-    else if (b.type === "tool_use" && b.id && b.name) {
-      const parsed = parseArgs(b.json);
-      if (!parsed.ok) throw new LlmError(`${t.provider}:${t.model}: truncated tool call (${b.name})`);
-      content.push({ type: "tool_use", id: b.id, name: b.name, input: parsed.value });
+    valid(started);
+    if (d.type === "message_delta") {
+      valid(!current && !stopReason && record(d.delta) && typeof d.delta.stop_reason === "string");
+      stopReason = d.delta.stop_reason;
+      continue;
     }
+    if (d.type === "message_stop") {
+      valid(stopReason);
+      complete = true;
+      continue;
+    }
+    valid(!stopReason && d.index === index);
+    if (d.type === "content_block_start") {
+      valid(!current && record(d.content_block));
+      current = d.content_block;
+      json = undefined;
+      stream.started();
+      continue;
+    }
+    valid(current);
+    if (d.type === "content_block_delta") {
+      valid(record(d.delta));
+      if (current.type === "text") {
+        valid(d.delta.type === "text_delta" && typeof current.text === "string" && typeof d.delta.text === "string");
+        current.text += d.delta.text;
+        req.onText?.(d.delta.text);
+      } else if (current.type === "tool_use") {
+        valid(d.delta.type === "input_json_delta" && typeof d.delta.partial_json === "string");
+        json = (json ?? "") + d.delta.partial_json;
+      }
+      continue;
+    }
+    valid(d.type === "content_block_stop");
+    if (current.type === "text") {
+      valid(typeof current.text === "string");
+      content.push({ type: "text", text: current.text });
+    } else if (current.type === "tool_use") {
+      valid(typeof current.id === "string" && typeof current.name === "string" && record(current.input));
+      valid(json === undefined || !Object.keys(current.input).length);
+      content.push({ type: "tool_use", id: current.id, name: current.name, input: json === undefined ? current.input : parseArguments(json) });
+    } else valid(current.type === "thinking" || current.type === "redacted_thinking");
+    current = undefined;
+    index++;
   }
+  valid(complete);
   return { content, stopReason, model: t.model };
 }
 
@@ -295,7 +297,7 @@ function openaiBody(t: HttpLlmTarget, req: LlmRequest): Record<string, unknown> 
   return {
     model: t.model,
     stream: true,
-    [t.maxTokensField ?? "max_tokens"]: req.maxTokens ?? 1200,
+    [t.maxTokensField === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens"]: req.maxTokens ?? 1200,
     messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages)],
     ...(req.tools.length
       ? { tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }
@@ -318,7 +320,10 @@ export function toOpenaiMessages(msgs: Msg[]): Array<Record<string, unknown>> {
     if (m.role === "assistant") {
       const calls = m.content
         .filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use")
-        .map((b) => ({ id: b.id, type: "function", function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) } }));
+        .map((b) => {
+          valid(record(b.input));
+          return { id: b.id, type: "function", function: { name: b.name, arguments: JSON.stringify(b.input) } };
+        });
       out.push(calls.length ? { role: "assistant", content: text || null, tool_calls: calls } : { role: "assistant", content: text });
       continue;
     }
@@ -328,60 +333,60 @@ export function toOpenaiMessages(msgs: Msg[]): Array<Record<string, unknown>> {
   return out;
 }
 
-const OPENAI_STOP: Record<string, string> = { tool_calls: "tool_use", function_call: "tool_use", stop: "end_turn", length: "max_tokens" };
-
-async function readOpenai(events: AsyncGenerator<any>, t: HttpLlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
+async function readOpenai(events: ReturnType<typeof sse>, t: HttpLlmTarget, req: LlmRequest, stream: Stream): Promise<LlmResult> {
   let text = "";
   const calls: Array<{ id: string; name: string; args: string }> = [];
   let stopReason: string | null = null;
+  let identified = false;
   for await (const d of events) {
-    if (d.error) throw new LlmError(`${t.provider}:${t.model}: ${scrub(String(d.error.message ?? d.error.code ?? "stream error"), t.apiKey)}`);
-    const ch = Array.isArray(d.choices) ? d.choices[0] : undefined;
-    if (!ch) continue;
-    const delta = ch.delta ?? {};
-    if (typeof delta.content === "string" && delta.content) {
-      stream.started();
-      text += delta.content;
-      req.onText?.(delta.content);
+    if (d.model !== undefined) {
+      valid(d.model === t.model);
+      identified = true;
     }
-    // Thinking models reason before they answer: that counts as having started, but is not the answer.
-    if ((typeof delta.reasoning_content === "string" && delta.reasoning_content) || (typeof delta.reasoning === "string" && delta.reasoning)) stream.started();
-    if (Array.isArray(delta.tool_calls)) {
-      for (const tc of delta.tool_calls) {
+    valid(identified && Array.isArray(d.choices));
+    if (!d.choices.length && d.usage) continue;
+    const ch: unknown = d.choices[0];
+    valid(!stopReason && d.choices.length === 1 && record(ch) && ch.index === 0 && record(ch.delta));
+    const delta = ch.delta;
+    valid(!delta.function_call && (delta.role === undefined || delta.role === "assistant"));
+    if (delta.content != null) {
+      valid(typeof delta.content === "string");
+      if (delta.content) {
         stream.started();
-        let i: number = typeof tc.index === "number" ? tc.index : calls.length - 1;
-        // Without an index, a new id starts a new call.
-        if (typeof tc.index !== "number" && (i < 0 || (tc.id && calls[i]!.id && calls[i]!.id !== tc.id))) i = calls.length;
-        const c = (calls[i] ??= { id: "", name: "", args: "" });
-        if (typeof tc.id === "string" && tc.id) c.id = tc.id;
-        if (typeof tc.function?.name === "string" && tc.function.name && !c.name) c.name = tc.function.name;
-        if (typeof tc.function?.arguments === "string") c.args += tc.function.arguments;
-        else if (tc.function?.arguments && typeof tc.function.arguments === "object") c.args = JSON.stringify(tc.function.arguments);
+        text += delta.content;
+        req.onText?.(delta.content);
       }
     }
-    if (ch.finish_reason) stopReason = OPENAI_STOP[ch.finish_reason] ?? ch.finish_reason;
+    if (delta.reasoning_content || delta.reasoning) stream.started();
+    if (delta.tool_calls != null) {
+      valid(Array.isArray(delta.tool_calls));
+      for (const tc of delta.tool_calls as unknown[]) {
+        valid(record(tc) && typeof tc.index === "number" && Number.isSafeInteger(tc.index)
+          && tc.index >= 0 && tc.index <= calls.length && record(tc.function));
+        stream.started();
+        const fn = tc.function;
+        if (tc.index === calls.length) {
+          valid(tc.type === "function" && typeof tc.id === "string" && typeof fn.name === "string");
+          calls.push({ id: tc.id, name: fn.name, args: "" });
+        }
+        const c = calls[tc.index]!;
+        valid((tc.id === undefined || tc.id === c.id) && (tc.type === undefined || tc.type === "function")
+          && (fn.name === undefined || fn.name === c.name));
+        if (fn.arguments !== undefined) {
+          valid(typeof fn.arguments === "string");
+          c.args += fn.arguments;
+        }
+      }
+    }
+    if (ch.finish_reason != null) {
+      valid(ch.finish_reason === "stop" || ch.finish_reason === "tool_calls");
+      stopReason = ch.finish_reason === "stop" ? "end_turn" : "tool_use";
+    }
   }
   const content: ContentBlock[] = [];
   if (text) content.push({ type: "text", text });
-  calls.forEach((c, n) => {
-    if (!c?.name) return;
-    const parsed = parseArgs(c.args);
-    if (!parsed.ok) throw new LlmError(`${t.provider}:${t.model}: truncated tool call (${c.name})`);
-    // Ids go back to the model next round; some vendors leave them out.
-    content.push({ type: "tool_use", id: c.id || `call_${Date.now().toString(36)}_${n}`, name: c.name, input: parsed.value });
-  });
-  return { content, stopReason, model: t.model };
-}
-
-function parseArgs(json: string | undefined): { value: unknown; ok: boolean } {
-  if (!json || !json.trim()) return { value: {}, ok: true };
-  try {
-    return { value: JSON.parse(json), ok: true };
-  } catch {
-    return { value: {}, ok: false };
+  for (const call of calls) {
+    content.push({ type: "tool_use", id: call.id, name: call.name, input: parseArguments(call.args) });
   }
-}
-
-function scrub(s: string, key: string | undefined): string {
-  return key ? s.split(key).join("[redacted]") : s;
+  return { content, stopReason, model: t.model };
 }

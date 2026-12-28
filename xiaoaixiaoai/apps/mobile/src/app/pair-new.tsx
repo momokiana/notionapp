@@ -8,7 +8,7 @@ import { router } from "expo-router";
 import { useMutation } from "@tanstack/react-query";
 import type { PairCode } from "@xiaoaixiaoai/protocol";
 import { createPairCode } from "../lib/relay";
-import { loadToken } from "../lib/auth";
+import { requireToken } from "../lib/auth";
 import { friendlyError } from "../lib/session";
 import { useLive, useSettings } from "../lib/store";
 import { Card } from "../components/ui";
@@ -35,12 +35,14 @@ function useCountdown(until: number | undefined, issuedAt: number) {
 export default function InviteScreen() {
   const p = usePalette();
   const server = useSettings((s) => s.server);
+  const viewer = useSettings((s) => s.deviceId);
+  const [owner] = useState({ server, viewer });
   const [copied, setCopied] = useState(false);
   const [issuedAt, setIssuedAt] = useState(() => Date.now());
   // This snapshot affects rendering, so keep it in state rather than reading a ref in render.
   const [known, setKnown] = useState<Set<string> | null>(null);
   const m = useMutation<PairCode, Error, void>({
-    mutationFn: async () => createPairCode(server ?? "", (await loadToken()) ?? "mock-token"),
+    mutationFn: async () => createPairCode(owner.server ?? "", await requireToken(owner.server, owner.viewer)),
     onSuccess: () => {
       setIssuedAt(Date.now());
       setKnown(new Set(Object.keys(useLive.getState().devices)));
@@ -66,6 +68,13 @@ export default function InviteScreen() {
     await Share.share({
       message: `用 小爱小爱 打开这个链接就能连上（${mins} 分钟内有效，只能用一次）：\n${m.data.link}\n打不开时在 App 里输入配对码 ${m.data.code}`,
     }).catch(() => undefined);
+  }
+
+  if (server !== owner.server || viewer !== owner.viewer) {
+    return <View style={{ flex: 1, backgroundColor: p.page, justifyContent: "center", padding: space.xxl }}>
+      <Text style={{ color: p.ink, textAlign: "center" }}>配对已变化，请重新打开邀请。</Text>
+      <Button onPress={() => router.replace("/devices")}>回到设备列表</Button>
+    </View>;
   }
 
   if (joined) {

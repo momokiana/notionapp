@@ -7,7 +7,8 @@ import {
   DSH_DIRECTORY_PAGE_SIZE, DSH_DIRECTORY_SEARCH_LIMIT, RUNTIME_SESSION_TEXT_LIMIT, isRuntimeId, isRuntimeRequestId,
   type Device, type DshDirectoryEntry, type DshDirectoryReply, type DshDirectoryRequest, type RuntimeSessionState,
 } from "@xiaoaixiaoai/protocol";
-import type { DshFollow, DshIntent } from "../lib/dsh-follows";
+import type { DshFollow } from "../lib/dsh-follows";
+import { validDirectorySearch, validRuntimeInput, writableDshTarget } from "../lib/runtime-directory";
 import { useAppActive, useDshFollows } from "../lib/dsh-runtime";
 import { call, RelayError } from "../lib/relay";
 import { useLive, useSettings } from "../lib/store";
@@ -23,11 +24,10 @@ const PROBLEM = {
   unavailable: "暂时无法读取 DSH 目录。",
 };
 const DECLINED = new Set(["bad_request", "unauthorized", "forbidden", "not_found", "unsupported"]);
-const SEARCH_CONTROL = /[\p{Cc}\p{Cf}\uD800-\uDFFF]/u;
 const ACTION = { minHeight: 44 };
 const ACTIONS = { flexDirection: "row", flexWrap: "wrap", gap: space.xs } as const;
 
-type Props = { host: Device; onBack: () => void; intent?: DshIntent; focusSessionId?: string; onLegacy?: () => void };
+type Props = { host: Device; onBack: () => void; focusSessionId?: string; onLegacy?: () => void };
 type Tab = "directory" | "follows";
 type Target = { projectId: string; sessionId: string };
 type Notice = { text: string; warn?: boolean };
@@ -71,11 +71,6 @@ function useBrowse(hostId: string, request: DshDirectoryRequest | undefined, rev
   return read?.request === request && read?.revision === revision ? read.result : undefined;
 }
 
-function writable(reply: DshDirectoryReply | undefined, target: Target) {
-  return reply?.view === "exact" ? reply.entries.find((e) => e.session.id === target.sessionId &&
-    e.project.id === target.projectId && e.archived === false && e.session.canSend === true) : undefined;
-}
-
 /** Correlation/idempotency only; the request ID is not a credential. */
 function requestId() {
   const native = globalThis.crypto?.randomUUID?.();
@@ -92,7 +87,7 @@ export function DshDirectoryPanel(props: Props) {
   return <HostDirectory key={JSON.stringify([server, viewer, props.host.id])} {...props} server={server} viewer={viewer} />;
 }
 
-function HostDirectory({ host, intent, focusSessionId, onBack, onLegacy, server, viewer }: Props & { server: string | null; viewer: string | null }) {
+function HostDirectory({ host, focusSessionId, onBack, onLegacy, server, viewer }: Props & { server: string | null; viewer: string | null }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const focused = useIsFocused();
@@ -111,13 +106,6 @@ function HostDirectory({ host, intent, focusSessionId, onBack, onLegacy, server,
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const generation = useRef(0);
   const [epoch, setEpoch] = useState(0);
-  const [suggestion, setSuggestion] = useState({ intent, epoch, version: 0 });
-  // A new suggestion may arrive on the same host after leaving and re-entering
-  // the device tab. Never repopulate text from the previous foreground lease.
-  if (intent && intent !== suggestion.intent) {
-    setSuggestion({ intent, epoch, version: suggestion.version + 1 });
-    setTab("directory");
-  }
   const foreground = active && focused;
   const paired = !!server && !!viewer && viewer === self && link !== "unauthorized";
   const demo = server?.startsWith("mock://") === true;
@@ -174,7 +162,7 @@ function HostDirectory({ host, intent, focusSessionId, onBack, onLegacy, server,
       if (receipt?.accepted !== true || receipt.requestId !== id) throw new Error("Unverified receipt");
       const tracking = useLive.getState().runtimeTaskNotices;
       const alertsOn = useSettings.getState().alertsOn;
-      setNotice({ text: "目标会话已确认接收，不代表任务已完成。" + (demo ? "" : !tracking ? " 当前中转不支持 DSH 任务提醒。" : !alertsOn ? " 开启后台提醒后可收到任务通知。" : "") });
+      setNotice({ text: "DSH 已接收，电脑窗口显示未核实。" + (demo ? "" : !tracking ? " 当前中转不支持 DSH 任务提醒。" : !alertsOn ? " 开启后台提醒后可收到任务通知。" : "") });
     } catch (error) {
       setNotice({ warn: true, text: error instanceof RelayError && DECLINED.has(error.code)
         ? "发送请求已被拒绝。"
@@ -202,7 +190,7 @@ function HostDirectory({ host, intent, focusSessionId, onBack, onLegacy, server,
           <Text accessibilityLiveRegion="polite" style={{ color: notice?.warn ? p.error : p.ink }}>{sending ? "已发送请求，等待接收回执…" : notice?.text}</Text>
         ) : null}
         {ready ? (
-          <DirectoryContent key={`${epoch}:${suggestion.version}`} hostId={host.id} intent={suggestion.epoch === epoch ? intent : undefined} {...{ focusSessionId, tab, setTab, follows, current, scrollTop, sending, changeFollow, dispatch, setNotice }} />
+          <DirectoryContent key={epoch} hostId={host.id} {...{ focusSessionId, tab, setTab, follows, current, scrollTop, sending, changeFollow, dispatch, setNotice }} />
         ) : foreground ? (
           <>
             <Text accessibilityLiveRegion="polite" style={{ color: p.muted }}>
@@ -240,14 +228,14 @@ function UnavailableFollows({ items, onRemove }: { items: DshFollow[]; onRemove:
   )) : <Text style={{ color: p.muted }}>还没有关注这台电脑上的会话。</Text>;
 }
 
-function DirectoryContent({ hostId, intent, focusSessionId, tab, setTab, follows, current, scrollTop, sending, changeFollow, dispatch, setNotice }: {
-  hostId: string; intent?: DshIntent; focusSessionId?: string; tab: Tab; setTab: (tab: Tab) => void; follows: DshFollow[]; current: () => boolean;
+function DirectoryContent({ hostId, focusSessionId, tab, setTab, follows, current, scrollTop, sending, changeFollow, dispatch, setNotice }: {
+  hostId: string; focusSessionId?: string; tab: Tab; setTab: (tab: Tab) => void; follows: DshFollow[]; current: () => boolean;
   scrollTop: () => void; sending: boolean; changeFollow: (id: string, mode: FollowAction) => void;
   dispatch: (target: Target, input: string) => Promise<void>; setNotice: (notice: Notice) => void;
 }) {
   const p = usePalette();
-  const [typed, setTyped] = useState(intent?.search ?? "");
-  const [search, setSearch] = useState(intent?.search ?? "");
+  const [typed, setTyped] = useState("");
+  const [search, setSearch] = useState("");
   const [badSearch, setBadSearch] = useState(false);
   const [projectId, setProjectId] = useState<string>();
   const [chooseProject, setChooseProject] = useState(false);
@@ -256,8 +244,6 @@ function DirectoryContent({ hostId, intent, focusSessionId, tab, setTab, follows
   const [openEntry, setOpenEntry] = useState<DshDirectoryEntry>();
   const [target, setTarget] = useState<Target>();
   const [focus, setFocus] = useState(focusSessionId);
-  const [suggestedDraft, setSuggestedDraft] = useState(intent?.action === "send" ? intent.draft : undefined);
-  const [editorDraft, setEditorDraft] = useState<string>();
   const after = cursors.at(-1);
   const ids = focus ?? (tab === "follows" ? follows.slice(0, DSH_DIRECTORY_PAGE_SIZE).map((item) => item.sessionId).join(",") : "");
   const view = openEntry || target ? undefined : focus || tab === "follows" ? "exact" : chooseProject ? "projects" : "sessions";
@@ -286,21 +272,17 @@ function DirectoryContent({ hostId, intent, focusSessionId, tab, setTab, follows
   function findTitle() {
     if (!current() || error) return;
     const title = typed.trim();
-    if (title.length > DSH_DIRECTORY_SEARCH_LIMIT || SEARCH_CONTROL.test(title)) { setBadSearch(true); return; }
+    if (!validDirectorySearch(title)) { setBadSearch(true); return; }
     Keyboard.dismiss();
     setSearch(title); setBadSearch(false); refresh();
   }
   function openSession(entry: DshDirectoryEntry) {
     if (!current() || !isRuntimeId(entry.project.id) || !isRuntimeId(entry.session.id)) return;
-    setEditorDraft(suggestedDraft);
-    setSuggestedDraft(undefined);
     setOpenEntry(entry);
     scrollTop();
   }
   function chooseTarget(entry: DshDirectoryEntry) {
     if (!current() || sending || entry.archived || entry.session.canSend !== true || !isRuntimeId(entry.project.id) || !isRuntimeId(entry.session.id)) return;
-    setEditorDraft(suggestedDraft);
-    setSuggestedDraft(undefined);
     setTarget({ projectId: entry.project.id, sessionId: entry.session.id }); scrollTop();
   }
   function closeEditor(clear: boolean) {
@@ -319,14 +301,13 @@ function DirectoryContent({ hostId, intent, focusSessionId, tab, setTab, follows
         sessionId={openEntry.session.id}
         sessionTitle={openEntry.session.title}
         canSendHint={!openEntry.archived && openEntry.session.canSend === true}
-        initialDraft={editorDraft}
         current={current}
         onNotice={setNotice}
         onBack={() => { setOpenEntry(undefined); refresh(); }}
       />
     );
   }
-  if (target) return <Composer {...{ hostId, target, current, dispatch, setNotice }} initialDraft={editorDraft} onClose={closeEditor} />;
+  if (target) return <Composer {...{ hostId, target, current, dispatch, setNotice }} onClose={closeEditor} />;
   if (focus) return (
     <>
       <Button mode="outlined" contentStyle={ACTION} onPress={() => { setFocus(undefined); setTab("directory"); }}>查看全部会话</Button>
@@ -356,7 +337,6 @@ function DirectoryContent({ hostId, intent, focusSessionId, tab, setTab, follows
         <Button mode="outlined" contentStyle={ACTION} onPress={() => { setChooseProject(false); firstPage(); }}>返回会话列表</Button>
       ) : (
         <>
-          {intent ? <Text style={{ color: p.muted }}>{intent.action === "send" ? "已准备草稿。请选择实际会话并确认发送；不会自动发给搜索结果。" : `这是搜索建议。核对会话后，请用会话行的${intent.action === "follow" ? "关注" : "取消关注"}按钮操作。`}</Text> : null}
           <TextInput mode="outlined" label="搜索项目、会话标题或 ID" value={typed} maxLength={DSH_DIRECTORY_SEARCH_LIMIT} onChangeText={(text) => { setTyped(text); setBadSearch(false); }} onSubmitEditing={findTitle} returnKeyType="search" error={badSearch} />
           {badSearch ? <Text style={{ color: p.error }}>搜索标题不能包含控制字符。</Text> : null}
           <View style={ACTIONS}>
@@ -432,20 +412,20 @@ function SessionRow({ entry, follow, sending, changeFollow, chooseTarget, openSe
   );
 }
 
-function Composer({ hostId, target, current, dispatch, setNotice, onClose, initialDraft }: {
+function Composer({ hostId, target, current, dispatch, setNotice, onClose }: {
   hostId: string; target: Target; current: () => boolean; dispatch: (target: Target, input: string) => Promise<void>;
-  setNotice: (notice: Notice) => void; onClose: (clear: boolean) => void; initialDraft?: string;
+  setNotice: (notice: Notice) => void; onClose: (clear: boolean) => void;
 }) {
   const p = usePalette();
-  const [draft, setDraft] = useState(initialDraft ?? "");
+  const [draft, setDraft] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [checking, setChecking] = useState(false);
   const pending = useRef(false);
   const mounted = useRef(false);
   const request = useMemo(() => ({ view: "exact" as const, sessionIds: [target.sessionId] }), [target.sessionId]);
   const result = useBrowse(hostId, request, 0, current);
-  const verified = writable(result?.data, target);
-  const canSend = !!verified && !!draft.trim() && !/[\0\uD800-\uDFFF]/u.test(draft) && draft.length <= RUNTIME_SESSION_TEXT_LIMIT;
+  const verified = writableDshTarget(result?.data, target);
+  const canSend = !!verified && validRuntimeInput(draft);
 
   useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
@@ -455,7 +435,7 @@ function Composer({ hostId, target, current, dispatch, setNotice, onClose, initi
     setChecking(true);
     try {
       // Re-read immediately before dispatch. A moved or renamed session must be selected again.
-      const fresh = writable(await browse(hostId, request), target);
+      const fresh = writableDshTarget(await browse(hostId, request), target);
       if (!mounted.current || !current()) return;
       if (!fresh || fresh.project.title !== verified.project.title || fresh.session.title !== verified.session.title) {
         setNotice({ text: "未发送：目标已变化或不可发送，请重新选择。", warn: true });
@@ -488,11 +468,12 @@ function Composer({ hostId, target, current, dispatch, setNotice, onClose, initi
       {confirm && verified ? (
         <Portal>
           <Dialog visible dismissable={!checking} onDismiss={() => { if (!pending.current) setConfirm(false); }} style={{ borderRadius: radius.xl, backgroundColor: p.surface }}>
-            <Dialog.Title>发送给这个 DSH 会话？</Dialog.Title>
+            <Dialog.Title>允许 DSH 后台发送一次？</Dialog.Title>
+            <Text>可能恢复会话，原窗口显示未核验。</Text>
             <Dialog.Content style={{ gap: space.sm }}>
               <Text>{verified.project.title}／{verified.session.title}</Text>
               <Text variant="bodySmall" style={{ color: p.muted }}>会话 ID：{verified.session.id}</Text>
-              <Text numberOfLines={5}>{draft}</Text>
+              <ScrollView style={{ maxHeight: 220 }}><Text selectable style={{ color: p.muted }}>{draft}</Text></ScrollView>
               {checking ? <Text accessibilityLiveRegion="polite" style={{ color: p.muted }}>正在重新核对目标…</Text> : null}
             </Dialog.Content>
             <Dialog.Actions>

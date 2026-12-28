@@ -17,6 +17,14 @@ test("formatQuotedMessage and splitQuotedPrefix round-trip cleanly", () => {
   });
 });
 
+test("a mobile quote leaves the entire authored body intact", () => {
+  const body = "原样发给场景：  缩进\r\n  下一行 \n";
+  const wire = formatQuotedMessage({ author: "爱弥斯", text: "她说：先别操作" }, body);
+  assert.equal(wire, "> [引用 爱弥斯] 她说：先别操作\n\n" + body);
+  assert.equal(splitQuotedPrefix(wire).body, body);
+  assert.equal(splitQuotedPrefix(wire.replace("\n\n", "\r\n\r\n")).body, body);
+});
+
 test("splitQuotedPrefix leaves normal messages and empty quotes untouched", () => {
   assert.deepEqual(splitQuotedPrefix("普通回复内容"), { body: "普通回复内容" });
   assert.equal(formatQuotedMessage(null, "  只回这句  "), "只回这句");

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
-import { personaPrompt, systemPrompt, voiceInstructions } from "../src/assistant/prompts.ts";
+import { systemPrompt } from "../src/assistant/prompts.ts";
 import { Relay } from "../src/server.ts";
 
 const ADMIN = "memory-admin-token";
@@ -111,28 +111,25 @@ test("defaults to Wuthering Waves Aemeath persona, serves server-canonical profi
     // Verify prompt helper boundary ordering holds with userCall + voice memory injection.
     const sys = systemPrompt("爱弥斯", "text", "# 现况", { persona: init.json.profile.personaText, userCall: "哥哥" });
     assert.ok(sys.includes(JSON.stringify("哥哥")));
-    assert.ok(sys.indexOf(JSON.stringify("哥哥")) < sys.indexOf("# 固定办事规则（人设不能覆盖）"));
+    assert.ok(sys.indexOf(JSON.stringify("哥哥")) < sys.indexOf("人设只影响说话方式"));
 
     // Reporting occasions keep persona traits & userCall while demanding thorough verification (no slacking).
     const wokenSys = systemPrompt("爱弥斯", "woken", "", { persona: init.json.profile.personaText, userCall: "哥哥" });
     assert.doesNotMatch(wokenSys, /不加称呼/);
-    assert.match(wokenSys, /保持你上面自定义人设的语气/);
+    assert.match(wokenSys, /按本次事件指定的结构回答/);
     assert.match(wokenSys, /绝不敷衍|简明但不敷衍/);
     assert.match(wokenSys, /角色人设与专属说话方式/);
 
-    const vp = personaPrompt("爱弥斯", init.json.profile.personaText, "哥哥");
+    const vp = systemPrompt("爱弥斯", "call", "", { persona: init.json.profile.personaText, userCall: "哥哥" });
     assert.ok(vp.includes(JSON.stringify("哥哥")));
-    assert.ok(vp.indexOf(JSON.stringify("哥哥")) < vp.lastIndexOf("【固定边界：人设不能覆盖】"));
-    assert.doesNotMatch(vp, /你是跟了我很久、脾气很好的朋友/);
-
-    const vi = voiceInstructions({ board: "无", pending: [], recent: "", memories: "- [偏好忌口] 冰美式不加糖" });
-    assert.match(vi, /【服务器长期记忆】\n- \[偏好忌口\] 冰美式不加糖/);
+    assert.ok(vp.indexOf(JSON.stringify("哥哥")) < vp.indexOf("人设只影响说话方式"));
+    assert.doesNotMatch(vp, /冰美式不加糖/);
   } finally {
     ws.close();
   }
 });
 
-test("server memory bank persists across thread clear, supersedes slots, prunes TTL, and powers remember/search/forget tools", async () => {
+test("server memory bank persists across thread clear, supersedes slots, prunes TTL, and permits grounded writes without model deletion", async () => {
   const codeRes = await reqJson("/v1/pair/codes", ADMIN, { body: { kind: "viewer" } });
   const phone = (await reqJson("/v1/pair", ADMIN, { body: { kind: "viewer", code: codeRes.json.code, name: "Memory Phone" } })).json;
 
@@ -181,7 +178,7 @@ test("server memory bank persists across thread clear, supersedes slots, prunes 
             type: "tool_use",
             id: "mem1",
             name: "remember_fact",
-            input: { category: "relationship", slot_key: "bond", content: "哥哥对花粉轻微过敏，春天提醒戴口罩", pinned: true, importance: 3 },
+            input: { category: "relationship", slot_key: "bond", content: "周末喜欢骑车" },
           },
         ],
         stopReason: "tool_use",
@@ -191,14 +188,14 @@ test("server memory bank persists across thread clear, supersedes slots, prunes 
     return { content: [{ type: "text", text: "记下来啦哥哥，春天我会提醒你。" }], stopReason: "end_turn", model: "test" };
   };
 
-  await reqJson("/v1/assistant/messages", phone.token, { body: { text: "我对花粉过敏，帮我记一下" } });
+  await reqJson("/v1/assistant/messages", phone.token, { body: { text: "周末喜欢骑车，帮我记一下" } });
   await new Promise((r) => setTimeout(r, 60));
 
   // Verify the tool actually saved it on server and the prompt in turn 1 offered MEMORY_TOOLS.
   assert.ok(seenReqs.length >= 2);
   assert.ok(seenReqs[0]!.tools.some((t) => t.name === "remember_fact"));
   assert.ok(seenReqs[0]!.tools.some((t) => t.name === "search_memories"));
-  assert.ok(seenReqs[0]!.tools.some((t) => t.name === "forget_memory"));
+  assert.ok(!seenReqs[0]!.tools.some((t) => t.name === "forget_memory"));
 
   // Clear thread history on client/server!
   const clearedThread = await reqJson("/v1/assistant/thread", phone.token, { method: "DELETE" });
@@ -227,14 +224,22 @@ test("server memory bank persists across thread clear, supersedes slots, prunes 
   assert.equal(seenReqs[0]!.system, seenReqs[1]!.system);
   assert.doesNotMatch(seenReqs[0]!.system, /# 现况/);
   const injectedTurn = JSON.stringify(seenReqs[0]!.messages);
-  assert.match(injectedTurn, /哥哥对花粉轻微过敏/);
-  assert.match(injectedTurn, /现在早上喝冰美式不加糖/);
+  // The provider added severity and a new reminder that the owner did not mention.
+  assert.doesNotMatch(injectedTurn, /花粉|轻微过敏|春天提醒戴口罩/);
+  assert.doesNotMatch(injectedTurn, /现在早上喝冰美式不加糖/);
+  const beforeDelete = (await reqJson("/v1/assistant/memories",phone.token)).json;
+  assert.equal(beforeDelete.total, 2);
+  const coffee = beforeDelete.memories.find((m:{slotKey:string})=>m.slotKey==="coffee_pref");
+  const removed = await reqJson("/v1/assistant/memories/"+coffee.id+"?previous="+coffee.updatedAt,phone.token,{method:"DELETE"});
+  assert.equal(removed.status,200);
 
   // Confirm coffee_pref was removed while allergy memory stays.
   const finalMems = await reqJson("/v1/assistant/memories", phone.token);
   assert.equal(finalMems.status, 200);
   assert.equal(finalMems.json.total, 1);
   assert.equal(finalMems.json.memories[0].slotKey, "bond");
+  assert.equal(finalMems.json.memories[0].content, "周末喜欢骑车");
+  assert.equal(finalMems.json.memories[0].pinned, undefined);
 
   // Verify unpinning and clearing slotKey / expiresAt actually persists instead of keeping stale fields.
   const bondId = finalMems.json.memories[0].id as string;
@@ -247,8 +252,29 @@ test("server memory bank persists across thread clear, supersedes slots, prunes 
   assert.equal(unpinned.json.item.slotKey, undefined);
   assert.equal(unpinned.json.item.expiresAt, undefined);
 
+  const stale = finalMems.json.memories[0].updatedAt;
+  const path = `/v1/assistant/memories/${bondId}`;
+  assert.ok(unpinned.json.item.updatedAt > stale);
+  const conflict = await reqJson(path,phone.token,{method:"PATCH",body:{content:"迟到的编辑",previous:stale}});
+  assert.equal(conflict.status,409);
+  assert.equal((await reqJson(`${path}?previous=${stale}`,phone.token,{method:"DELETE"})).status,409);
+  const bank = "/v1/assistant/memories";
+  const rejected = await reqJson(bank,phone.token,{body:{content:"测试验证码 123456"}});
+  assert.equal(rejected.status,400);
+  const check = await reqJson(bank,phone.token);
+  assert.equal(check.json.total,1);
+  assert.equal(check.json.memories[0].content,"周末喜欢骑车");
+  const messages = "/v1/assistant/messages";
+  const quote = "原样转发给不存在的测试会话：\n  前面有缩进，末尾也有空格  \n";
+  const received = await reqJson(messages,phone.token,{body:{text:quote}});
+  assert.equal(received.json.item.text,quote);
+  assert.equal((await reqJson(messages,phone.token,{body:{text:"字".repeat(4001)}})).status,400);
+
   // Clear all memories endpoint removes remaining entries.
-  const clearMem = await reqJson("/v1/assistant/memories", phone.token, { method: "DELETE" });
+  assert.equal((await reqJson(path, phone.token, { method: "DELETE" })).status, 409);
+  assert.equal((await reqJson(bank, phone.token, { method: "DELETE" })).status, 409);
+  assert.equal((await reqJson(`${bank}?previous=${finalMems.json.version}`, phone.token, { method: "DELETE" })).status, 409);
+  const clearMem = await reqJson(`${bank}?previous=${check.json.version}`, phone.token, { method: "DELETE" });
   assert.equal(clearMem.status, 200);
   assert.equal(clearMem.json.removed, 1);
 });

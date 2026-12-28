@@ -14,12 +14,13 @@ import {
   type SessionRuntime,
 } from "@xiaoaixiaoai/protocol";
 import { useAppActive } from "../lib/dsh-runtime";
+import { validRuntimeInput } from "../lib/runtime-directory";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { call, RelayError } from "../lib/relay";
 import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
-import { mdStyles } from "./chat";
+import { mdStyles } from "./chat-ui";
 import { Card } from "./ui";
 
 const RUNTIME_LABEL: Record<SessionRuntime, string> = { dsh: "DSH", codex: "Codex", antigravity: "Antigravity" };
@@ -72,7 +73,6 @@ export function RuntimeSessionDetailCard({
   sessionId,
   sessionTitle,
   canSendHint,
-  initialDraft,
   current,
   onBack,
   onNotice,
@@ -84,7 +84,6 @@ export function RuntimeSessionDetailCard({
   sessionId: string;
   sessionTitle: string;
   canSendHint?: boolean;
-  initialDraft?: string;
   current?: () => boolean;
   onBack: () => void;
   onNotice?: (notice: { text: string; warn?: boolean }) => void;
@@ -99,7 +98,7 @@ export function RuntimeSessionDetailCard({
 
   const [statusNote, setStatusNote] = useState<{ text: string; warn?: boolean }>();
   const [answersByCall, setAnswersByCall] = useState<QuestionDraftMap>({});
-  const [draft, setDraft] = useState(initialDraft ?? "");
+  const [draft, setDraft] = useState("");
   const [confirmSend, setConfirmSend] = useState(false);
   const [busyAction, setBusyAction] = useState<"answer" | "send" | null>(null);
 
@@ -128,7 +127,7 @@ export function RuntimeSessionDetailCard({
   const effectiveProject = detail?.project.title ?? projectTitle;
   const effectiveTitle = detail?.session.title ?? sessionTitle;
   const canSend = detail ? detail.session.canSend === true : !!canSendHint;
-  const canSubmitDraft = !!detail?.session.canSend && !!draft.trim() && !/[\0\uD800-\uDFFF]/u.test(draft) && draft.length <= RUNTIME_SESSION_TEXT_LIMIT;
+  const canSubmitDraft = !detail?.pendingQuestions.length && !!detail?.session.canSend && validRuntimeInput(draft);
 
   function toggleOption(callId: string, qId: string, label: string, multiSelect: boolean) {
     setAnswersByCall((prev) => {
@@ -225,7 +224,7 @@ export function RuntimeSessionDetailCard({
       if (receipt?.accepted !== true || receipt.requestId !== id) throw new Error("unverified receipt");
       if (!mounted.current) return;
       setDraft("");
-      const ok = { text: "已收到回执，任务已排入原会话。" };
+      const ok = { text: "运行环境已接收。电脑窗口显示未核实。" };
       setStatusNote(ok);
       onNotice?.(ok);
       await query.refetch();
@@ -407,7 +406,7 @@ export function RuntimeSessionDetailCard({
         </Card>
       ) : null}
 
-      {detail?.session.canSend ? (
+      {detail?.session.canSend && !detail.pendingQuestions.length ? (
         <Card flat style={{ padding: space.md, gap: space.sm }}>
           <Text style={{ color: p.ink, fontFamily: fonts.bodyBold }}>继续发送消息</Text>
           <TextInput
@@ -435,11 +434,12 @@ export function RuntimeSessionDetailCard({
 
       <Portal>
         <Dialog visible={confirmSend} dismissable={busyAction === null} onDismiss={() => setConfirmSend(false)} style={{ borderRadius: radius.xl, backgroundColor: p.surface }}>
-          <Dialog.Title>发送到这个会话？</Dialog.Title>
+          <Dialog.Title>允许后台发送一次？</Dialog.Title>
           <Dialog.Content style={{ gap: space.sm }}>
             <Text>{RUNTIME_LABEL[runtime]} · {effectiveProject}／{effectiveTitle}</Text>
             <Text variant="bodySmall" style={{ color: p.muted }}>会话 ID：{sessionId}</Text>
-            <Text numberOfLines={5}>{draft}</Text>
+            <Text>可能在后台恢复此会话，原窗口显示未核验。</Text>
+            <Text selectable>{draft}</Text>
           </Dialog.Content>
           <Dialog.Actions>
             <Button disabled={busyAction !== null} onPress={() => setConfirmSend(false)}>取消</Button>

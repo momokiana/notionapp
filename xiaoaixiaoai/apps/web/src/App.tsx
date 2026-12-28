@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  assistantPassageLabel,
+  assistantReplyLabel,
+  assistantReplyParts,
   effectiveAgentStatus,
   STATUS_ORDER,
   type Agent,
@@ -29,7 +32,6 @@ import {
   Plus,
   QrCode,
   Send,
-  ShieldAlert,
   ShieldCheck,
   Square,
   Sun,
@@ -420,7 +422,6 @@ export function App() {
 
   const assistantName = profile?.name || assistant?.settings?.name || "爱弥斯";
   const replyMode = assistant?.settings?.replyMode ?? "text";
-  const confirmMode = assistant?.settings?.confirm ?? "never";
 
   const handleSendChat = async () => {
     if (!api || sending) return;
@@ -745,23 +746,9 @@ export function App() {
                     {replyMode === "voice" ? <Volume2 size={14} /> : <VolumeX size={14} />}
                     {replyMode === "voice" ? "语音+文字" : "纯文字"}
                   </button>
-                  <button
-                    type="button"
-                    className={`icon-btn ${confirmMode === "always" ? "active" : ""}`}
-                    onClick={() => {
-                      void api
-                        .updateSettings({ confirm: confirmMode === "always" ? "never" : "always" })
-                        .then(() => {
-                          showToast(confirmMode === "always" ? "已改为自动执行操作" : "已改为执行前先让你确认");
-                          void refreshAssistant();
-                        })
-                        .catch((e) => showToast((e as Error).message));
-                    }}
-                    title="控制爱弥斯操作电脑 Agent 前是否先弹出确认卡片"
-                  >
-                    {confirmMode === "always" ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
-                    {confirmMode === "always" ? "先确认" : "直接执行"}
-                  </button>
+                  <span className="icon-btn active" title="已配对的会话自动可用。明确委托时可直发，拟稿和敏感操作留给你核对。">
+                    <ShieldCheck size={14} /> 原会话投递
+                  </span>
                   <button
                     type="button"
                     className="icon-btn"
@@ -787,10 +774,16 @@ export function App() {
                       key={s.id}
                       className="tag"
                       style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 8px", borderColor: "var(--accent-border, var(--primary))", background: "var(--accent-container, var(--surface))" }}
-                      title={s.lastSummary ? `${s.goal}\n最近：${s.lastSummary}` : s.goal}
+                      title={[
+                        s.goal,
+                        s.grants?.release && `发布授权：${s.grants.release.target}\n放行条件：${s.grants.release.condition}`,
+                        s.lastSummary && `最近：${s.lastSummary}`,
+                      ].filter(Boolean).join("\n")}
                     >
                       <span>
                         托管[{s.scope || "目标"}]：{s.goal.slice(0, 32)}{s.goal.length > 32 ? "…" : ""}（{s.turns}/{s.maxTurns}轮）
+                        {s.grants?.release && (!s.grants.release.verification ? " · 旧版发布授权" :
+                          s.grants.release.requested ? " · 等待发布后验收" : " · 等待发布前校验")}
                       </span>
                       <button
                         type="button"
@@ -903,6 +896,8 @@ export function App() {
                   }
 
                   const isUser = item.role === "user";
+                  const parts = assistantReplyParts(item);
+                  const origin = assistantReplyLabel(item);
                   return (
                     <React.Fragment key={item.id}>
                       {showDivider && <div className="time-divider">{fmtClock(item.ts)}</div>}
@@ -911,7 +906,7 @@ export function App() {
                         <div className="bubble">
                           {item.steps && item.steps.length > 0 && (
                             <div className="steps-strip">
-                              <span className="steps-label">已核查</span>
+                              <span className="steps-label">步骤</span>
                               {item.steps.map((s, i) => (
                                 <span key={i} className="tag">
                                   {s}
@@ -922,8 +917,29 @@ export function App() {
 
                           {isUser ? (
                             <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
+                          ) : parts && item.dialogue ? (
+                            <>
+                              <span className="steps-label">{parts.unverified ? "未核实" : "核对结果"}</span>
+                              <div style={{ whiteSpace: "pre-wrap" }}>{parts.records}</div>
+                              <div className="reply-passage">
+                                {parts.separate ? (
+                                  <details>
+                                    <summary>{assistantPassageLabel(item.dialogue)}</summary>
+                                    <Markdown text={parts.passage} />
+                                  </details>
+                                ) : (
+                                  <>
+                                    <span className="tag">{assistantPassageLabel(item.dialogue)}</span>
+                                    <Markdown text={parts.passage} />
+                                  </>
+                                )}
+                              </div>
+                            </>
                           ) : (
-                            <Markdown text={item.text} />
+                            <>
+                              {origin && <span className="tag">{origin}</span>}
+                              <Markdown text={item.text} />
+                            </>
                           )}
 
                           {!isUser && item.images && item.images.length > 0 && (
@@ -932,7 +948,15 @@ export function App() {
 
                           {item.action && (
                             <div className="action-card">
-                              <div style={{ fontSize: 13, fontWeight: 700 }}>{item.action.summary}</div>
+                              <div style={{ fontSize: 13, fontWeight: 700, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                                {item.action.summary}
+                              </div>
+                              {item.action.supervisionId && item.action.deviceName && (
+                                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{item.action.deviceName}</div>
+                              )}
+                              {item.action.text && (
+                                <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.action.text}</div>
+                              )}
                               {item.action.result && (
                                 <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{item.action.result}</div>
                               )}
@@ -943,7 +967,7 @@ export function App() {
                                     className="icon-btn primary"
                                     onClick={() => void api.decideAction(item.action!.id, "confirm").catch((e) => showToast((e as Error).message))}
                                   >
-                                    <Check size={14} /> 确认执行
+                                    <Check size={14} /> {item.action.replacesSupervisionId ? "确认更新" : item.action.kind === "supervise" ? "确认接班" : item.action.kind === "send" ? "确认发送" : "确认执行"}
                                   </button>
                                   <button
                                     type="button"
@@ -1120,8 +1144,8 @@ export function App() {
             const res = await api.getMemories();
             setMemories(Array.isArray(res.memories) ? res.memories : []);
           }}
-          onDeleteMemory={async (id) => {
-            await api.deleteMemory(id);
+          onDeleteMemory={async (id, previous) => {
+            await api.deleteMemory(id, previous);
             const res = await api.getMemories();
             setMemories(Array.isArray(res.memories) ? res.memories : []);
           }}

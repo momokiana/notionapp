@@ -16,6 +16,11 @@ if (env.POCKET_ADMIN_TOKEN && env.POCKET_ADMIN_TOKEN.length < 24) {
   console.error("[relay] POCKET_ADMIN_TOKEN must be at least 24 characters.");
   process.exit(1);
 }
+const releaseReportToken = env.POCKET_RELEASE_REPORT_TOKEN?.trim() || undefined;
+if (releaseReportToken && (releaseReportToken.length < 32 || releaseReportToken === env.POCKET_ADMIN_TOKEN)) {
+  console.error("[relay] POCKET_RELEASE_REPORT_TOKEN must be a separate token of at least 32 characters.");
+  process.exit(1);
+}
 
 // Text model and voice: environment, plus the optional POCKET_CONFIG file (docs/config.md).
 const models = loadModelSetup(env);
@@ -31,14 +36,14 @@ const relay = new Relay({
   dbPath,
   releasesDir: env.POCKET_RELEASES_DIR ? resolve(env.POCKET_RELEASES_DIR) : resolve(dirname(dbPath), "releases"),
   adminToken: env.POCKET_ADMIN_TOKEN,
+  releaseReportToken,
   publicUrl: env.POCKET_PUBLIC_URL,
   trustProxy: env.POCKET_TRUST_PROXY === "1",
-  // Text assistant: models tried in order, each at its provider.
+  // Text assistant: only the explicitly selected primary.
   assistant: models.assistant
     ? { ...models.assistant, ...(models.extraProviders ? { providers: models.extraProviders } : {}) }
     : { targets: [], ...(models.extraProviders ? { providers: models.extraProviders } : {}), ...models.assistantProfile },
-  // Whether the assistant asks before acting (typed chats only; calls never wait). The app's Settings can change it.
-  assistantConfirm: env.POCKET_ASSISTANT_CONFIRM === "always" ? "always" : "never",
+  // Delivery confirmation is mandatory on every channel.
   // Live voice; the key stays here and never reaches the phone.
   live: models.live,
 });

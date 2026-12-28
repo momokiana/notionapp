@@ -38,6 +38,9 @@ Options:
   --build-web           Rebuild apps/web/dist before packing the server tarball
   --no-apk              Skip Android APK build and upload
   --no-tarball          Skip server/hostd tarball pack and upload
+  --refresh-downloads <apk-sha256>
+                        Repack downloads for the current release using its signed APK.
+                        Keep the running relay and local daemons in place.
   --skip-git            In --publish, skip git commit/tag/push
   --skip-github         In --publish, skip gh release create/upload
   --skip-relay          In --publish, skip relay rsync deploy
@@ -170,6 +173,7 @@ export function parseReleaseArgs(argv) {
       "build-web": { type: "boolean", default: false },
       "no-apk": { type: "boolean", default: false },
       "no-tarball": { type: "boolean", default: false },
+      "refresh-downloads": { type: "string" },
       "skip-git": { type: "boolean", default: false },
       "skip-github": { type: "boolean", default: false },
       "skip-relay": { type: "boolean", default: false },
@@ -197,6 +201,13 @@ export function parseReleaseArgs(argv) {
     throw new Error("Missing --version <X.Y.Z> (or positional version). Pass --help for usage.");
   }
   const semver = parseSemver(rawVersion);
+  const refresh = values["refresh-downloads"]?.toLowerCase();
+  if (refresh !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(refresh)) throw new Error("--refresh-downloads requires the signed APK SHA-256");
+    if (values["no-apk"] || values["no-tarball"] || values.prebuild) {
+      throw new Error("--refresh-downloads requires both artifacts and cannot prebuild");
+    }
+  }
 
   const allowedTests = new Set(["auto", "all", "mobile", "server", "none"]);
   if (!allowedTests.has(values.tests)) {
@@ -216,7 +227,8 @@ export function parseReleaseArgs(argv) {
     skipGit: values["skip-git"],
     skipGithub: values["skip-github"],
     skipRelay: values["skip-relay"],
-    skipLocal: values["skip-local"],
+    refresh,
+    skipLocal: !!refresh || values["skip-local"],
     allowDirty: values["allow-dirty"],
     commitMsg: values["commit-msg"],
     notes: values.notes,
@@ -381,9 +393,11 @@ export function buildWslBootstrap(scriptLf, subcommand) {
 
 function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
   const sshKeyWsl = env.XIAOAI_RELAY_SSH_KEY ? toWslPath(env.XIAOAI_RELAY_SSH_KEY) : "";
+  const sshConfigWsl = env.XIAOAI_RELAY_SSH_CONFIG ? toWslPath(env.XIAOAI_RELAY_SSH_CONFIG) : "";
   return {
     ...process.env,
     WSLENV: [
+      ...(process.env.WSLENV ?? "").split(":").filter(Boolean),
       "XIAOAI_SRC_WSL/u",
       "XIAOAI_WSL_USER/u",
       "XIAOAI_WSL_BUILD_DIR/u",
@@ -398,11 +412,13 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
       "XIAOAI_RELEASE_VERSION_CODE/u",
       "XIAOAI_TEST_SCOPE/u",
       "XIAOAI_BUILD_APK/u",
+      "XIAOAI_REFRESH_APK_SHA256/u",
       "XIAOAI_BUILD_TARBALL/u",
       "XIAOAI_BUILD_WEB/u",
       "XIAOAI_FORCE_PREBUILD/u",
       "XIAOAI_RELAY_SSH_TARGET/u",
       "XIAOAI_RELAY_SSH_KEY_WSL/u",
+      "XIAOAI_RELAY_SSH_CONFIG_WSL/u",
       "XIAOAI_RELAY_APP_DIR/u",
       "XIAOAI_RELAY_STORAGE_DIR/u",
       "XIAOAI_RELAY_SERVICE/u",
@@ -424,11 +440,13 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
     XIAOAI_RELEASE_VERSION_CODE: String(effectiveVersionCode),
     XIAOAI_TEST_SCOPE: resolvedTestScope,
     XIAOAI_BUILD_APK: opts.buildApk ? "1" : "0",
+    XIAOAI_REFRESH_APK_SHA256: opts.refresh ?? "",
     XIAOAI_BUILD_TARBALL: opts.buildTarball ? "1" : "0",
     XIAOAI_BUILD_WEB: opts.buildWeb ? "1" : "0",
     XIAOAI_FORCE_PREBUILD: opts.prebuild ? "1" : "0",
     XIAOAI_RELAY_SSH_TARGET: env.XIAOAI_RELAY_SSH_TARGET ?? "",
     XIAOAI_RELAY_SSH_KEY_WSL: sshKeyWsl,
+    XIAOAI_RELAY_SSH_CONFIG_WSL: sshConfigWsl,
     XIAOAI_RELAY_APP_DIR: env.XIAOAI_RELAY_APP_DIR ?? "",
     XIAOAI_RELAY_STORAGE_DIR: env.XIAOAI_RELAY_STORAGE_DIR ?? "",
     XIAOAI_RELAY_SERVICE: env.XIAOAI_RELAY_SERVICE ?? "",

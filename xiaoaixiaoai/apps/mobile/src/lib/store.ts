@@ -50,6 +50,7 @@ interface SettingsState {
   alertBlocked: boolean;
   alertDone: boolean;
   alertProgress: boolean;
+  alertFollow: boolean;
   /** Whether the notification permission was asked once already. */
   alertsAsked: boolean;
   /** In-app update: last check, what it found, and the version the one-time prompt was shown for. */
@@ -82,6 +83,7 @@ export const useSettings = create<SettingsState>()(
       alertBlocked: true,
       alertDone: true,
       alertProgress: false,
+      alertFollow: true,
       alertsAsked: false,
       updateCheckedAt: 0,
       updateRelease: null,
@@ -175,7 +177,7 @@ export function findAgent(key: string): Agent | undefined {
  * Where a message sent from this phone is: on its way, typed into the agent,
  * waiting behind the agent's turn, or not delivered (see lib/outbox.ts).
  */
-export type SendState = "sending" | "sent" | "queued" | "failed";
+export type SendState = "unknown" | "sending" | "sent" | "queued" | "failed";
 
 /** A message sent from this phone, shown at once and followed until the agent's conversation shows it. */
 export interface PendingSend {

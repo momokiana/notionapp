@@ -100,7 +100,7 @@ function tileLook(p: ReturnType<typeof usePalette>, tone: TileTone, disabled?: b
   }
 }
 
-/** The pink send button: a short pill with a paper plane. */
+/** The send arrow is distinct from the phone and recording controls. */
 export function SendPill({ onPress, disabled, a11y = "发送" }: { onPress: () => void; disabled?: boolean; a11y?: string }) {
   const p = usePalette();
   return (
@@ -121,7 +121,7 @@ export function SendPill({ onPress, disabled, a11y = "发送" }: { onPress: () =
         transform: [{ scale: pressed ? 0.94 : 1 }],
       })}
     >
-      <CuteIcon name="plane" size={20} color={disabled ? p.faint : p.onPrimary} fill={disabled ? "none" : p.dark ? "#FFD3E2" : "#FFFFFF"} strokeWidth={2} />
+      <MaterialCommunityIcons name="arrow-up" size={23} color={disabled ? p.faint : p.onPrimary} />
     </Pressable>
   );
 }

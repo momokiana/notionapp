@@ -11,7 +11,7 @@ import { Mascot } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { answerJoinRequest, getJoinRequest, normalizeServer } from "../lib/relay";
-import { loadToken } from "../lib/auth";
+import { requireToken } from "../lib/auth";
 import { isMockServer } from "../lib/mock";
 import { friendlyError } from "../lib/session";
 import { useSettings } from "../lib/store";
@@ -20,9 +20,18 @@ const PLATFORM: Record<string, string> = { darwin: "macOS", linux: "Linux", win3
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");
 
 export default function JoinScreen() {
-  const p = usePalette();
   const params = useLocalSearchParams<{ server?: string; id?: string }>();
   const mine = useSettings((s) => s.server);
+  const viewer = useSettings((s) => s.deviceId);
+  return <JoinInvitation key={JSON.stringify([mine, viewer, params.server, params.id])} mine={mine} viewer={viewer} params={params} />;
+}
+
+function JoinInvitation({ mine, viewer, params }: {
+  mine: string | null;
+  viewer: string | null;
+  params: { server?: string; id?: string };
+}) {
+  const p = usePalette();
   const [req, setReq] = useState<JoinRequest | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
@@ -39,7 +48,7 @@ export default function JoinScreen() {
     let cancelled = false;
     (async () => {
       try {
-        const r = await getJoinRequest(mine, (await loadToken()) ?? "mock-token", id);
+        const r = await getJoinRequest(mine, await requireToken(mine, viewer), id);
         if (!cancelled) setReq(r);
       } catch (e) {
         if (!cancelled) setError(friendlyError(e));
@@ -48,14 +57,15 @@ export default function JoinScreen() {
     return () => {
       cancelled = true;
     };
-  }, [mine, theirs, id, sameServer]);
+  }, [mine, viewer, theirs, id, sameServer]);
 
   async function answer(allow: boolean) {
-    if (!mine || !id) return;
+    if (!mine || !id || !req || !sameServer || req.id !== id) return;
     setBusy(allow ? "allow" : "deny");
     setError(null);
     try {
-      const d = await answerJoinRequest(mine, (await loadToken()) ?? "mock-token", id, allow);
+      const d = await answerJoinRequest(mine, await requireToken(mine, viewer), id, allow);
+      if (mine !== useSettings.getState().server || viewer !== useSettings.getState().deviceId) return;
       if (allow && d) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
         setJoined(d);

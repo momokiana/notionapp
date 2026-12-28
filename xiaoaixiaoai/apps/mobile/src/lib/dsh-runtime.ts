@@ -1,17 +1,9 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
-import { create } from "zustand";
 import type { RuntimeSessionState } from "@xiaoaixiaoai/protocol";
-import { followsFor, observedIdle, updateFollow, type DshIntent } from "./dsh-follows";
+import { followsFor, observedIdle, updateFollow } from "./dsh-follows";
 import { call } from "./relay";
 import { useLive, useSettings } from "./store";
-
-type Pending = DshIntent & { server: string; viewer: string; sequence: number };
-let nextIntent = 0;
-export const useDshIntent = create<{ pending: Pending | null }>(() => ({ pending: null }));
-export function stageDshIntent(intent: DshIntent, server: string, viewer: string) {
-  useDshIntent.setState({ pending: { ...intent, server, viewer, sequence: ++nextIntent } });
-}
 
 const activeNow = () => AppState.currentState === "active";
 function subscribeApp(change: () => void) {

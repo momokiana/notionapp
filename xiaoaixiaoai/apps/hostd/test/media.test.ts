@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { MEDIA_LIMITS } from "@xiaoaixiaoai/protocol";
+import { MEDIA_LIMITS, type ClientFrame, type ServerFrame } from "@xiaoaixiaoai/protocol";
 import { Host } from "../src/host.ts";
 import { detectImageMime, readSafeImage } from "../src/media.ts";
+import { RuntimeSessions } from "../src/runtime-sessions.ts";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -126,5 +127,67 @@ test("Host media.get returns base64 PNG inside agent cwd, rejects outside paths,
       () => mediaGet({ agent: "dev1/herdr:a1", path: process.execPath }),
       (err: any) => err?.code === "forbidden",
     );
+  });
+});
+
+test("runtime-only media requires relay authorization, a shared session, and an explicit output directory", async () => {
+  await withTempDir(async (dir) => {
+    const outputs = join(dir, "exports");
+    mkdirSync(outputs);
+    const allowed = join(outputs, "成品图.png");
+    const outside = join(dir, "outside.png");
+    writeFileSync(allowed, PNG_1X1);
+    writeFileSync(outside, PNG_1X1);
+    const escape = join(outputs, "escape.png");
+    symlinkSync(outside, escape);
+    const agent = "dev1/runtime:dsh:project:session";
+
+    function rpcWith(imageOutputDirs: string[]) {
+      const runtimeSessions = new RuntimeSessions("phone", {}, join(dir, "dispatch"), {
+        publishAgents: true,
+        allowAssistant: true,
+        imageOutputDirs,
+      });
+      const host = new Host({
+        config: { server: "http://127.0.0.1:1", token: "tok", deviceId: "dev1", name: "TestPC" },
+        allow: ["phone"],
+        runtimeOnly: true,
+        readOnly: true,
+        runtimeSessions,
+        log: () => {},
+      });
+      host.agents = [{
+        key: agent,
+        deviceId: "dev1",
+        source: "runtime",
+        localId: "dsh:project:session",
+        harness: "dsh",
+        isShell: false,
+        title: "Shared project",
+        status: "done",
+        updatedAt: 0,
+      }];
+      const transport = host as unknown as {
+        send(frame: ClientFrame): void;
+        handleRpc(frame: Extract<ServerFrame, { type: "rpc" }>): Promise<void>;
+      };
+      return async (from: string, target: string, path: string) => {
+        const replies: ClientFrame[] = [];
+        transport.send = (frame) => { replies.push(frame); };
+        await transport.handleRpc({ type: "rpc", id: "read", from, method: "media.get", params: { agent: target, path } });
+        const reply = replies[0];
+        assert.equal(reply?.type, "rpc_result");
+        return reply;
+      };
+    }
+
+    const fetch = rpcWith([outputs]);
+    const ok = await fetch("relay", agent, allowed);
+    assert.deepEqual(ok.result, { name: "成品图.png", mime: "image/png", bytes: PNG_1X1.length, data: PNG_1X1.toString("base64") });
+    assert.equal((await fetch("phone", agent, allowed)).error?.code, "forbidden");
+    assert.equal((await fetch("relay", "unknown-session", allowed)).error?.code, "not_found");
+    assert.equal((await fetch("relay", agent, outside)).error?.code, "forbidden");
+    assert.equal((await fetch("relay", agent, escape)).error?.code, "forbidden");
+    assert.equal((await rpcWith([])("relay", agent, allowed)).error?.code, "forbidden");
   });
 });

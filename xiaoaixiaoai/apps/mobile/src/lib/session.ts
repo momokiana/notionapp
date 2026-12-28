@@ -14,49 +14,98 @@ export function defaultDeviceName(): string {
   return named.slice(0, 40);
 }
 
+type Registration = { server: string; token: string; deviceId: string };
+
 /** This phone's current registration on a real relay, if it has one. */
-async function currentRegistration(): Promise<{ server: string; token: string; deviceId: string } | null> {
+async function currentRegistration(): Promise<Registration | null> {
   const { server, deviceId } = useSettings.getState();
   if (!server || !deviceId || isMockServer(server)) return null;
-  const token = await loadToken();
+  const token = await loadToken(server, deviceId);
   return token ? { server, token, deviceId } : null;
 }
 
 /** Best effort: the relay forgets a registration this phone no longer uses. */
-function forget(reg: { server: string; token: string; deviceId: string } | null): Promise<void> {
-  if (!reg) return Promise.resolve();
-  // Never keep the person waiting on this: an unreachable relay just leaves the old entry to be removed by hand.
-  return Promise.race([
-    revokeDevice(reg.server, reg.token, reg.deviceId).catch(() => undefined),
-    new Promise<void>((r) => setTimeout(r, 4000)),
-  ]);
+function forget(reg: Registration | null): void {
+  if (!reg || isMockServer(reg.server)) return;
+  void revokeDevice(reg.server, reg.token, reg.deviceId).catch(() => undefined);
+}
+
+// Network replies can arrive in either order. Serialize only local writes so
+// a new invite needn't wait for an older HTTP request or a remote revocation.
+let revision = 0;
+let writing = Promise.resolve();
+const pairing = new Map<string, Promise<void>>();
+
+function commit(change: () => Promise<void>): Promise<void> {
+  const result = writing.then(change);
+  writing = result.catch(() => undefined);
+  return result;
+}
+
+function checkCurrent(attempt: number): void {
+  if (attempt !== revision) throw new Error("已切换配对，这次邀请不再生效。");
 }
 
 /** Exchange a pair code for a device token and remember the server. */
 export async function completePairing(serverInput: string, code: string, name: string): Promise<void> {
+  if (!serverInput.trim()) throw new RelayError("bad_request", "先填一下服务器地址");
   const server = normalizeServer(serverInput);
-  if (!server) throw new RelayError("bad_request", "先填一下服务器地址");
   if (!code.trim()) throw new RelayError("bad_request", "配对码不能为空");
+  const key = JSON.stringify([server, code.trim().toUpperCase()]);
+  const pending = pairing.get(key);
+  if (pending) return pending;
+  const result = connect(++revision, server, code, name);
+  pairing.set(key, result);
+  try {
+    await result;
+  } finally {
+    pairing.delete(key);
+  }
+}
+
+async function connect(attempt: number, server: string, code: string, name: string): Promise<void> {
+  await writing;
+  checkCurrent(attempt);
   const previous = await currentRegistration();
+  checkCurrent(attempt);
   const res = await pairDevice(server, code, name.trim() || defaultDeviceName(), Platform.OS, previous?.server === server ? previous.token : undefined);
-  // Close the old socket first, so revoking the old registration is not read as "授权失效".
-  stopLink();
-  await saveToken(res.token);
-  useSettings.getState().set({
-    server,
-    deviceId: res.device.id,
-    deviceName: res.device.name,
-    ...(isMockServer(server) ? {} : { lastServer: server }),
+  await commit(async () => {
+    try {
+      checkCurrent(attempt);
+      await saveToken(res.token, server, res.device.id);
+      // A new intent may arrive while native storage is writing. Restore the
+      // previous local credential before any queued read or sign-out runs.
+      if (attempt !== revision) {
+        if (previous) await saveToken(previous.token, previous.server, previous.deviceId);
+        else await clearToken();
+        checkCurrent(attempt);
+      }
+    } catch (error) {
+      // A spent code can leave a new registration behind even if we never adopt it.
+      forget({ server, deviceId: res.device.id, token: res.token });
+      throw error;
+    }
+    stopLink();
+    useSettings.getState().set({
+      server,
+      deviceId: res.device.id,
+      deviceName: res.device.name,
+      ...(isMockServer(server) ? {} : { lastServer: server }),
+    });
+    if (previous && (previous.server !== server || previous.deviceId !== res.device.id)) forget(previous);
   });
-  if (previous && previous.deviceId !== res.device.id) void forget(previous);
+  checkCurrent(attempt);
 }
 
 export async function signOut(): Promise<void> {
-  const previous = await currentRegistration();
-  stopLink();
-  await forget(previous);
-  await clearToken();
-  useSettings.getState().signOut();
+  revision++;
+  await commit(async () => {
+    const previous = await currentRegistration();
+    stopLink();
+    await clearToken();
+    useSettings.getState().signOut();
+    forget(previous);
+  });
 }
 
 /**

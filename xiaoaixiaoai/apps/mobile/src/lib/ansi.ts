@@ -85,7 +85,7 @@ function applySgr(st: Sgr, params: number[], raw: string[]): Sgr {
       continue;
     }
     if (p === 0) {
-      for (const k of Object.keys(s) as Array<keyof Sgr>) delete s[k];
+      for (const k of Object.keys(s) as (keyof Sgr)[]) delete s[k];
     } else if (p === 1) s.bold = true;
     else if (p === 2) s.dim = true;
     else if (p === 3) s.italic = true;

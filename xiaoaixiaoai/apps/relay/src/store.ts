@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import type {
+  AgentGrant,
   AssistantMemoryItem,
   Device,
   DeviceKind,
@@ -8,6 +9,7 @@ import type {
   LedgerFixedExpense,
   LedgerTransaction,
   Notice,
+  ProjectLink,
   RuntimeTaskEvent,
   RuntimeTaskNoticeTarget,
 } from "@xiaoaixiaoai/protocol";
@@ -94,11 +96,29 @@ export class Store {
         expires_at INTEGER NOT NULL,
         created_by TEXT
       );
+      CREATE TABLE IF NOT EXISTS assistant_work (
+        id TEXT PRIMARY KEY,
+        revision TEXT NOT NULL,
+        json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS assistant_items (
         id TEXT PRIMARY KEY,
         ts INTEGER NOT NULL,
         json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS assistant_grants (
+        agent TEXT NOT NULL,
+        session TEXT NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (agent, session)
+      );
+      CREATE TRIGGER IF NOT EXISTS assistant_grants_remove_device AFTER DELETE ON devices
+      BEGIN
+        UPDATE assistant_grants
+        SET json = json_set(json, '$.capabilities', json('[]'), '$.version', json_extract(json, '$.version') + 1)
+        WHERE json_array_length(json, '$.capabilities') > 0 AND
+          (json_extract(json, '$.issuedBy') = OLD.id OR json_extract(json, '$.target.device') = OLD.id);
+      END;
       CREATE INDEX IF NOT EXISTS assistant_items_ts ON assistant_items (ts);
       CREATE TABLE IF NOT EXISTS assistant_reminders (
         id TEXT PRIMARY KEY,
@@ -145,6 +165,22 @@ export class Store {
         key TEXT PRIMARY KEY,
         json TEXT NOT NULL
       );
+      -- Only the first phone can bootstrap from an existing computer. Revoking
+      -- the final phone must not hand ownership back to a computer.
+      -- A pre-migration host-only installation has no reliable proof it
+      -- never had a phone. Only an admin can issue its next viewer invite.
+      -- The trigger distinguishes a new, still-unpaired relay after restart.
+      INSERT OR IGNORE INTO settings(key, json)
+        SELECT 'viewerPaired', 'true'
+        WHERE EXISTS (SELECT 1 FROM devices WHERE kind = 'viewer') OR (
+          EXISTS (SELECT 1 FROM devices) AND NOT EXISTS (
+            SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'remember_viewer_pairing'
+          )
+        );
+      CREATE TRIGGER IF NOT EXISTS remember_viewer_pairing AFTER INSERT ON devices WHEN NEW.kind = 'viewer'
+      BEGIN
+        INSERT OR IGNORE INTO settings(key, json) VALUES ('viewerPaired', 'true');
+      END;
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -212,7 +248,95 @@ export class Store {
   }
 
   putSetting(key: string, value: unknown): void {
-    this.db.prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)").run(key, JSON.stringify(value));
+    const write = () => this.db.prepare("INSERT OR REPLACE INTO settings (key, json) VALUES (?, ?)").run(key, JSON.stringify(value));
+    if (key !== "assistantProjects") {
+      write();
+      return;
+    }
+    // The binding and invalidation commit together, including an unbind/rebind
+    // in the same millisecond. An unrelated assignment keeps its own grant.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const old = this.getSetting<ProjectLink[]>(key) ?? [];
+      const next = value as ProjectLink[];
+      for (const grant of this.listAgentGrants()) {
+        if (!grant.capabilities.length) continue;
+        const matches = (l: ProjectLink) => l.agent === grant.target.agent && l.session === grant.target.session;
+        if (JSON.stringify(old.find(matches)) !== JSON.stringify(next.find(matches)))
+          this.writeAgentGrant({ ...grant, capabilities: [], version: grant.version + 1 }, grant.version);
+      }
+      write();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  listAgentGrants(): AgentGrant[] {
+    const rows = this.db.prepare("SELECT json FROM assistant_grants").all() as { json: string }[];
+    return rows.map((row) => JSON.parse(row.json) as AgentGrant);
+  }
+
+  listAssistantWork<T>(): T[] {
+    const rows = this.db.prepare("SELECT json FROM assistant_work ORDER BY rowid").all() as { json: string }[];
+    return rows.map(row => JSON.parse(row.json) as T);
+  }
+
+  // A prepared batch may span several independent conversations. Claim its
+  // sources together or none at all. Transcript retention never deletes work.
+  writeAssistantWork(changes: { id: string; previous?: string; value?: { revision: string } }[],
+    observed?: { owner: string; revisions: ReadonlyMap<string, string> }): void {
+    if (!changes.length) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // A decision can depend on records it will not update, and on the
+      // absence of another pending correction. Check the entire owner read
+      // set inside the write transaction without touching any of those rows.
+      if (observed) {
+        const rows = this.db.prepare("SELECT id, revision FROM assistant_work WHERE json_extract(json, '$.owner') = ?")
+          .all(observed.owner) as { id: string; revision: string }[];
+        if (rows.length !== observed.revisions.size ||
+            rows.some(r => observed.revisions.get(r.id) !== r.revision)) throw new Error("工作已在别处更新，请重新核对。");
+      }
+      for (const { id, previous, value } of changes) {
+        const result = !value
+          ? this.db.prepare("DELETE FROM assistant_work WHERE id = ? AND revision = ?").run(id, previous!)
+          : previous
+            ? this.db.prepare("UPDATE assistant_work SET revision = ?, json = ? WHERE id = ? AND revision = ?")
+                .run(value.revision, JSON.stringify(value), id, previous)
+            : this.db.prepare("INSERT OR IGNORE INTO assistant_work (id, revision, json) VALUES (?,?,?)")
+                .run(id, value.revision, JSON.stringify(value));
+        if (!result.changes) throw new Error("工作已在别处更新，请重新核对。");
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getAgentGrant(agent: string, session: string): AgentGrant | undefined {
+    const row = this.db.prepare("SELECT json FROM assistant_grants WHERE agent = ? AND session = ?")
+      .get(agent, session) as { json: string } | undefined;
+    return row ? JSON.parse(row.json) as AgentGrant : undefined;
+  }
+
+  // A host can reuse an agent key for a new session. Versions held in a
+  // per-agent snapshot must never match the first grant for that replacement.
+  nextGrantVersion(): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(json_extract(json, '$.version')), 0) + 1 AS next FROM assistant_grants").get();
+    return Number(row!.next);
+  }
+
+  writeAgentGrant(grant: AgentGrant, previous: number | null): void {
+    const { agent, session } = grant.target;
+    const json = JSON.stringify(grant);
+    const result = previous === null
+      ? this.db.prepare("INSERT OR IGNORE INTO assistant_grants (agent,session,json) VALUES (?,?,?)").run(agent, session, json)
+      : this.db.prepare("UPDATE assistant_grants SET json = ? WHERE agent = ? AND session = ? AND json_extract(json, '$.version') = ?")
+        .run(json, agent, session, previous);
+    if (!result.changes) throw new Error("授权已在别处更新，请刷新后核对。");
   }
 
   // Event log (see eventlog.ts): rows are already redacted and clipped.
@@ -258,6 +382,22 @@ export class Store {
 
   putAssistantItem(id: string, ts: number, value: unknown): void {
     this.db.prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
+  }
+
+  /** Replace a set of transcript rows as one edit, including exact
+   * quotations. Never recreate a cleared or subsequently edited row. */
+  replaceAssistantItems(changes: { id: string; before: unknown; after: unknown }[]) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const write = this.db.prepare("UPDATE assistant_items SET json = ? WHERE id = ? AND json = ?");
+      for (const { id, before, after } of changes)
+        if (!write.run(JSON.stringify(after), id, JSON.stringify(before)).changes)
+          throw new Error("这句答复已变化，请重新核对。");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Newest `limit` items, oldest first. */
@@ -446,6 +586,12 @@ export class Store {
     this.db.close();
   }
 
+  mayPairViewer(id: string): boolean {
+    const issuer = this.getDevice(id);
+    return id === "admin" || issuer?.kind === "viewer" ||
+      (issuer?.kind === "host" && !this.getSetting<boolean>("viewerPaired"));
+  }
+
   createPairCode(opts: { kind?: DeviceKind; ttlSec?: number; createdBy?: string; digits?: number }): PairCodeRow {
     const now = Date.now();
     this.db.prepare("DELETE FROM pair_codes WHERE expires_at < ?").run(now);
@@ -483,6 +629,8 @@ export class Store {
       return "expired";
     }
     if (row.kind && row.kind !== kind) return "wrong_kind";
+    if (kind === "viewer" && row.created_by !== SETUP && (!row.created_by || !this.mayPairViewer(row.created_by)))
+      return "missing";
     this.db.prepare("DELETE FROM pair_codes WHERE code = ?").run(norm);
     return { code: row.code, kind: row.kind as DeviceKind | null, expiresAt: row.expires_at, createdBy: row.created_by };
   }
@@ -763,6 +911,11 @@ export class Store {
   }
 
   // Assistant long-term personal memory bank (server canonical storage).
+
+  memoryVersion(): string {
+    const rows = this.db.prepare("SELECT id, updated_at FROM assistant_memories ORDER BY id").all();
+    return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+  }
 
   private rowToMemory(r: {
     id: string;

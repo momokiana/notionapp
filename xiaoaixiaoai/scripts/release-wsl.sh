@@ -323,7 +323,14 @@ cmd_build() {
 
   local sum_files=()
   if [ "$do_apk" = "1" ]; then
-    build_apk "$src" "$dst" "$version" "$version_code" "$force_prebuild"
+    if [ -n "${XIAOAI_REFRESH_APK_SHA256:-}" ]; then
+      local apk="xiaoaixiaoai-$version-android-arm64.apk"
+      (cd "$src/dist" && printf '%s  %s\n' "$XIAOAI_REFRESH_APK_SHA256" "$apk" | sha256sum -c -)
+      aapt2 dump badging "$src/dist/$apk" | grep -F "versionCode='$version_code' versionName='$version'"
+      apksigner verify --print-certs "$src/dist/$apk"
+    else
+      build_apk "$src" "$dst" "$version" "$version_code" "$force_prebuild"
+    fi
     sum_files+=("xiaoaixiaoai-$version-android-arm64.apk")
   fi
 
@@ -332,8 +339,9 @@ cmd_build() {
     mkdir -p "$src/dist"
     (cd "$dst" && bash scripts/pack-release.sh "$src/dist")
     local tar_file="$src/dist/xiaoaixiaoai-$version.tar.gz"
-    if tar -tzf "$tar_file" | grep -qE '(^|/)\.env(\.|$)'; then
-      echo "ERROR: .env file leaked into $tar_file" >&2
+    tar -tzf "$tar_file" > "$RUN_TMP/contents"
+    if grep -qE '(^|/)(\.env(\.|$)|__pycache__/)|\.py[co]$' "$RUN_TMP/contents"; then
+      echo "ERROR: local state in $tar_file" >&2
       exit 1
     fi
     sum_files+=("xiaoaixiaoai-$version.tar.gz")
@@ -363,13 +371,18 @@ cmd_deploy_relay() {
   cp -f "$XIAOAI_RELAY_SSH_KEY_WSL" "$key_tmp"
   chmod 600 "$key_tmp"
 
-  local ssh_args=(-i "$key_tmp" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+  local ssh_args=(-i "$key_tmp" -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+  if [ -n "${XIAOAI_RELAY_SSH_CONFIG_WSL:-}" ]; then
+    ssh_args+=(-F "$XIAOAI_RELAY_SSH_CONFIG_WSL")
+  else
+    ssh_args+=(-o StrictHostKeyChecking=accept-new)
+  fi
   local ssh_cmd
   printf -v ssh_cmd '%q ' ssh "${ssh_args[@]}"
   local remote_stage="/root/rel-$version"
 
   echo "==> Checking rsync and seeding delta APK base on relay"
-  ssh "${ssh_args[@]}" -n "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
+  ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
     "$remote_stage" "$XIAOAI_RELAY_STORAGE_DIR" "$apk_name" "${XIAOAI_BUILD_APK:-1}" <<'ENDSEED'
 set -euo pipefail
 stage="$1"
@@ -400,9 +413,9 @@ ENDSEED
   echo "==> Uploading bundle and SHA256SUMS to relay"
   scp "${ssh_args[@]}" "${upload_files[@]}" "$XIAOAI_RELAY_SSH_TARGET:$remote_stage/"
 
-  echo "==> Verifying checksums, installing release, and restarting $XIAOAI_RELAY_SERVICE"
+  echo "==> Verifying checksums and installing release"
   ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
-    "$remote_stage" "$version" "$XIAOAI_RELAY_APP_DIR" "$XIAOAI_RELAY_STORAGE_DIR" "$XIAOAI_RELAY_SERVICE" "$XIAOAI_RELAY_HEALTH_URL" "${XIAOAI_BUILD_APK:-1}" "${XIAOAI_BUILD_TARBALL:-1}" <<'ENDDEPLOY'
+    "$remote_stage" "$version" "$XIAOAI_RELAY_APP_DIR" "$XIAOAI_RELAY_STORAGE_DIR" "$XIAOAI_RELAY_SERVICE" "$XIAOAI_RELAY_HEALTH_URL" "${XIAOAI_BUILD_APK:-1}" "${XIAOAI_BUILD_TARBALL:-1}" "${XIAOAI_REFRESH_APK_SHA256:-off}" <<'ENDDEPLOY'
 set -euo pipefail
 stage="$1"
 version="$2"
@@ -412,12 +425,41 @@ service_name="$5"
 health_url="$6"
 want_apk="$7"
 want_tar="$8"
+refresh="$9"
+tar_name="xiaoaixiaoai-$version.tar.gz"
 
 cd "$stage"
 sha256sum -c SHA256SUMS
 
-if [ "$want_tar" = "1" ]; then
-  tar_name="xiaoaixiaoai-$version.tar.gz"
+current_link=""
+previous=""
+switch_release() {
+  local tmp
+  tmp=$(mktemp -d "$(dirname "$current_link")/.switch.XXXXXXXX")
+  ln -s "$1" "$tmp/current"
+  mv -Tf "$tmp/current" "$current_link"
+  rmdir "$tmp"
+}
+
+if [ "$refresh" != "off" ]; then
+  # Only replace the public archive of this running version. Keep the current APK.
+  apk_name="xiaoaixiaoai-$version-android-arm64.apk"
+  curl -fsS --max-time 5 "$health_url" | grep -Fq "\"version\":\"$version\""
+  (cd "$storage_dir" && printf '%s  %s\n' "$refresh" "$apk_name" | sha256sum -c -)
+  grep -Fxq "$refresh  $apk_name" "$storage_dir/SHA256SUMS"
+  grep -Fxq "$refresh  $apk_name" SHA256SUMS
+  tar_tmp=$(mktemp "$storage_dir/.bundle.XXXXXX")
+  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "$tar_name" "$tar_tmp"
+  mv -f "$tar_tmp" "$storage_dir/$tar_name"
+elif [ "$want_tar" = "1" ]; then
+  working=$(systemctl show "$service_name" -p WorkingDirectory --value)
+  if [ -L "$working" ] && [ "$working" = "$(dirname "$app_dir")/current" ]; then
+    current_link="$working"
+    previous=$(readlink "$current_link")
+    active=$(readlink -f "$current_link")
+    [ "$(dirname "$active")" = "$(realpath "$app_dir")" ] || { echo "Unexpected release location" >&2; exit 1; }
+    [ "$active" != "$(realpath -m "$app_dir/$version")" ] || { echo "Refusing to replace the running release" >&2; exit 1; }
+  fi
   rm -rf "$app_dir/$version.tmp" "$app_dir/$version"
   mkdir -p "$app_dir/$version.tmp"
   tar -xzf "$tar_name" --strip-components=1 -C "$app_dir/$version.tmp"
@@ -426,26 +468,52 @@ if [ "$want_tar" = "1" ]; then
   install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "$tar_name" "$storage_dir/"
 fi
 
-if [ "$want_apk" = "1" ]; then
-  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "xiaoaixiaoai-$version-android-arm64.apk" "$storage_dir/"
+if [ "$want_apk" = "1" ] && [ "$refresh" = "off" ]; then
+  apk_name="xiaoaixiaoai-$version-android-arm64.apk"
+  apk_tmp=$(mktemp "$storage_dir/.apk.XXXXXX")
+  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 "$apk_name" "$apk_tmp"
+  mv -f "$apk_tmp" "$storage_dir/$apk_name"
+  if [ "$want_tar" != "1" ] && [ -f "$storage_dir/$tar_name" ]; then
+    (cd "$storage_dir" && sha256sum "$tar_name") >> SHA256SUMS
+  fi
 fi
 
-install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 SHA256SUMS "$storage_dir/"
-(cd "$storage_dir" && sha256sum -c SHA256SUMS)
-
-unit_file="/etc/systemd/system/$service_name"
-if [ "$want_tar" = "1" ] && [ -f "$unit_file" ]; then
-  sed -i "s|WorkingDirectory=$app_dir/.*|WorkingDirectory=$app_dir/$version|" "$unit_file"
-  grep -q "WorkingDirectory=$app_dir/$version" "$unit_file"
-  systemctl daemon-reload
+(cd "$storage_dir" && sha256sum -c "$stage/SHA256SUMS")
+# Android clients discover the current APK through this public manifest.
+if [ "$want_apk" = "1" ] || [ ! -f "$storage_dir/SHA256SUMS" ]; then
+  sums_tmp=$(mktemp "$storage_dir/.SHA256SUMS.XXXXXX")
+  install -o xiaoaixiaoai -g xiaoaixiaoai -m 600 SHA256SUMS "$sums_tmp"
+  mv -f "$sums_tmp" "$storage_dir/SHA256SUMS"
 fi
-systemctl restart "$service_name"
+
+if [ "$want_tar" = "1" ] && [ "$refresh" = "off" ]; then
+  unit_file="/etc/systemd/system/$service_name"
+  if [ -n "$current_link" ]; then
+    [ "$(readlink "$current_link")" = "$previous" ]
+    systemctl daemon-reload
+    switch_release "$app_dir/$version"
+    rollback_release() {
+      if [ "$(readlink "$current_link")" = "$app_dir/$version" ]; then
+        switch_release "$previous"
+        systemctl restart "$service_name"
+      fi
+    }
+    trap rollback_release EXIT
+  elif [ -f "$unit_file" ]; then
+    sed -i "s|WorkingDirectory=$app_dir/.*|WorkingDirectory=$app_dir/$version|" "$unit_file"
+    grep -q "WorkingDirectory=$app_dir/$version" "$unit_file"
+    systemctl daemon-reload
+  fi
+  systemctl restart "$service_name"
+fi
 
 ok=0
 for _ in $(seq 1 20); do
-  if body=$(curl -fsS "$health_url" 2>/dev/null) && echo "$body" | grep -q "\"version\":\"$version\""; then
-    echo "SYSTEMD=$(systemctl is-active "$service_name")"
+  if state=$(systemctl is-active "$service_name") && body=$(curl -fsS --max-time 5 "$health_url" 2>/dev/null) &&
+    { [ "$want_tar" != "1" ] || grep -Fq "\"version\":\"$version\"" <<< "$body"; }; then
+    echo "SYSTEMD=$state"
     echo "HEALTH=$body"
+    trap - EXIT
     ok=1
     break
   fi
@@ -453,7 +521,7 @@ for _ in $(seq 1 20); do
 done
 
 rm -rf "$stage"
-[ "$ok" -eq 1 ] || { echo "relay health check did not report version $version" >&2; exit 1; }
+[ "$ok" -eq 1 ] || { echo "relay health check failed for release $version" >&2; exit 1; }
 base_url="${health_url%/v1/health}"
 curl -fsS "$base_url/v1/releases/SHA256SUMS"
 ENDDEPLOY

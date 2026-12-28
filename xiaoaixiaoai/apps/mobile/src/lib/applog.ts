@@ -20,6 +20,13 @@ let started = false;
 let uploading = false;
 /** An older relay without /v1/logs: stop trying until the app restarts. */
 let unsupported = false;
+let generation = 0;
+useSettings.subscribe((current, previous) => {
+  if (current.server === previous.server && current.deviceId === previous.deviceId) return;
+  ring.length = 0;
+  unsupported = false;
+  generation++;
+});
 
 function clip(s: string, n: number): string {
   const c = Array.from(s);
@@ -50,16 +57,18 @@ export function applog(level: LogLevel, kind: string, msg: string, data?: Record
 /** Sends what the ring holds now; lines that could not go out wait for the next try. */
 export async function uploadAppLog(): Promise<void> {
   if (uploading || unsupported || !ring.length) return;
-  const server = useSettings.getState().server;
+  const { server, deviceId } = useSettings.getState();
   if (!server || isMockServer(server)) {
     // The demo has no relay to keep it: the newest lines are enough.
     if (ring.length > MAX / 2) ring.splice(0, ring.length - MAX / 2);
     return;
   }
   uploading = true;
+  const owner = generation;
   const batch = ring.splice(0, BATCH);
   try {
-    const token = await loadToken();
+    const token = await loadToken(server, deviceId);
+    if (owner !== generation) return;
     if (!token) {
       ring.unshift(...batch);
       return;
@@ -73,6 +82,7 @@ export async function uploadAppLog(): Promise<void> {
         headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ entries: batch }),
       });
+      if (owner !== generation) return;
       if (res.status === 404) unsupported = true;
       // 5xx and network trouble: try again later. 4xx: the relay will not take these lines.
       else if (res.status >= 500) ring.unshift(...batch);
@@ -80,6 +90,7 @@ export async function uploadAppLog(): Promise<void> {
       clearTimeout(timer);
     }
   } catch {
+    if (owner !== generation) return;
     ring.unshift(...batch);
     if (ring.length > MAX) ring.splice(MAX);
   } finally {

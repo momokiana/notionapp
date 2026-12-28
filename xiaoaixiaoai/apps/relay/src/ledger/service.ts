@@ -53,6 +53,23 @@ export class LedgerService {
     return this.store.getLedgerConfig().enabled;
   }
 
+  /** A new activation cannot inherit an earlier model call or notification.
+   * Persist the identity so phone replay also respects changes across restarts. */
+  activation(): string | undefined {
+    if (!this.isEnabled()) return undefined;
+    return this.store.getSetting<string>("ledger_activation") ?? "initial";
+  }
+
+  captureVersion(expected: string | LedgerTransaction): string | undefined {
+    const activation = this.activation();
+    if (!activation) return;
+    const tx = this.store.getLedgerTransaction(typeof expected === "string" ? expected : expected.id);
+    if (tx?.source !== "wechat_notify") return;
+    if (typeof expected !== "string" && (tx.direction !== expected.direction || tx.amountCents !== expected.amountCents ||
+        tx.title !== expected.title || tx.note !== expected.note || tx.fixedId !== expected.fixedId)) return;
+    return activation;
+  }
+
   state(ts = this.now()): LedgerState {
     const config = this.store.getLedgerConfig();
     const fixedExpenses = this.store.listLedgerFixed();
@@ -88,6 +105,7 @@ export class LedgerService {
     if (patch.savingsGoalCents !== undefined) {
       next.savingsGoalCents = validCents(patch.savingsGoalCents, true);
     }
+    if (cur.enabled !== next.enabled) this.store.putSetting("ledger_activation", randomUUID());
     this.store.putLedgerConfig(next);
     this.onChanged();
     return this.state(t);
@@ -215,6 +233,7 @@ export class LedgerService {
   }
 
   clearData(): LedgerState {
+    this.store.putSetting("ledger_activation", randomUUID());
     this.store.clearLedgerData();
     this.onChanged();
     return this.state();

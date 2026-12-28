@@ -1,3 +1,4 @@
+import { exchange } from "./response";
 /**
  * Optional WeChat bill & monthly savings-budget planning store and REST client.
  * Stays inactive (disabled on native & hidden in UI) unless explicitly enabled in /plugins.
@@ -74,14 +75,42 @@ export const useLedger = create<LedgerStore>()(() => ({
   error: null,
 }));
 
-function applyState(state: LedgerState): void {
-  useLedger.setState({ loaded: true, state, error: null });
+let account = 0;
+let readVersion = 0;
+useSettings.subscribe((next, prev) => {
+  if (next.server === prev.server && next.deviceId === prev.deviceId) return;
+  account++;
+  readVersion++;
+  useLedger.setState({ loaded: false, state: emptyState(), error: null });
+});
+
+/** Call again after configuring native notifications. Either the HTTP read
+ * or the local registration can finish first on a cold phone. */
+export function syncCurrentLedger(server: string, token: string) {
+  const s = useLedger.getState();
+  if (!s.loaded || s.error || server !== useSettings.getState().server || isMockServer(server)) return;
   try {
-    XiaoaiNative?.setLedgerPluginEnabled?.(state.config.enabled);
-    XiaoaiNative?.syncLedgerCache?.(JSON.stringify(state));
+    if (XiaoaiNative?.syncPairedLedger) {
+      XiaoaiNative.syncPairedLedger(server, token, s.state.config.enabled, JSON.stringify(s.state));
+    } else {
+      XiaoaiNative?.setLedgerPluginEnabled?.(s.state.config.enabled);
+      XiaoaiNative?.syncLedgerCache?.(JSON.stringify(s.state));
+    }
   } catch {
-    /* older native APKs ignore optional plugin bridge */
+    /* Older native builds have no ledger bridge. */
   }
+}
+function applyState(state: LedgerState): void {
+  readVersion++;
+  useLedger.setState({ loaded: true, state, error: null });
+  const { server } = useSettings.getState();
+  if (!server || isMockServer(server)) return;
+  const scope = account;
+  void loadToken(server, useSettings.getState().deviceId)
+    .then((token) => {
+      if (token && scope === account && state === useLedger.getState().state) syncCurrentLedger(server, token);
+    })
+    .catch(() => {});
 }
 
 export function refreshNotifAccess(): void {
@@ -96,23 +125,15 @@ XiaoaiNative?.addListener("onLedgerUpdated", () => {
 async function ledgerApi<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const server = useSettings.getState().server;
   if (!server) throw new Error("还没连上服务器");
-  const token = await loadToken();
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 12_000);
-  let res: Response;
-  try {
-    res = await fetch(`${server}${path}`, {
-      method: init.method ?? (init.body ? "POST" : "GET"),
-      signal: abort.signal,
-      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-    });
-  } catch {
-    throw new Error("连不上服务器，稍后再试");
-  } finally {
-    clearTimeout(timer);
-  }
-  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } } & T;
+  const scope = account;
+  const token = await loadToken(server, useSettings.getState().deviceId);
+  if (scope !== account) throw new Error("配对已切换，请重新打开。");
+  const { res, body } = await exchange<{ error?: { message?: string } } & T>(server, path, {
+    method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+  });
+  if (scope !== account) throw new Error("配对已切换，请重新打开。");
   if (!res.ok) throw new Error(body.error?.message ?? `请求失败（${res.status}）`);
   return body;
 }
@@ -125,12 +146,12 @@ export async function loadLedger(): Promise<void> {
     applyState(buildMockState());
     return;
   }
+  const version = ++readVersion;
   try {
     const s = await ledgerApi<LedgerState>("/v1/ledger");
-    applyState(s);
-    if (s.config.enabled) XiaoaiNative?.flushPendingLedger?.();
+    if (version === readVersion) applyState(s);
   } catch (e) {
-    useLedger.setState({ loaded: true, error: (e as Error).message });
+    if (version === readVersion) useLedger.setState({ loaded: true, error: (e as Error).message });
   }
 }
 

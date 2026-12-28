@@ -1,6 +1,6 @@
 # 小爱小爱 DSH connector (opt-in)
 
-This is an in-process Node ESM Cordis plugin for **DeepSeek Harness 0.2.1-rc.3**. It is intended for DSH and `hostd` running under the same OS user on Linux/WSL. It does not access the Web GUI, acquire credentials, or provide an agent runtime. Do not enable it on other DSH releases without revalidating the controller's live admission path.
+This is an in-process Node ESM Cordis plugin for **DeepSeek Harness 0.2.1-rc.3 and 0.3.0-rc.2**. It is intended for DSH and `hostd` running under the same OS user on Linux/WSL. It does not access the Web GUI, acquire credentials, or provide an agent runtime. Do not enable it on other DSH releases without revalidating the controller's live admission path.
 
 ## Activation by the computer owner
 
@@ -30,6 +30,14 @@ The alternative `workspaceIds` is a nonempty ordered list of up to 20 unique IDs
 The plugin waits for Cordis to supply `workspaceRegistry`, `sessionController`, and `agents`. It will not remove an existing path, even a stale socket. After an abnormal exit, confirm the old host has stopped before removing its stale socket or choosing a new unused path. Do not rename or replace the path or its directory while mounted.
 
 4. Set `dsh.socketPath` to this absolute path in the private `xiaoaixiaoai run --runtime-config <private-config.json>` file that names the approved phone with `viewerId`. To verify the plugin locally without sending anything, use `curl --unix-socket <socket-path> -H 'Content-Type: application/json' --data '{"view":"projects"}' http://localhost/v2/browse`. Do this locally; don't paste the actual catalog into shared logs. To revoke access, remove or disable the plugin row on the selected host, or remove the relevant allowlist pair and reload its config. Disable the hostd connector too if it is no longer needed.
+
+## Original-session delivery
+
+The [phone setup](../../../../docs/ames-2.md#dsh-web-原窗口) adds `dsh.verifiedSessions` to hostd. Each pair must match the exact workspace and loaded root in the existing profile. Sharing the directory or enabling profile writes alone does not enable original-session forwarding.
+
+- `POST /v6/submit` requires `{projectId, sessionId, requestId, text, after}`. The last field identifies the last complete assistant message. The plugin rechecks the live root, its children and inbox, permissions, pending questions and the original anchor. It calls the native text queue once and reports `queued`.
+- `POST /v6/receipt` uses the same body. It only checks the original log for a single matching native request and exact user text after the anchor. It never resumes a session or submits a prompt. A completed turn and its final assistant text are read separately through `/v4/detail`.
+- The 0.3 registry uses `list()` and session origin. The older registry uses `roots()`. Both require the exact active session object. Only 0.3 Web has been exercised with a dedicated session, an isolated local reply provider and the real renderer.
 
 ## Local interface and limits
 

@@ -23,7 +23,8 @@ mkdir -p "$stage"
 copy() {
   mkdir -p "$stage/$1"
   (cd "$root/$1" && COPYFILE_DISABLE=1 tar -cf - --exclude=node_modules --exclude=test --exclude=data \
-    --exclude='*.db' --exclude='*.db-*' --exclude='.env' --exclude='.DS_Store' .) | (cd "$stage/$1" && tar -xf -)
+    --exclude='*.db' --exclude='*.db-*' --exclude='.env' --exclude='.env.*' --exclude='.DS_Store' \
+    --exclude='__pycache__' --exclude='*.py[co]' .) | (cd "$stage/$1" && tar -xf -)
 }
 
 for f in package.json pnpm-lock.yaml pnpm-workspace.yaml LICENSE NOTICE.md README.md MODIFICATIONS.md; do

@@ -21,16 +21,16 @@ export interface QueueEvent {
 export type SendResult = { ok: true } | { ok: false; message: string };
 
 /** The conversation's copy may carry the computer's clock: allow it to read a little earlier. */
-const ECHO_SLACK_MS = 30_000;
+const ECHO_SLACK_MS = 0;
 /**
  * How long a message not seen in the conversation stays on screen. Sent (typed in) but never shown there,
  * as with another session or a program without one: a few minutes, counted from when the computer took it.
  */
-const TTL: Record<SendState, number> = { sending: Infinity, sent: 3 * 60_000, queued: 2 * 3_600_000, failed: 30 * 60_000 };
+const TTL: Record<SendState, number> = { unknown: Infinity, sending: Infinity, sent: 3 * 60_000, queued: 2 * 3_600_000, failed: 30 * 60_000 };
 /** How long a message keeps its bubble's identity (key, thumbnails) once the conversation shows it. */
 const ECHO_KEEP_MS = 15 * 60_000;
 /** The computer counts text held during a turn (`Agent.queued`) once its agent list goes out. */
-const WAIT_GRACE_MS = 10_000;
+
 /** Longest the "it is answering" dots show for an agent that has not started working. */
 const AWAIT_MS = 60_000;
 
@@ -40,6 +40,7 @@ const keep = new Map<string, Attachment[]>();
 const lines = new Map<string, Promise<unknown>>();
 /** Queue events that arrived before the send's own answer, by queue id. */
 const early = new Map<string, QueueEvent>();
+const final = (e?: QueueEvent) => e?.status === "failed" || e?.status === "sent";
 
 const patch = (agentKey: string, id: string, p: Partial<Omit<PendingSend, "id">>) => usePending.getState().update(agentKey, id, p);
 const find = (agentKey: string, id: string) => usePending.getState().byAgent[agentKey]?.find((x) => x.id === id);
@@ -76,22 +77,23 @@ function deliver(agent: Agent, id: string, text: string): Promise<SendResult> {
       const { accepted } = await sendWithPictures(agent, text, keep.get(id) ?? []);
       keep.delete(id);
       const waiting = !!accepted.waiting;
-      const behind = (accepted.position ?? 0) > 0;
       // Older computers send no queue events: accepted is as far as the phone can follow.
-      patch(agent.key, id, { queueId: accepted.queueId, waiting, sentAt: Date.now(), state: waiting || behind ? "queued" : accepted.queueId ? "sending" : "sent" });
-      const ev = accepted.queueId ? early.get(accepted.queueId) : undefined;
+      patch(agent.key, id, { queueId: accepted.queueId, waiting, sentAt: Date.now(), state: accepted.queueId ? "queued" : "unknown" });
+      const token = JSON.stringify([agent.key,accepted.queueId]);
+      const ev = accepted.queueId ? early.get(token) : undefined;
       if (ev) {
-        early.delete(ev.queueId);
+        early.delete(token);
         onQueueEvent(agent.key, ev);
       }
-      // Never leave "sending" up when the computer's "sent" was missed.
       setTimeout(() => {
-        if (find(agent.key, id)?.state === "sending") patch(agent.key, id, { state: "sent" });
-      }, 8000);
+        const current = find(agent.key,id);
+        if (current && !current.echo && (current.state === "sending" || current.state === "queued")) patch(agent.key,id,{state:"unknown"});
+      }, 30000);
       return { ok: true };
     } catch (e) {
       const message = (e as Error).message || "没发出去";
-      patch(agent.key, id, { state: "failed", error: message });
+      const denied = ["bad_request","forbidden","unsupported","not_found"].includes((e as {code:string}).code);
+      patch(agent.key, id, { state: denied ? "failed" : "unknown", error: message });
       return { ok: false, message };
     }
   });
@@ -101,18 +103,23 @@ function deliver(agent: Agent, id: string, text: string): Promise<SendResult> {
 
 /** Follows the computer's send queue for messages from this phone. */
 export function onQueueEvent(agentKey: string, ev: QueueEvent) {
+  if (!ev.queueId) return;
+  const token = JSON.stringify([agentKey,ev.queueId]);
   const x = usePending.getState().byAgent[agentKey]?.find((m) => m.queueId === ev.queueId);
+  if (x?.echo || x?.state === "sent" || x?.state === "failed") return;
   if (!x) {
     // It can beat the send's own answer; keep the latest a moment for that answer.
-    early.set(ev.queueId, ev);
+    if (final(early.get(token))) return;
+    early.set(token, ev);
     setTimeout(() => {
-      if (early.get(ev.queueId) === ev) early.delete(ev.queueId);
+      if (early.get(token) === ev) early.delete(token);
     }, 15_000);
     return;
   }
+  if (x.state === "unknown" && !final(ev)) return;
   if (ev.status === "queued" && (ev.position ?? 0) > 0) patch(agentKey, x.id, { state: "queued" });
-  else if (ev.status === "sending" && !x.waiting && x.state !== "sent") patch(agentKey, x.id, { state: "sending" });
-  else if (ev.status === "sent") patch(agentKey, x.id, { state: x.waiting ? "queued" : "sent", sentAt: Date.now() });
+  else if (ev.status === "sending" && !x.waiting) patch(agentKey, x.id, { state: "sending" });
+  else if (ev.status === "sent") patch(agentKey, x.id, { state: "sent", sentAt: Date.now() });
   else if (ev.status === "failed") patch(agentKey, x.id, { state: "failed", error: ev.message || "电脑那边没打进去" });
 }
 
@@ -159,7 +166,7 @@ export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agen
   }
   const users = rows.map((r, i) => ({ r, i })).filter(({ r }) => r.type === "user");
   // Messages that went through claim first: a failed one only matches when it got in after all.
-  const open = sends.filter((x) => !x.echo).sort((a, b) => Number(a.state === "failed") - Number(b.state === "failed") || a.ts - b.ts);
+  const open = sends.filter((x) => !x.echo && x.state === "sent").sort((a, b) => Number(a.state === "failed") - Number(b.state === "failed") || a.ts - b.ts);
   for (const x of open) {
     const hit = users.find(({ r, i }) => !claimed.has(i) && (r.ts ?? 0) >= x.ts - ECHO_SLACK_MS && sameMessage(r.text ?? "", x.text));
     if (!hit) continue;
@@ -173,12 +180,6 @@ export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agen
   for (const x of sends) {
     if (x.echo || echoAt.has(x.id)) {
       if (now - x.ts > ECHO_KEEP_MS) drop.push(x.id);
-      continue;
-    }
-    // Held during a turn until the computer stops counting it: taken (or the turn was cut short).
-    if (x.state === "queued" && x.waiting && !agent.queued && now - (x.sentAt ?? x.ts) > WAIT_GRACE_MS) {
-      patches.push({ id: x.id, patch: { state: "sent", sentAt: now } });
-      shown.push({ ...x, state: "sent", sentAt: now });
       continue;
     }
     const since = x.state === "sent" ? (x.sentAt ?? x.ts) : x.ts;

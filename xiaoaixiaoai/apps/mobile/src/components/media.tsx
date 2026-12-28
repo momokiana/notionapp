@@ -26,19 +26,21 @@ export function ArtworkGallery({
 }) {
   const p = usePalette();
   const server = useSettings((s) => s.server);
-  const [token, setToken] = useState<string | null>(null);
+  const deviceId = useSettings((s) => s.deviceId);
+  const [credential, setCredential] = useState<{ server: string | null; deviceId: string | null; token: string | null }>();
+  const token = credential?.server === server && credential?.deviceId === deviceId ? credential?.token ?? null : null;
   const [active, setActive] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    void loadToken().then((t) => {
-      if (alive) setToken(t);
+    void loadToken(server, deviceId).then((token) => {
+      if (alive) setCredential({ server, deviceId, token });
     });
     return () => {
       alive = false;
     };
-  }, [server]);
+  }, [server, deviceId]);
 
   if (!images.length || !server) return null;
 

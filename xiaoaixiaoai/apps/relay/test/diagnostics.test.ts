@@ -94,7 +94,7 @@ test("diagnostics endpoints enforce auth boundaries, probe models, capture tri-t
   assert.equal((await req("/v1/admin/agents", host.token)).status, 401);
   assert.equal((await req("/v1/admin/probe", phone.token, { method: "POST", body: {} })).status, 401);
 
-  // Connect fake host WS and publish an agent transitioning working -> done quickly (triggers debug wake ignore log).
+  // Connect fake host WS and publish an agent transitioning working -> done quickly (not a grant to wake the model).
   const ws = new WebSocket(`${base.replace("http", "ws")}/v1/ws?token=${encodeURIComponent(host.token)}`);
   await new Promise<void>((resolve, reject) => {
     ws.once("open", () => resolve());
@@ -164,7 +164,7 @@ test("diagnostics endpoints enforce auth boundaries, probe models, capture tri-t
   assert.match(md.headers.get("content-type") ?? "", /^text\/markdown/);
   assert.match(md.text, /# 小爱小爱 Tri-Tier Diagnostics Bundle/);
   assert.match(md.text, /## Agents \(1\)/);
-  assert.match(md.text, /ignored stop \(runtime_short\)/);
+  assert.doesNotMatch(md.text, /\[relay\] wake/);
   assert.match(md.text, /status working -> done/);
   assert.match(md.text, /notify reconnect retry/);
   assert.doesNotMatch(md.text, /secret-leak-1234567890/);
@@ -172,7 +172,7 @@ test("diagnostics endpoints enforce auth boundaries, probe models, capture tri-t
   // Paired host can pull JSON bundle with source counts across relay + host + viewer.
   const jb = await req(`/v1/diagnostics?agent=${encodeURIComponent(agentKeyStr)}&since=1h`, host.token);
   assert.equal(jb.status, 200);
-  assert.ok(jb.json.summary.bySource.relay >= 1);
+  assert.equal(jb.json.summary.bySource.relay,0);
   assert.ok(jb.json.summary.bySource.host >= 1);
   assert.ok(jb.json.summary.bySource.viewer >= 1);
 
@@ -272,15 +272,15 @@ test("runtime model/provider overrides persist across restarts, mask keys, fetch
     assert.equal(afterRestart.modified, true);
     assert.equal(afterRestart.order[0].model, "alpha-pro");
 
-    // Removing the sole provider in custom order safely reverts to server default targets instead of stranding order=[].
+    // Deleting the active provider cannot switch the recipient of private prompts.
     await fetch(`${u2}/v1/admin/models/order`, {
       method: "POST",
       headers: hdr,
       body: JSON.stringify({ order: [{ provider: "alpha", model: "alpha-pro" }] }),
     });
-    const afterDel = await (await fetch(`${u2}/v1/admin/models/provider/alpha`, { method: "DELETE", headers: hdr })).json() as any;
-    assert.equal(afterDel.order[0].model, "deepseek-flash");
-    assert.equal(r2.assistant.state().model, "deepseek-flash");
+    const afterDel = await fetch(`${u2}/v1/admin/models/provider/alpha`, { method: "DELETE", headers: hdr });
+    assert.equal(afterDel.status, 400);
+    assert.equal(r2.assistant.state().model, "alpha-pro");
 
     // Reset back to server defaults.
     const reset = await (await fetch(`${u2}/v1/admin/models/reset`, { method: "POST", headers: hdr, body: "{}" })).json() as any;

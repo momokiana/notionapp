@@ -5,6 +5,7 @@
 - [小爱小爱外观](../apps/mobile/docs/starlight-theme.md) — 星海蓝粉、图标和手写字体。
 - [部署与配对](deploy/README.md) · [新装模板](../deploy/) · [模型与语音配置](config.md)。
 - [项目会话（DSH / Codex）](runtime-sessions.md) — 授权、同会话发送、验证边界。
+- [爱弥斯使用说明](ames-2.md) · [职责和验证入口](ames-boundaries.md)
 - [版权与许可](../NOTICE.md)。
 
 ## Contract ownership

@@ -7,22 +7,17 @@ import type { Context, Message, Provider, Tool, ToolCall } from "@earendil-works
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import type { ContentBlock, GptLoginTarget, LlmConfig, LlmRequest, LlmResult, Msg } from "./llm.ts";
 import { GptLoginCredentials } from "./gpt-login-credentials.ts";
+import { isDeepStrictEqual } from "node:util";
+import { isAstraModel, parseArguments, record, valid, validateResponse } from "./model-protocol.ts";
 
 export class GptLoginError extends Error {
-  readonly retryable: boolean;
-  readonly visible: boolean;
-  constructor(code: string, retryable = false, visible = false) {
-    super(`gpt-login: ${code}`);
-    this.retryable = retryable;
-    this.visible = visible;
-  }
+  constructor(code: string) { super(`gpt-login: ${code}`); }
 }
 interface Dependencies {
   /** Test-only injection: real Models still owns auth resolution and refresh. No config/env hook. */
   provider?: () => Provider;
   fetch?: typeof globalThis.fetch;
 }
-const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const zeroUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
@@ -53,7 +48,7 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
         for (const block of blocks) {
           if (block.type === "text") content.push({ type: "text", text: block.text });
           else if (block.type === "tool_use") {
-            if (!block.id || !block.name || calls.has(block.id) || !object(block.input)) throw new GptLoginError("invalid context");
+            if (!block.id || !block.name || calls.has(block.id) || !record(block.input)) throw new GptLoginError("invalid context");
             calls.set(block.id, block.name);
             content.push({ type: "toolCall", id: block.id, name: block.name, arguments: block.input as ToolCall["arguments"] });
           } else throw new GptLoginError("invalid context");
@@ -89,6 +84,7 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
   }
   return async (target: GptLoginTarget, cfg: Pick<LlmConfig, "firstByteMs" | "totalMs">, req: LlmRequest): Promise<LlmResult> => {
     if (req.signal?.aborted) throw new GptLoginError("cancelled");
+    if (!isAstraModel(target.model) || target.provider !== "gpt-login") throw new GptLoginError("unknown model");
     const controller = new AbortController();
     const cancel = () => controller.abort();
     req.signal?.addEventListener("abort", cancel, { once: true });
@@ -97,7 +93,7 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
     const timeout = () => { timedOut = true; controller.abort(); };
     const total = setTimeout(timeout, cfg.totalMs ?? 120_000);
     let first: ReturnType<typeof setTimeout> | undefined;
-    let armed = false, progressed = false, visible = false;
+    let armed = false, progressed = false;
     let store: GptLoginCredentials | undefined;
     const progress = () => { progressed = true; clearTimeout(first); };
     try {
@@ -107,10 +103,31 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
         authContext: { env: async () => undefined, fileExists: async () => false } });
       models.setProvider(deps.provider?.() ?? openaiProvider());
       const model = models.getModel("openai", target.model);
-      if (!model || model.api !== "openai-responses") throw new GptLoginError("unknown model");
+      if (!model || model.api !== "openai-responses" || model.id !== target.model) throw new GptLoginError("unknown model");
+      // Pi stamps AssistantMessage.model with the *requested* ID. Check the provider's
+      // own terminal response and correlate its calls with the SDK projection.
+      let wireCalls: ContentBlock[] | undefined;
       const events = models.streamSimple(model, input, {
         signal: controller.signal, transport: "sse", maxRetries: 0, timeoutMs: cfg.totalMs ?? 120_000,
-        maxTokens: req.maxTokens, reasoning: target.reasoning, fetch: deps.fetch,
+        maxTokens: req.maxTokens, reasoning: target.reasoning,
+        fetch: (url, init) => (deps.fetch ?? fetch)(url, { ...init, redirect: "error" }),
+        onProviderStreamEvent: (event) => {
+          valid(record(event));
+          if (record(event.response) && event.response.model !== undefined) valid(event.response.model === model.id);
+          if (event.type !== "response.completed") return;
+          const response = event.response;
+          valid(!wireCalls && record(response) && response.status === "completed" && response.model === model.id && Array.isArray(response.output));
+          wireCalls = [];
+          const ids = new Set<string>();
+          for (const item of response.output as unknown[]) {
+            valid(record(item));
+            if (item.type !== "function_call") continue;
+            valid(typeof item.id === "string" && !!item.id.trim() && typeof item.name === "string"
+              && typeof item.call_id === "string" && !!item.call_id.trim() && !ids.has(item.call_id));
+            ids.add(item.call_id);
+            wireCalls.push({ type: "tool_use", id: `${item.call_id}|${item.id}`, name: item.name, input: parseArguments(item.arguments) });
+          }
+        },
         // Public post-auth boundary. Do not inspect, print or change auth headers.
         transformHeaders: (headers) => {
           controller.signal.throwIfAborted();
@@ -126,45 +143,43 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
         if (next.done) break;
         const event: AssistantMessageEvent = next.value;
         if (event.type === "text_delta") {
-          if (event.delta) { progress(); visible = true; req.onText?.(event.delta); }
+          if (event.delta) { progress(); req.onText?.(event.delta); }
         } else if (event.type === "thinking_delta" || event.type === "toolcall_start" || event.type === "toolcall_delta") {
           progress();
         } else if (event.type === "thinking_start") {
           const block = event.partial.content[event.contentIndex];
           if (block?.type === "thinking" && block.thinkingSignature) progress();
         } else if (event.type === "error") {
-          throw new GptLoginError(store.failure ? "authentication failed" : armed ? "model failed" : "authentication failed", armed && !store.failure, visible);
+          throw new GptLoginError(store.failure || !armed ? "authentication failed" : "model failed");
         } else if (event.type === "done") {
-          if (done || event.reason !== event.message.stopReason) throw new GptLoginError("invalid terminal result", false, visible);
+          if (done || event.reason !== event.message.stopReason) throw new GptLoginError("invalid terminal result");
           done = event.message;
           break;
         }
       }
       controller.signal.throwIfAborted();
-      if (!done || !["stop", "toolUse"].includes(done.stopReason) || done.api !== "openai-responses" || done.provider !== "openai" || done.model !== model.id)
-        throw new GptLoginError("incomplete result", false, visible);
+      if (!done || !["stop", "toolUse"].includes(done.stopReason) || done.api !== "openai-responses" || done.provider !== "openai"
+        || done.model !== model.id || (!deps.provider && !wireCalls)) throw new GptLoginError("incomplete result");
       const content: ContentBlock[] = [];
-      const ids = new Set<string>();
-      let hasText = false;
       for (const block of done.content) {
         if (block.type === "text") {
-          if (block.text) { content.push({ type: "text", text: block.text }); hasText ||= !!block.text.trim(); }
+          if (block.text) content.push({ type: "text", text: block.text });
         } else if (block.type === "toolCall") {
-          if (block.argumentsError !== undefined || !block.id || ids.has(block.id) || !object(block.arguments) || !req.tools.some((t) => t.name === block.name))
-            throw new GptLoginError("invalid tool call", false, visible);
-          ids.add(block.id);
+          if (block.argumentsError !== undefined) throw new GptLoginError("invalid tool call");
           content.push({ type: "tool_use", id: block.id, name: block.name, input: structuredClone(block.arguments) });
         }
       }
-      if ((!hasText && !ids.size) || (done.stopReason === "toolUse") !== !!ids.size) throw new GptLoginError("empty or invalid result", false, visible);
+      const stopReason = done.stopReason === "toolUse" ? "tool_use" : "end_turn";
+      validateResponse(req, content, stopReason);
+      if (wireCalls) valid(isDeepStrictEqual(wireCalls, content.filter(b => b.type === "tool_use")));
       native.set(content, { message: structuredClone(done), snapshot: JSON.stringify(content) });
-      return { content, stopReason: ids.size ? "tool_use" : "end_turn", model: done.model };
+      return { content, stopReason, model: done.model };
     } catch (error) {
       controller.abort();
-      if (req.signal?.aborted) throw new GptLoginError("cancelled", false, visible);
-      if (timedOut) throw new GptLoginError("timeout", armed && !store?.failure, visible);
+      if (req.signal?.aborted) throw new GptLoginError("cancelled");
+      if (timedOut) throw new GptLoginError("timeout");
       if (error instanceof GptLoginError) throw error;
-      throw new GptLoginError(store?.failure ? "authentication failed" : armed ? "timeout or model failed" : "authentication failed", armed && !store?.failure, visible);
+      throw new GptLoginError(store?.failure || !armed ? "authentication failed" : "model failed");
     } finally {
       clearTimeout(total); clearTimeout(first);
       req.signal?.removeEventListener("abort", cancel);

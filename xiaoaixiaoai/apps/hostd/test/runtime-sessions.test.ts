@@ -215,7 +215,7 @@ test("runtime bridge helpers encode targets, convert events cleanly, and parse a
   const tracker = new RuntimeEventSeqTracker();
   const detail = {
     runtime: "dsh" as const,
-    project: { id: "p1", title: "gamesuperagent" },
+    project: { id: "p1", title: "samplegame" },
     session: { id: "s1", title: "测试", state: "idle" as const, canSend: true, updatedAt: 5000 },
     messages: [
       { id: "m1", role: "user" as const, text: "hi" },
@@ -231,19 +231,24 @@ test("runtime bridge helpers encode targets, convert events cleanly, and parse a
   assert.deepEqual(matchQuestionAnswer({ id: "q1", question: "选哪个", options: [{ label: "方案A" }, { label: "方案B" }] }, "2"), { id: "q1", selected: ["方案B"] });
   assert.deepEqual(matchQuestionAnswer({ id: "q1", question: "选哪个", options: [{ label: "方案A" }] }, "补充说明"), { id: "q1", selected: [], custom: "补充说明" });
 
-  const q = parseRuntimeSearchQuery("反重力 gamesuperagent");
-  assert.deepEqual(q.terms, ["antigravity", "gamesuperagent"]);
-  const hit = extractSearchHit({ runtime: "antigravity", projectId: "ag-1", projectTitle: "gamesuperagent", session: { id: "c1", title: "计划", state: "idle", canSend: false, updatedAt: 9000 }, sendConfigured: false }, undefined, q);
+  const q = parseRuntimeSearchQuery("反重力 samplegame");
+  assert.deepEqual(q.terms, ["antigravity", "samplegame"]);
+  const hit = extractSearchHit({ runtime: "antigravity", projectId: "ag-1", projectTitle: "samplegame", session: { id: "c1", title: "计划", state: "idle", canSend: false, updatedAt: 9000 }, sendConfigured: false }, undefined, q);
   assert.ok(hit);
-  assert.equal(extractSearchHit({ runtime: "codex", projectId: "cx-1", projectTitle: "gamesuperagent", session: { id: "c2", title: "计划", state: "idle", canSend: true, updatedAt: 9000 }, sendConfigured: true }, undefined, q), null);
+  assert.equal(extractSearchHit({ runtime: "codex", projectId: "cx-1", projectTitle: "samplegame", session: { id: "c2", title: "计划", state: "idle", canSend: true, updatedAt: 9000 }, sendConfigured: true }, undefined, q), null);
 
   const cfgPath = join(dir, "runtime.json");
   const mockAgy = join(dir, "agy.mjs");
   writeFileSync(mockAgy, "// mock");
-  writeFileSync(cfgPath, JSON.stringify({ viewerId: "v1", antigravity: { brainDir: dir, agyBin: mockAgy, enableSend: true }, publishAgents: true, allowAssistant: true }), { mode: 0o600 });
+  const cfg = { viewerId: "v1", antigravity: { brainDir: dir, agyBin: mockAgy, enableSend: true }, publishAgents: true, allowAssistant: true };
+  const imageOutputDirs = [join(dir, "exports")];
+  writeFileSync(cfgPath, JSON.stringify({ ...cfg, imageOutputDirs }), { mode: 0o600 });
   const loaded = loadRuntimeSessions(cfgPath)!;
   assert.equal(loaded.publishAgents, true);
   assert.equal(loaded.allowAssistant, true);
+  assert.deepEqual(loaded.imageOutputDirs, imageOutputDirs);
+  writeFileSync(cfgPath, JSON.stringify({ ...cfg, imageOutputDirs: ["exports"] }), { mode: 0o600 });
+  assert.throws(() => loadRuntimeSessions(cfgPath), /会话连接配置无效/);
 
   let agSendCalls = 0;
   let agAnswerCalls = 0;

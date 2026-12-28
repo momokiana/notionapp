@@ -147,7 +147,9 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
   const fileProviders = fa.providers ?? {};
   const fallback = (e("POCKET_ASSISTANT_PROVIDER") ?? fa.provider ?? "custom").toLowerCase();
   const rawModels = e("POCKET_ASSISTANT_MODELS") ?? fa.models;
-  const entries = (Array.isArray(rawModels) ? rawModels : (rawModels ?? "").split(",")).map((x) => String(x).trim()).filter(Boolean);
+  // Keep the first slot even when malformed. Filtering it would change the recipient of private prompts.
+  const entries = (Array.isArray(rawModels) ? rawModels : rawModels ? rawModels.split(",") : [])
+    .map((x) => typeof x === "string" ? x.trim() : "");
   const known = (id: string) => id in TEXT_PRESETS || id === "custom" || id === "gpt-login" || id in fileProviders || !!e(`${envId(id)}BASE_URL`);
 
   const resolved = new Map<string, LlmProvider | null>();
@@ -171,7 +173,7 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
     // `custom` stays on the Anthropic protocol unless told otherwise: that is what POCKET_ASSISTANT_URL always meant.
     const protocol = (e(`${P}PROTOCOL`) ?? (isDefault ? e("POCKET_ASSISTANT_PROTOCOL") : undefined) ?? fp.protocol ?? (isDefault ? fa.protocol : undefined) ?? preset?.protocol ?? (id === "gpt-login" ? "pi-openai-oauth" : id === "custom" ? "anthropic" : "openai")).toLowerCase();
     if (id === "gpt-login" || protocol === "pi-openai-oauth") {
-      const fail = () => { out.errors.push("assistant: gpt-login needs its explicit absolute credentialsFile and only OAuth transport settings."); return null; };
+      const fail = () => { out.warnings.push("assistant: gpt-login needs its explicit absolute credentialsFile and only OAuth transport settings."); return null; };
       const credentialsFile = e(`${P}CREDENTIALS_FILE`) ?? fp.credentialsFile;
       const reasoning = e(`${P}REASONING`) ?? fp.reasoning;
       if (id !== "gpt-login" || protocol !== "pi-openai-oauth" || typeof credentialsFile !== "string" || !isAbsolute(credentialsFile) ||
@@ -229,15 +231,19 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
   };
 
   const targets: LlmTarget[] = [];
-  for (const entry of entries) {
+  let primaryUnavailable = false;
+  for (const [index, entry] of entries.entries()) {
     // "provider:model" when the part before the first colon names a provider; otherwise a model of the default provider
     // (so "ollama:qwen3:8b" and a bare "qwen3:8b" both work).
     const colon = entry.indexOf(":");
     const head = colon > 0 ? entry.slice(0, colon).toLowerCase() : "";
     const [id, model] = head && known(head) ? [head, entry.slice(colon + 1).trim()] : [fallback, entry];
-    if (!model) continue;
-    const p = resolve(id);
-    if (p) targets.push({ ...p, model });
+    const p = model ? resolve(id) : null;
+    if (!index && !p) {
+      primaryUnavailable = true;
+      out.warnings.push("assistant: primary model unavailable. Select a valid primary to enable Astra.");
+    }
+    if (p && !primaryUnavailable) targets.push({ ...p, model });
   }
 
   if (!entries.length) {
@@ -245,16 +251,17 @@ function assistantSetup(e: (n: string) => string | undefined, file: FileConfig, 
     if (hinted) out.warnings.push("POCKET_ASSISTANT_MODELS is empty: list the models to use, e.g. deepseek:deepseek-chat.");
   }
   if (!targets.length) {
-    out.warnings.push("No text model is configured: the assistant can only explain that it is not set up.");
-    return;
+    out.warnings.push("No active text model. New assistant decisions are disabled.");
+  } else {
+    const firstMs = Number(e("POCKET_ASSISTANT_FIRST_TOKEN_MS") ?? fa.firstTokenMs);
+    out.assistant = {
+      targets,
+      ...out.assistantProfile,
+      ...(firstMs > 0 ? { firstByteMs: firstMs } : {}),
+    };
   }
-  const firstMs = Number(e("POCKET_ASSISTANT_FIRST_TOKEN_MS") ?? fa.firstTokenMs);
-  out.assistant = {
-    targets,
-    ...out.assistantProfile,
-    ...(firstMs > 0 ? { firstByteMs: firstMs } : {}),
-  };
-  const extras: LlmProvider[] = [];
+  // Inactive providers stay available for an explicit selection in the console.
+  const extras: LlmProvider[] = primaryUnavailable ? [...resolved.values()].filter(p => p !== null) : [];
   if (!resolved.has("gpt-login") && (e("POCKET_GPT_LOGIN_CREDENTIALS_FILE") || fileProviders["gpt-login"])) {
     const p = resolve("gpt-login");
     if (p) extras.push(p);

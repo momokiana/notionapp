@@ -95,9 +95,13 @@ test("terminal.send to a working agent says it waits, the agent carries it, and 
     (h as unknown as { connect(): void }).connect();
     for (let i = 0; i < 100 && !h.connected; i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(h.connected);
+    const rpc = h as unknown as { handleRpc(f: unknown): Promise<void> };
+    await rpc.handleRpc({ type: "rpc", id: "stale", from: "relay", method: "terminal.send",
+      params: { agent: busy.key, text: "过期草稿", expectedSessionKey: "old" } });
     await (h as unknown as { handleRpc(f: unknown): Promise<void> }).handleRpc({ type: "rpc", id: "r1", from: "relay", method: "terminal.send", params: { agent: "d/hc:t1", text: "测试完了再提交" } });
     await new Promise((r) => setTimeout(r, 400));
     const result = frames.find((f) => f.type === "rpc_result" && f.id === "r1");
+    assert.equal(frames.find((f) => f.type === "rpc_result" && f.id === "stale").error.code, "forbidden");
     assert.deepEqual({ ...result.result, queueId: undefined }, { ok: true, queueId: undefined, position: 0, agentStatus: "working", waiting: true });
     assert.deepEqual(typed, ["测试完了再提交"]);
     const published = frames.filter((f) => f.type === "agents").pop();

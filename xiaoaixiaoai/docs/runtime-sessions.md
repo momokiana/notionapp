@@ -1,8 +1,10 @@
-# 项目会话：DSH 与 Codex
+# 项目会话与原窗口代发
+
+爱弥斯代发和手机「消息」入口使用[原窗口连接说明](ames-2.md#三种原窗口连接)。其中包括 Codex 桌面、Antigravity 桌面和 DSH Web 的独立授权与实测范围。以下设备目录和后台任务另行配置。
 
 手机在「设备 → DSH 项目会话」（多台电脑时也可从设备右侧更多菜单进入）看**全部**和**关注**。授权的是一部手机和一个 DSH profile，不需要逐个把会话加进手机。全部目录支持按项目、标题/ID 搜索和翻页；未分组、归档也单列。查看指标题和状态元数据，不是逐条聊天历史或共享终端。
 
-「关注」是这部手机的收藏，不影响发送或任务通知。也可在爱弥斯输入「关注 DSH 会话名」或「发给 DSH 会话名：消息」：本机打开目录、准备草稿，由你选择并核对真实会话再发送。不交给模型选会话，也不会自动发送。
+「关注」是这部手机的收藏，不影响发送或任务通知。要手动搜索、关注或准备后台消息，请从「设备 → 项目会话 → DSH 目录」选定目标，核对正文后确认。普通聊天统一交给 Astra 按会话授权处理。
 
 在电脑上一次开启这部手机的 DSH profile 发送权限，就可以在该 profile 里选任意可投递的普通会话；不需要逐条加白名单。正在工作的会话按 DSH 原生规则排队，不打断当前轮；可以允许显式发送时唤醒同一个还没加载的现有会话。归档、子会话、需要迁移或身份无法核对的会话不可发送。系统不代答审批。
 
@@ -15,7 +17,7 @@
 
 ## DSH：在原来的 WSL 中接入
 
-1. 使用 [DSH 0.2.1-rc.3 本机插件指南](<../apps/hostd/integrations/dsh/README.md>)，把桥接插件挂到拥有现有会话的那个 DSH Host，设置 `workspaceScope: all` 和 `enableSend: false`。插件入口仅监听同用户可用的 Unix socket，不转发到公网，不借用 DSH 网页的登录 token。配置前核对当前 profile；不要起第二个 DSH 去争用同一个数据目录，也不要打断正在工作的会话。
+1. 使用 [DSH 0.2.1-rc.3 与 0.3.0-rc.2 本机插件指南](<../apps/hostd/integrations/dsh/README.md>)，把桥接插件挂到拥有现有会话的那个 DSH Host，设置 `workspaceScope: all` 和 `enableSend: false`。插件入口仅监听同用户可用的 Unix socket，不转发到公网，不借用 DSH 网页的登录 token。配置前核对当前 profile；不要起第二个 DSH 去争用同一个数据目录，也不要打断正在工作的会话。
 2. 本机小爱电脑端应与 DSH 用户及 WSL 发行版一致。先执行 `xiaoaixiaoai login --server https://xiaoaixiaoai.example.com --name "WSL"`（换成自有中转地址），用自己的手机审批这台电脑。`xiaoaixiaoai devices` 只在本机查看受信手机的设备 ID，不把配对码或令牌贴到聊天。
 3. 存放在 Linux 本地文件系统的自有 `0700` 目录，配置文件 `0600`。以下是**只读示例**，所有值用自己的；不要写入仓库：
 
@@ -43,6 +45,8 @@ xiaoaixiaoai run --runtime-only --read-only --runtime-config /absolute/private/r
 
 ## Windows Codex：不要把读取保存记录当接管
 
+Windows 桌面用户可以使用[原生消息队列与原窗口回读](ames-2.md#windows-桌面原窗口)。`codexDesktop` 采用逐线程许可名单，与下文的 WebSocket 和本机后台续跑配置互斥。桌面应用可在后台，发送不占用键鼠或剪贴板。已排队只代表桌面队列接纳了输入，电脑端还会按请求编号查找原文和实际轮次。
+
 独立的 [Codex 连接器指南](<../apps/hostd/integrations/codex/README.md>)适用于**已经拥有目标会话的同一个、可认证的本机 App Server**。电脑端使用 Windows 原生 Node 在和 Codex 相同的一侧运行；不把 WSL 的 `127.0.0.1` 当成 Windows 的 `127.0.0.1`。默认的 Windows Store 桌面程序正在运行，并不能证明它对第三方提供此接口。没有已经核实的同运行时端点，就保持禁用，不读私有历史、猜管道或另起服务抢占旧会话。
 
 用专用的用户私有目录和继承的 Windows ACL 存配置和独立 token 文件；不要放到共享盘或仓库里。默认只读，以下只是给**已核实自有运行时**的格式示意：
@@ -59,13 +63,13 @@ xiaoaixiaoai run --runtime-only --read-only --runtime-config /absolute/private/r
 }
 ```
 
-只有能确保同一 App Server、同一已加载且空闲的线程、且在授权期间不存在其他写入者，才可在受控环境开启 `exclusiveWriter: true`，并按线程设 `canSend: true`。Codex 官方 `turn/start` 无原子空闲前置条件；**默认 Windows 桌面正在与其他客户端并用时，不应打开此项**。要立即从手机接续桌面现有 Codex 会话，可以按 [官方 Remote connections 指南](https://learn.chatgpt.com/docs/remote-connections.md)确认账号是否有该入口；这是 ChatGPT 的功能，不是小爱已经接管。
+原会话直发另需按线程配置 `verifiedWindowCwd` 并实测当前客户端能实时显示。具体前提见[爱弥斯 2.0](ames-2.md)。只有能确保同一 App Server、同一已加载且空闲的线程、且在授权期间不存在其他写入者，才可在受控环境开启 `exclusiveWriter: true`，并按线程设 `canSend: true`。Codex 官方 `turn/start` 无原子空闲前置条件；**默认 Windows 桌面正在与其他客户端并用时，不应打开此项**。要立即从手机接续桌面现有 Codex 会话，可以按 [官方 Remote connections 指南](https://learn.chatgpt.com/docs/remote-connections.md)确认账号是否有该入口；这是 ChatGPT 的功能，不是小爱已经接管。
 
 ## 验证边界
 
-- 固定版本 DSH 的 Cordis Loader 已在隔离测试中加载/卸载此插件。使用临时 socket 与合成会话验证权限和调用，不启动真实会话、不发真实测试消息。
+- 固定版本 DSH 的 Cordis Loader 已在隔离测试中加载/卸载此插件。自动化测试使用临时套接字和合成会话。新版 DSH Web 另做过专用会话与本地固定回复实测。
 - 测试环境使用实际小爱电脑端及本机中转，验证同一身份投递、请求去重、任务事件归属、通知补送及撤销授权。部署状态与隔离测试分开记录。
-- Codex 使用受鉴权的本机 App Server 夹具验证协议；用 Windows 原生 Node 解包电脑端预览，15 项连接器、范围和去重测试通过。真实 Windows Codex 桌面的可接管性未验证。没有在真实电脑会话发送测试任务，也未安装到真实手机。
+- Codex 使用受鉴权的本机 App Server 夹具验证协议；用 Windows 原生 Node 解包电脑端预览，15 项连接器、范围和去重测试通过。这个 WebSocket 连接器没有在真实 Windows 桌面会话中验证。独立的 `codexDesktop` 原生队列已用专用会话验证，见上文。未安装到真实手机。
 
 ## 会话消息查看与手机端回答（0.2.0）
 
@@ -92,7 +96,11 @@ xiaoaixiaoai run --runtime-only --read-only --runtime-config /absolute/private/r
 ```
 
 - **Codex 本机接入（`codexLocal`）**：以只读模式读取 `state_5.sqlite` `threads` 索引，并通过尾部有限字节窗口（不整文件读入大日志）解析近期 rollout 对话消息与运行状态；仅当 `enableSend: true`、会话未归档、非运行态且原工作目录存在时，才允许从手机经本机 `codex.exe app-server --listen stdio://` 发起一轮续跑（支持经 `RuntimeTaskEvent` 发送进展/需确认/结束通知；与旧版显式 `codex` WS 配置互斥）。
-- **Antigravity 只读接入（`antigravity`）**：扫描 `brain/*/transcript.jsonl` 头部项目信息和尾部步骤窗口，提取用户请求、工具调用、助手回复及未解决的 `ask_question` 问题选项（状态标记为 `attention`）。Antigravity 会话始终强制为只读（`canSend: false`），禁止手机端注入消息或代答。
+- **Antigravity 只读接入（`antigravity`）**：扫描 `brain/*/transcript.jsonl` 头部项目信息和尾部步骤窗口，提取用户请求、工具调用、助手回复及未解决的 `ask_question` 问题选项（状态标记为 `attention`）。这个示例未配置 `desktop`，反重力在此配置下只读。原窗口发送另需应用托管的 Sidecar。
+
+## 按需查看成品图片
+
+在手机的助理聊天里请求查看成品图。电脑端以 `--runtime-only` 运行时，需要在私有会话配置里启用 `publishAgents` 和 `allowAssistant`，并在 `imageOutputDirs` 数组里填入愿意共享的成品输出目录，例如 `["/absolute/project/exports"]`。任务将图片保存到该目录，并在会话里报出电脑上的完整路径，助理便可把成品图附在按需取图的聊天回复里。已有附件仍可打开。
 
 ## 中转加速检查更新（0.2.0）
 
@@ -111,5 +119,5 @@ xiaoaixiaoai run --runtime-only --read-only --runtime-config /absolute/private/r
 }
 ```
 
-- **统一聊天与底栏发送**：DSH、Codex、Antigravity 会话在手机端首页统一按「需要你 / 工作中 / 已完成 / 空闲」状态和所属工程展示；点击任意会话即进入原生对话页（隐藏不适用的终端 PTY 标签），底部常驻输入框可直接向可写 DSH / Codex 会话发消息，遇到单选/多选问题时会在底栏上方呈现交互式答题卡片。
-- **爱弥斯跨端检索与安全边界**：爱弥斯可通过 `sessions.list`、`sessions.search`、`read_agent`（支持「反重力」「DSH」「Codex」等别名与关键词检索）统一查看三端会话并替可写会话传话或盯进度；Antigravity 会话继续强制保持只读（`canSend: false`），无论是手机底部栏还是爱弥斯下发均只查看不写入。
+- **消息与原话**　从消息列表进入原会话。本人和爱弥斯直发均要求原窗口已核验。DSH 当前待答问题用题目卡单独处理。设备页保留的独立后台任务需要另行确认，不会在直发失败后自动接替。
+- **爱弥斯跨端检索与安全边界**：爱弥斯可通过 `sessions.list`、`sessions.search`、`read_agent`（支持「反重力」「DSH」「Codex」等别名与关键词检索）统一查看三端会话、跟进进度或给已核验的原会话传话；Antigravity 会话继续强制保持只读（`canSend: false`），无论是手机底部栏还是爱弥斯下发均只查看不写入。

@@ -361,12 +361,25 @@ class Notifier(private val ctx: Context) {
     }
     try {
       XiaoaiBus.emit("onNotice", mapOf("json" to n.toString()))
-      if (!prefs.kinds.contains(n.optString("kind")) || !prefs.matches(pair)) return
+      val kind = n.optString("kind")
+      val channel = if (kind == "progress" && !n.has("runtimeTask") &&
+          n.optString("service") in setOf("daily", "reply", "digest")) "follow" else kind
+      if (!prefs.kinds.contains(channel) || !prefs.matches(pair)) return
       val task = n.optJSONObject("runtimeTask")
       val host = task?.optString("hostId")
       val session = task?.optString("sessionId")
+      val agent = n.optString("agent", "")
+      val original = n.optString("agentSessionKey", "")
+      val event = n.optString("eventId", "")
+      val affair = n.optString("affairId", "")
       val path = if (host != null && session != null && RUNTIME_ID.matches(host) && RUNTIME_ID.matches(session)) {
         "dsh-task?host=${Uri.encode(host)}&session=${Uri.encode(session)}"
+      } else if (agent.length in 1..512 && original.length in 1..512) {
+        "conversation?agent=${Uri.encode(agent)}&session=${Uri.encode(original)}&event=${Uri.encode(event.take(256))}"
+      } else if (RUNTIME_ID.matches(affair)) {
+        "affairs?affair=${Uri.encode(affair)}"
+      } else if (channel == "follow" && RUNTIME_ID.matches(id)) {
+        "assistant?notice=${Uri.encode(id)}"
       } else "assistant"
       post(ctx, id, n.optString("title"), n.optString("body"), path)
     } finally {

@@ -300,7 +300,7 @@ test("a real matching receipt must come from the routed host socket for a viewer
 });
 
 test("restart resumes host acks and merges private replay with the assistant's existing time cursor", async (t) => {
-  const assistant = (ts: number): Notice => ({ id: randomUUID(), ts, kind: "reminder", title: "Fixture reminder", body: "Synthetic assistant notice" });
+  const assistant = (ts: number): Notice => ({ id: randomUUID(), ts, kind: "reminder", affairId: randomUUID(), title: "Fixture reminder", body: "Synthetic assistant notice" });
   const first = assistant(Date.now() - 100);
   const f = await fixture(t, first); // Pre-existing assistant schema, then CREATE IF NOT EXISTS migration.
   const owner = f.register("viewer", "fixture-owner");

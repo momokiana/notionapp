@@ -41,6 +41,7 @@ interface XiaoaiNativeModule {
   openAppDetails?(): void;
   notificationAccessEnabled?(): boolean;
   openNotificationAccessSettings?(): void;
+  syncPairedLedger?(server:string, token:string, enabled:boolean, snapshot:string):boolean;
   setLedgerPluginEnabled?(enabled: boolean): void;
   syncLedgerCache?(snapshotJson: string): void;
   flushPendingLedger?(): void;

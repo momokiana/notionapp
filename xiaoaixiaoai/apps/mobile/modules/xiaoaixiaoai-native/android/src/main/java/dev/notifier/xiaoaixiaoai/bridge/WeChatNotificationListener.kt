@@ -24,7 +24,7 @@ class WeChatNotificationListener : NotificationListenerService() {
     if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
 
     val prefs = Prefs(this)
-    if (!prefs.ledgerEnabled || prefs.ledgerPairing() == null) return
+    val pair = prefs.ledgerPairing() ?: return
 
     val extras = notification.extras ?: return
     val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
@@ -55,7 +55,7 @@ class WeChatNotificationListener : NotificationListenerService() {
 
     val ts = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
     val cardKey = if (isSummary) "summary:${sbn.key}" else sbn.key
-    val newLines = prefs.consumeWeChatCardLines(cardKey, ts, candidateLines, collapsedCount)
+    val newLines = prefs.withLedger(pair) { prefs.consumeWeChatCardLines(cardKey, ts, candidateLines, collapsedCount) } ?: return
     if (newLines.isEmpty()) return
 
     val parsedEntries = ArrayList<Pair<ParsedWeChatBill, String>>()
@@ -67,12 +67,12 @@ class WeChatNotificationListener : NotificationListenerService() {
       val childSig = "sig:${parsed.direction}:${parsed.amountCents}:${WeChatBillParser.stripCollapsedPrefix(item.text)}"
       if (isSummary) {
         // Group summary only backfills lines whose child notification was missed by the OS.
-        if (!prefs.rememberWeChatTx(childSig, ts)) continue
+        if (prefs.withLedger(pair) { prefs.rememberWeChatTx(childSig, ts) } != true) continue
       } else if (item.countDelta <= 0) {
-        prefs.rememberWeChatTx(childSig, ts)
+        prefs.withLedger(pair) { prefs.rememberWeChatTx(childSig, ts) } ?: return
       } else {
         // Distinct incremented folded count (e.g. [1条] -> [2条] back-to-back identical ¥5.00 bills): always record.
-        prefs.rememberWeChatTx("$childSig:c$collapsedCount:$idx", ts)
+        prefs.withLedger(pair) { prefs.rememberWeChatTx("$childSig:c$collapsedCount:$idx", ts) } ?: return
       }
       val externalId = "wc-$ts-c$collapsedCount-$idx-${parsed.direction}-${parsed.amountCents}-${(cardKey + ":" + item.text).hashCode().toUInt()}"
       parsedEntries.add(parsed to externalId)
@@ -88,7 +88,7 @@ class WeChatNotificationListener : NotificationListenerService() {
       }
       try {
         for ((parsed, externalId) in parsedEntries) {
-          LedgerSync.submitOrQueue(ctx, parsed, externalId, ts)
+          LedgerSync.submitOrQueue(ctx, pair, parsed, externalId, ts)
         }
       } finally {
         try { if (wl?.isHeld == true) wl.release() } catch (_: Throwable) {}

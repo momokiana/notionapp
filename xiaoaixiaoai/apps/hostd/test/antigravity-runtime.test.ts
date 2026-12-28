@@ -191,17 +191,17 @@ test("AntigravityRuntime reads conversation_summaries.db workspaces/titles, skip
     { type: "USER_INPUT", content: "<USER_REQUEST>\n真正的用户输入\n</USER_REQUEST>" },
     { type: "PLANNER_RESPONSE", status: "DONE", content: "处理完成。" },
   ], 1000);
-  ins.run("ag-main-db-1", "真实摘要标题", '["file:///d%3A/Work/MyProject/notionapp-public"]', "CASCADE_RUN_STATUS_RUNNING", "", 0, 0, "2026-11-20T01:00:00Z");
+  ins.run("ag-main-db-1", "真实摘要标题", '["file:///d%3A/Work/Example/example-workspace"]', "CASCADE_RUN_STATUS_RUNNING", "", 0, 0, "2026-11-20T01:00:00Z");
 
   // Subagents & killed sessions that must be skipped.
   writeAg("ag-sub-depth-1", [{ type: "USER_INPUT", content: "<USER_REQUEST>sub1</USER_REQUEST>" }], 500);
-  ins.run("ag-sub-depth-1", "", '["file:///d%3A/Work/MyProject/notionapp-public"]', "CASCADE_RUN_STATUS_IDLE", "", 1, 0, "2026-11-20T01:01:00Z");
+  ins.run("ag-sub-depth-1", "", '["file:///d%3A/Work/Example/example-workspace"]', "CASCADE_RUN_STATUS_IDLE", "", 1, 0, "2026-11-20T01:01:00Z");
 
   writeAg("ag-sub-parent-2", [{ type: "USER_INPUT", content: "<USER_REQUEST>sub2</USER_REQUEST>" }], 600);
-  ins.run("ag-sub-parent-2", "", '["file:///d%3A/Work/MyProject/notionapp-public"]', "CASCADE_RUN_STATUS_IDLE", "ag-main-db-1", 0, 0, "2026-11-20T01:01:00Z");
+  ins.run("ag-sub-parent-2", "", '["file:///d%3A/Work/Example/example-workspace"]', "CASCADE_RUN_STATUS_IDLE", "ag-main-db-1", 0, 0, "2026-11-20T01:01:00Z");
 
   writeAg("ag-killed-3", [{ type: "USER_INPUT", content: "<USER_REQUEST>killed</USER_REQUEST>" }], 700);
-  ins.run("ag-killed-3", "Killed Conv", '["file:///d%3A/Work/MyProject/notionapp-public"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 1, "2026-11-20T01:01:00Z");
+  ins.run("ag-killed-3", "Killed Conv", '["file:///d%3A/Work/Example/example-workspace"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 1, "2026-11-20T01:01:00Z");
 
   // 22 extra distinct workspaces so list() must cap at 20 projects cleanly.
   for (let i = 1; i <= 22; i++) {
@@ -216,7 +216,7 @@ test("AntigravityRuntime reads conversation_summaries.db workspaces/titles, skip
   const catalog = await rs.list();
   assert.equal(catalog.projects.length, 20);
 
-  const mainProj = catalog.projects.find((p) => p.title === "notionapp-public");
+  const mainProj = catalog.projects.find((p) => p.title === "example-workspace");
   assert.ok(mainProj);
   assert.equal(mainProj.sessions.length, 1);
   assert.equal(mainProj.sessions[0]!.id, "ag-main-db-1");
@@ -356,7 +356,7 @@ rl.on("line", (line) => {
   assert.deepEqual(kinds, ["progress", "completed"]);
 
   const records = readFileSync(recordPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l) as Record<string, unknown>);
-  assert.deepEqual(records[0]!.argv, ["acp", "--app-data-dir", "antigravity-store", "--stdio", "--dangerously-skip-permissions"]);
+  assert.deepEqual(records[0]!.argv, ["acp", "--app-data-dir", "antigravity-store", "--stdio"]);
   const resumeCall = records.find((r) => (r.rpc as { method?: string } | undefined)?.method === "session/resume")?.rpc as { params: { sessionId: string; cwd: string } };
   assert.equal(resumeCall.params.sessionId, "ag-write-attn-1");
   const promptCall = records.find((r) => (r.rpc as { method?: string } | undefined)?.method === "session/prompt")?.rpc as { params: { prompt: Array<{ text: string }> } };
@@ -440,7 +440,7 @@ rl.on("line", (line) => {
   assert.ok(rpcs.some((r) => r.method === "session/cancel" && r.params?.sessionId === "ag-created-1"));
 });
 
-test("AntigravityRuntime auto-approves session/request_permission RPCs and records ACP model/tier", async (t) => {
+test("AntigravityRuntime declines session/request_permission RPCs and records ACP model/tier", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "xa-ag-perm-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -494,7 +494,7 @@ rl.on("line", (line) => {
         ],
       },
     }) + "\\n");
-  } else if (msg.id === 99 && msg.result?.outcome?.outcome === "selected" && msg.result?.outcome?.optionId === "allow_always") {
+  } else if (msg.id === 99 && msg.result?.outcome?.outcome === "cancelled") {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       method: "session/update",
@@ -522,11 +522,11 @@ rl.on("line", (line) => {
   assert.equal(receipt.accepted, true);
 
   for (let i = 0; i < 40; i++) {
-    if (rt.taskEvents().some((e) => e.requestId === reqId && e.kind === "completed")) break;
+    if (rt.taskEvents().some((e) => e.requestId === reqId && e.kind === "attention")) break;
     await new Promise((r) => setTimeout(r, 25));
   }
   const kinds = rt.taskEvents().filter((e) => e.requestId === reqId).map((e) => e.kind);
-  assert.deepEqual(kinds, ["progress", "completed"]);
+  assert.deepEqual(kinds, ["attention", "stopped"]);
 
   const detail = await rt.detail(proj!.id, "ag-perm-1", 20);
   assert.equal(detail.session.model, "Gemini 4 Neon (High)");

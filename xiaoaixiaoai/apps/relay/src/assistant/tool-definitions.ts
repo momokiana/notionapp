@@ -1,0 +1,43 @@
+import { appointmentChoice, scheduleResume, sourceChoice, timeBasis } from "./owner-tools.ts";
+import type { ToolDef } from "./llm.ts";
+
+const str = { type: "string", minLength: 1 };
+const num = { type: "number" };
+function tool(name: string, description: string, properties = {}, required: string[] = []): ToolDef {
+  return { name, description, input_schema: { type: "object", properties, required, additionalProperties: false } };
+}
+
+// Desktop control, confirmation, permission changes and deletion are manual
+// interfaces. There is no model tool for arbitrary device/session RPC.
+export const READ_TOOLS = [
+  tool("list_agents", "只列本次获准的 Agent、分工和状态，key 供查证用。"),
+  tool("read_agent", "按完整 key 读取该会话。长文按 offset 继续查。", {
+    agent: str, limit: num, offset: num, max_chars: num,
+  }, ["agent"]),
+];
+export const SUPERVISION_TOOLS = [
+  tool("start_supervision", "为已授权跟进的具体 Agent 准备托管交接卡，需本人确认。", {
+    agent: str, goal: str, acceptance: str, confirm_before: str, hours: num, check_minutes: num, max_turns: num,
+  }, ["agent", "goal", "acceptance"]),
+  tool("list_supervisions", "查看授权仍有效的托管。"),
+  tool("stop_supervision", "停止指定编号的托管。", { id: str }, ["id"]),
+];
+export const FOLLOW_UP = tool("follow_up_agent", "仅为当前托管会话拟跟进草稿，等本人确认。", {
+  agent: str, text: str,
+}, ["agent", "text"]);
+export const PERSONAL_TOOLS = [
+  tool("list_reminders", "查生活提醒。问某一天填本地 date，跨日期逐日查询并分别选择汇总，零条也有凭据。问生效总数时选汇总的 id，问全部生效时刻选 list，完整清单选 all（含暂停、已到时和范围内的 Agent 状态提醒，后三者不计入生效总数）。问某条只选相应资料，用 {id, topic:本人本轮所问对象原话}。", {
+    date: { ...str, description: "只查当地指定日期的生活提醒，YYYY-MM-DD。不填查所有日期。" },
+    time: { ...str, description: "问具体时刻会不会响，配合 date 填本地 HH:mm，按那一分钟统计生效的生活提醒，零条也可选择。" },
+    query: { ...str, maxLength: 120, description: "想知道某件事实际有几条提醒、改口前的是否还会响，用本人当轮原话中的具体对象查标题。可与 date 同用。返回的零条也仅指这次范围。未排期条件另查 search_work。" },
+    offset: { type: "integer", minimum: 0, description: "按返回的 offset 续查单条资料，汇总不受分页影响。" },
+  }),
+  tool("set_reminder", "设置一个短时倒计时（in_minutes）或已授权 Agent 的状态提醒（agent 和 until），正文用本人原文。日程和多项安排用 plan_commitments。", {
+    text: str, in_minutes: num, basis: timeBasis, resume: scheduleResume, agent: str, until: { type: "string", enum: ["blocked","finished"] },
+    source: sourceChoice, continuation: { ...str, description: "沿用待补充事项时提供编号" },
+    ...appointmentChoice,
+  }, ["text"]),
+];
+export const REPLY_MODE = tool("set_reply_mode", "切换回复方式，voice 为文字加语音。", {
+  mode: { type: "string", enum: ["text","voice"] },
+}, ["mode"]);

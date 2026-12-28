@@ -13,7 +13,7 @@ const TOOLS = [{ name: "list_agents", description: "fixture tool", input_schema:
 const req = (): LlmRequest => ({ system: "fixture system", messages: [{ role: "user", content: "你好 fixture" }], tools: TOOLS });
 const usage = () => ({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 function answer(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
-  return { role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-6-sol", content, stopReason, usage: usage(), timestamp: Date.now() };
+  return { role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-6.3-astra", content, stopReason, usage: usage(), timestamp: Date.now() };
 }
 function completed(message: AssistantMessage): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
@@ -45,7 +45,7 @@ async function fixture(expired = false) {
   const credential = { type: "oauth" as const, access: "FIXTURE_ACCESS_NOT_A_TOKEN", refresh: "FIXTURE_REFRESH_NOT_A_TOKEN",
     expires: expired ? 0 : Date.now() + 3_600_000, clientId: "fixture-client", scopes: ["chatgpt.tokens.use.direct"], opaque: { retained: true } };
   await writeFile(file, JSON.stringify({ openai: credential, other: { unrelated: true } }), { mode: 0o600 });
-  const target: GptLoginTarget = { provider: "gpt-login", protocol: "pi-openai-oauth", baseUrl: "https://api.openai.com/v1", model: "gpt-6-sol", credentialsFile: file };
+  const target: GptLoginTarget = { provider: "gpt-login", protocol: "pi-openai-oauth", baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra", reasoning: "xhigh", credentialsFile: file };
   return { file, dir, credential, target, close: () => rm(dir, { recursive: true, force: true }) };
 }
 function gate() { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r; }); return { promise, resolve }; }
@@ -89,12 +89,16 @@ test("real Models: text deltas once, tool round IDs/results/order and in-run opa
   } finally { await f.close(); }
 });
 
-test("SDK argumentsError, duplicate/undeclared calls, length/deferred/empty/error/incomplete streams never return executable tools", async () => {
+test("SDK argumentsError, duplicate/invalid calls, length/deferred/empty/error/incomplete streams never return executable tools", async () => {
   const f = await fixture();
   try {
     const tool = { type: "toolCall" as const, id: "call_a|fc_a", name: "list_agents", arguments: {} };
     const bad = [answer([{ ...tool, argumentsError: "PRIVATE_SENTINEL_ARGUMENTS" }], "toolUse"), answer([tool, tool], "toolUse"),
-      answer([{ ...tool, name: "undeclared" }], "toolUse"), answer([tool], "length"), answer([], "stop"), answer([], "deferred")];
+      answer([{ ...tool, name: " " }], "toolUse"), answer([tool], "length"), answer([], "stop"), answer([], "deferred")];
+    const wrong = makeGptLoginDriver({ provider: () => provider(() => completed(answer([{ ...tool, name: "undeclared" }], "toolUse"))) });
+    const result = await wrong(f.target, {}, req());
+    assert.deepEqual(result.content, [{ type: "tool_use", name: "undeclared", input: {}, id: tool.id }]);
+    await assert.rejects(wrong(f.target, {}, { ...req(), tools: [] }), /gpt-login/);
     for (const message of bad) {
       const driver = makeGptLoginDriver({ provider: () => provider(() => completed(message)) });
       await assert.rejects(driver(f.target, {}, req()), (e: Error) => { assert.doesNotMatch(e.stack ?? "", /PRIVATE_SENTINEL|auth\.json/); return true; });
@@ -178,12 +182,12 @@ test("total deadline includes auth; first-content timeout and already-aborted re
 function sse(events: unknown[]) {
   return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
 }
-function wireResponse(toolRound: boolean) {
+function wireResponse(toolRound: boolean, overrides: { model?: string; call?: object } = {}) {
   const reasoning = { type: "reasoning", id: "rs_fixture", summary: [], encrypted_content: "FIXTURE_CIPHER" };
-  const call = { type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "list_agents", arguments: '{"n":2}' };
+  const call = { type: "function_call", id: "fc_fixture", call_id: "call_fixture", name: "list_agents", arguments: '{"n":2}', ...overrides.call };
   const text = { type: "message", id: "msg_fixture", role: "assistant", phase: "final_answer", status: "completed", content: [{ type: "output_text", text: "你好", annotations: [] }] };
   const output = toolRound ? [reasoning, call] : [text];
-  const events: unknown[] = [{ type: "response.created", response: { id: "resp_fixture", model: "gpt-6-sol", status: "in_progress", output: [] } }];
+  const events: unknown[] = [{ type: "response.created", response: { id: "resp_fixture", model: "gpt-6.3-astra", status: "in_progress", output: [] } }];
   if (toolRound) {
     events.push({ type: "response.output_item.added", output_index: 0, item: reasoning }, { type: "response.output_item.done", output_index: 0, item: reasoning });
     events.push({ type: "response.output_item.added", output_index: 1, item: { ...call, arguments: "" } },
@@ -194,7 +198,7 @@ function wireResponse(toolRound: boolean) {
       { type: "response.output_text.delta", output_index: 0, item_id: text.id, content_index: 0, delta: "你好" },
       { type: "response.output_item.done", output_index: 0, item: text });
   }
-  events.push({ type: "response.completed", response: { id: "resp_fixture", model: "gpt-6-sol", status: "completed", output,
+  events.push({ type: "response.completed", response: { id: "resp_fixture", model: overrides.model ?? "gpt-6.3-astra", status: "completed", output,
     usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5, input_tokens_details: { cached_tokens: 0 } } } });
   return sse(events);
 }
@@ -210,7 +214,7 @@ test("actual openaiProvider and Responses SDK with fake HTTP preserve rs/fc and 
       return wireResponse(requests.length === 1);
     } });
     const input = { ...req(), maxTokens: 1500, onText: (_d: string) => {} };
-    const r1 = await driver(f.target, { firstByteMs: 5000 }, input);
+    const r1 = await driver(f.target, {}, input);
     assert.equal(r1.content[0]?.type, "tool_use");
     const id = r1.content.find((b) => b.type === "tool_use")!;
     assert.ok(id.type === "tool_use"); assert.equal(id.id, "call_fixture|fc_fixture");
@@ -219,10 +223,12 @@ test("actual openaiProvider and Responses SDK with fake HTTP preserve rs/fc and 
     const r2 = await driver(f.target, {}, { ...input, onText: (d) => pieces.push(d) });
     assert.deepEqual(r2.content, [{ type: "text", text: "你好" }]); assert.deepEqual(pieces, ["你好"]);
     assert.equal(requests[0].max_output_tokens, undefined); assert.equal(requests[0].temperature, undefined); assert.equal(requests[0].store, false);
-    // Pi's pinned gpt-6-sol model declares tools in a transcript additional_tools
+    // Pi's pinned gpt-6.3-astra model declares tools in a transcript additional_tools
     // item, not the top-level tools field. Assert the actual wire declaration in
     // both rounds so this cannot pass when the assistant's tools are dropped.
     for (const request of requests) {
+      assert.equal(request.model, "gpt-6.3-astra");
+      assert.equal(request.reasoning.effort, "xhigh");
       const declaration = request.input.find((i: any) => i.type === "additional_tools");
       assert.ok(declaration, "the SDK must declare tools in the request transcript");
       assert.equal(declaration.role, "developer");
@@ -241,7 +247,27 @@ test("actual openaiProvider and Responses SDK with fake HTTP preserve rs/fc and 
 test("makeLlm OAuth authentication failures cannot fall back to HTTP/another account or leak private paths", async (t) => {
   let network = 0; const logs: string[] = [];
   t.mock.method(globalThis, "fetch", async () => { network++; throw Error("unexpected network"); });
-  const target: GptLoginTarget = { provider: "gpt-login", protocol: "pi-openai-oauth", baseUrl: "https://api.openai.com/v1", model: "gpt-6-sol", credentialsFile: "/tmp/pocket-nonexistent-fixture-auth-do-not-create.json" };
-  await assert.rejects(makeLlm({ targets: [target, { provider: "other", protocol: "openai", model: "m", baseUrl: "https://other.invalid" }], log: (s) => logs.push(s) })(req()), /authentication failed/);
+  const target: GptLoginTarget = { provider: "gpt-login", protocol: "pi-openai-oauth", baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra", credentialsFile: "/tmp/pocket-nonexistent-fixture-auth-do-not-create.json" };
+  await assert.rejects(makeLlm({ targets: [target, { provider: "other", protocol: "openai", model: "m", baseUrl: "https://other.invalid" }], log: (s) => logs.push(s) })(req()), /primary model unavailable/);
   assert.equal(network, 0); assert.doesNotMatch(logs.join(""), /auth-do-not-create|\/tmp\//);
+});
+
+test("Responses accepts only the configured Astra with the complete original function arguments", async () => {
+  const f = await fixture();
+  try {
+    let sent = 0;
+    const cases = [
+      { model: "gpt-6-sol" }, { model: "gpt-6.2-astra" }, { model: "" },
+      { call: { arguments: "" } }, { call: { arguments: null } }, { call: { arguments: "[]" } },
+      { call: { arguments: undefined } }, { call: { call_id: "" } }, { call: { id: undefined } },
+    ];
+    for (const invalid of cases) {
+      const driver = makeGptLoginDriver({ fetch: async () => { sent++; return wireResponse(true, invalid); } });
+      await assert.rejects(driver(f.target, {}, req()), /gpt-login/);
+    }
+    assert.equal(sent, cases.length);
+    const driver = makeGptLoginDriver({ fetch: async () => { sent++; throw Error("must not reach network"); } });
+    await assert.rejects(driver({ ...f.target, model: "gpt-6-sol" }, {}, req()), /unknown model/);
+    assert.equal(sent, cases.length);
+  } finally { await f.close(); }
 });

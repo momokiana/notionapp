@@ -1,5 +1,7 @@
 export interface ReplyQuote {
   id?: string;
+  /** Local only. Never written into the quoted message. */
+  dialogueVersion?: string;
   author: string;
   text: string;
 }
@@ -28,13 +30,13 @@ export function formatQuotedMessage(quote: ReplyQuote | null | undefined, body: 
   if (!singleLineSnippet) return trimmedBody;
   const author = quote.author.replace(/[\[\]\r\n]/g, "").trim();
   const header = author ? `> [引用 ${author}] ${singleLineSnippet}` : `> ${singleLineSnippet}`;
-  return trimmedBody ? `${header}\n\n${trimmedBody}` : header;
+  // Quoted relay requests can carry indented text or a final newline.
+  return trimmedBody ? `${header}\n\n${body}` : header;
 }
 
 /** Extracts a leading quote prefix created by `formatQuotedMessage` for clean bubble rendering. */
 export function splitQuotedPrefix(raw: string): { quote?: { author?: string; text: string }; body: string } {
-  const normalized = raw.replace(/\r\n/g, "\n");
-  const match = /^>\s*(?:\[引用\s+([^\]]+)\]\s*)?(.+?)\n\n([\s\S]+)$/.exec(normalized);
+  const match = /^> (?:\[引用 +([^\]\r\n]+)\] +)?([^\r\n]+)\r?\n\r?\n([\s\S]+)$/.exec(raw);
   if (!match) return { body: raw };
   const author = match[1]?.trim() || undefined;
   const quoteText = match[2]?.trim() ?? "";

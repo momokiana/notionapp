@@ -2,6 +2,41 @@
 
 Base: the complete Crosery/herdr-pocket `v0.1.5` source at `3b7d070e37ae6c8dc65547e77f983b95dae957f6`. Original copyright, license and notices remain intact. This is not a new official upstream release.
 
+## v0.3.15
+
+- Includes the Ames 2.0 changes described below. Paired hosts make eligible sessions available to the assistant. An explicit request in the owner's current conversation can send an ordinary message to a verified original session. Drafting and background events do not send messages.
+- Added original-session receipts, multi-item work tracking and version checks for edits. Updated the Android conversation, settings and delivery views.
+- The release packer excludes local Python caches. Release downloads can be refreshed using an existing signed APK without restarting the running services.
+
+## Ames 2.0 stage nine, local source only
+
+- Astra can answer on the first turn or continue the conversation after seeing a tool result. The relay exposes additional tool definitions on demand and checks permissions independently of the visible menu.
+- The relay combines verified outcomes with a separate conversational passage. Android and web share the protocol's source labels and passage boundaries. Voice playback uses the same saved response. Recent conversation stays scoped to the owner and current grants.
+- An isolated [journey test](apps/relay/test/round9-journey.test.ts) covers discussion, revision, a reminder, confirmation, original-message readback and one authorized notification. See the [runtime guide](docs/ames-boundaries.md) for limits and test entry points. No live device or account was used.
+
+## Ames 2.0 stage eight, local source only
+
+- The relay now returns real commit outcomes to the active Astra turn. Draft confirmation, execution records, conversation and durable work each have their own lifecycle. Registered tools declare their service, authority and effects.
+- Work items carry versioned sources and can be paused or taken over from the Android app. Conversation references, verified reply links and completion notices are checked against their original grants.
+- The [runtime guide](docs/ames-boundaries.md) describes the boundaries and test entry points. These changes have only been exercised locally.
+
+## Ames 2.0 stage six, local source only
+
+- The selected Astra model handles text, transcribed speech and authorized events. Local intent parsers, speech-name guessing, secondary conversation models and automatic fallback were removed. A missing or interrupted model stops new decisions. Existing deadlines and receipt reconciliation remain operational.
+- The relay checks the authenticated caller, explicit per-session grants, foreground or background access, destination and current versions. Assignments do not grant access. The Android app can grant, change or revoke access. A send requires separate confirmation of the current draft.
+- See [the architecture and regression guide](docs/ames-boundaries.md) for call paths, deterministic behavior and test entry points. These checks use isolated fixtures. They do not verify a live account, a real desktop window or a new Android build.
+
+## Earlier Ames 2.0 local implementation and integration checks
+
+- See [the usage and verification guide](docs/ames-2.md) for setup, test scope and limitations. No production deployment, package publication or physical device installation is part of this work.
+- The host, relay and shared protocol associate a request with a specific conversation, original message, turn and reply. Native Codex Desktop, Antigravity Sidecar and DSH Web integrations have separate capability checks. Unknown outcomes can be reconciled without resending. An unverified session remains available for reading and drafting.
+- The relay keeps project roles, evidence, reminders, follow-ups and opt-in briefings across restarts. It separates private conversation, long-term preferences and ledger data from project instructions. Owner commands and verbatim bodies have distinct parsing paths. A quoted reply banner cannot grant a model new tools.
+- The Android client provides conversation, messages and agenda tabs, original-message links, manual takeover, memory management, receipt review and separate notification preferences. Offline ledger retries are scoped to a pairing. Older entries without an owner remain local. Only static artwork is used. New phone credentials include the issuing relay and viewer ID in secure storage. In-flight pairing, log uploads and delayed read markers guard against a change of registration or an intervening update.
+- Submitted requests retain their deadline while awaiting confirmation from the host. A late receipt updates the same follow-up across chat clears, pauses and restarts. Ordinary notices navigate only to verified sources. Chat, voice and demo flows handle interruptions, draft edits and consent separately.
+- Named reply drafting uses only the chosen turn and the current instruction. A confirmed project handoff binds its assignment and original conversation. Outstanding receipts survive restarts and clearing chat. The phone warns if a manual reply would duplicate a pending submission.
+- Live and Realtime calls suppress work context and queued progress during quiet periods. Preference checks distinguish common contradictory statements from different subjects and conditions. Ordinary conversation has fewer paths into work tools.
+- Added focused tests covering identity changes, ambiguous targets, interrupted connections, privacy boundaries, stale and late receipts, duplicate updates, time changes, notification revocation and owner takeover. Desktop client observation and Android emulator checks use separate isolated fixtures.
+
 ## Current implemented difference
 
 - `apps/relay/src/server.ts`: associate each already-authenticated background notification socket with its device ID. Remove its subscription synchronously and close it when that registration is revoked/replaced. This is an internal lifecycle fix; no wire message, token type or database table is added.

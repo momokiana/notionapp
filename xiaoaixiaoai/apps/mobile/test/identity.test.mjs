@@ -1,11 +1,31 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { APP_DISPLAY_NAME, APP_PACKAGE_ID, APP_SCHEME, RELEASE_REPO, RELEASES_PAGE, apkAssetName, RELEASE_UPDATES_ENABLED } from "../../../packages/protocol/src/index.ts";
 import { updatesConfigured } from "../src/lib/update-policy.ts";
 
 const appRoot = new URL("../", import.meta.url);
 const text = (path) => readFile(new URL(path, appRoot), "utf8");
+
+test("home and chat share the verified Fleet Snowfluff still", async () => {
+  const asset = "assets/brand/fleet-snowfluff.png";
+  const png = await readFile(new URL(asset, appRoot));
+  assert.equal(png.readUInt32BE(16), 1000);
+  assert.equal(png.readUInt32BE(20), 1000);
+  // Matched against all four channels of the source frame in USER-ARTWORK.md.
+  assert.equal(createHash("sha256").update(png).digest("hex"),
+    "9ab53c378149a336f63bd18e4c80e7bcc24384ec8d944c8821dec6fbf106a4f0");
+  const directory = "src/components/companion/";
+  assert.ok((await text(directory + "PixelAemeath.tsx")).includes(asset));
+  const portrait = "assets/brand/aimisi-source.jpg";
+  assert.equal(createHash("sha256").update(await readFile(new URL(portrait, appRoot))).digest("hex"),
+    "949bfb2f604e88f4b303389a02930894812415eaa902ba5cb7c28bdae0597e10");
+  assert.ok((await text(directory + "SkyWindow.tsx")).includes(portrait));
+  for (const surface of ["SkyWindow", "SnowSignal"]) {
+    assert.match(await text(directory + surface + ".tsx"), /<PixelAemeath\b/);
+  }
+});
 
 test("小爱小爱 has an independent Android identity matching the shared link contract", async () => {
   const { expo } = JSON.parse(await text("app.json"));
@@ -25,6 +45,18 @@ test("小爱小爱 has an independent Android identity matching the shared link 
   assert.equal(sound.subarray(0, 4).toString(), "RIFF");
   assert.equal(sound.subarray(8, 12).toString(), "WAVE");
   assert.equal(apkAssetName("0.1.0"), "xiaoaixiaoai-0.1.0-android-arm64.apk");
+});
+
+test("the Android portrait has an explicit on-screen frame at its full source ratio", async () => {
+  const sky = await text("src/components/companion/SkyWindow.tsx");
+  const portrait = sky.match(/<Image\s[^>]*aimisi-source\.jpg[^>]*\/>/s)?.[0];
+  assert.ok(portrait && portrait.includes('resizeMode="contain"'));
+  // A React Native asset provides its own intrinsic height. Width plus
+  // aspectRatio alone displaced this image beyond its Android viewport.
+  const fraction = name => Number(portrait.match(new RegExp(name + ': "([0-9.]+)%"'))?.[1]) / 100;
+  const [left, top, width, height] = ["left", "top", "width", "height"].map(fraction);
+  assert.ok(left >= 0.5 && top >= 0 && left + width <= 1 && top + height <= 1);
+  assert.ok(Math.abs((width * 320) / (height * 232) - 762 / 1200) < 0.001);
 });
 
 test("the app icon and assistant portrait are derived from the chosen artwork, not upstream mascot assets", async () => {

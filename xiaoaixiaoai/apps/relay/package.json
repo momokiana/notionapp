@@ -1,6 +1,6 @@
 {
   "name": "@xiaoaixiaoai/relay",
-  "version": "0.3.8",
+  "version": "0.3.15",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
@@ -15,7 +15,7 @@
     "bootstrap": "node src/bootstrap.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.4.0",
+    "@earendil-works/pi-ai": "1.11.0",
     "@xiaoaixiaoai/protocol": "workspace:*",
     "@xiaoaixiaoai/update": "workspace:*",
     "proper-lockfile": "4.1.2",

@@ -28,6 +28,9 @@ import {
   type ServerFrame,
   type NotifyFrame,
   type AssistantConfirm,
+  type AssistantWorkCommand,
+  type AssistantReplyCorrection,
+  type PermissionCommand,
   type LogLevel,
   type LedgerTxDirection,
   type LedgerTxSource,
@@ -38,7 +41,9 @@ import { LedgerService } from "./ledger/service.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
-import { makeLlm, type Llm, type LlmProvider, type LlmTarget } from "./assistant/llm.ts";
+import { originOf, sameOrigin } from "./assistant/affairs.ts";
+import { parseReleaseReport } from "./assistant/release-verification.ts";
+import { isAstraModel, makeLlm, type Llm, type LlmProvider, type LlmTarget } from "./assistant/llm.ts";
 import { ModelConfigService } from "./assistant/model-config.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
 import { EventLog, levelsFrom, parseSince, redact, type EventInput } from "./eventlog.ts";
@@ -66,21 +71,23 @@ export interface RelayOptions {
   webDir?: string;
   /** Admin token: may mint pair codes. Required to bootstrap the first device. */
   adminToken?: string;
+  /** Report-only bearer token held by the trusted project delivery pipeline. */
+  releaseReportToken?: string;
   /** Public base URL put into pairing links, e.g. https://xiaoaixiaoai.example.com */
   publicUrl?: string;
   /** Trust X-Forwarded-For (set when behind Caddy/nginx). */
   trustProxy?: boolean;
   rpcTimeoutMs?: number;
   log?: (msg: string) => void;
-  /** Text assistant: models tried in order, each at its provider (see src/config.ts). */
+  /** Text assistant: only the explicitly selected Astra primary runs. */
   assistant?: { targets: LlmTarget[]; providers?: LlmProvider[]; name?: string; persona?: string; firstByteMs?: number };
   /** Injected model for tests; wins over `assistant`. */
   llm?: Llm;
-  /** Live voice (MOSS-Live or an OpenAI Realtime service); off when unset. */
+  /** Only local transcription/playback can carry a live call through the same Astra core. */
   live?: LiveConfig;
   /** Timing overrides for tests. */
-  assistantTiming?: Omit<AssistantOptions, "store" | "host" | "llm" | "model" | "name" | "persona" | "voice" | "confirm">;
-  /** Whether the assistant asks before acting until the app changes it (POCKET_ASSISTANT_CONFIRM). Default `never`. */
+  assistantTiming?: Omit<AssistantOptions, "store" | "host" | "llm" | "model" | "name" | "persona" | "voice" | "confirm" | "releaseReportsEnabled">;
+  /** Legacy configuration. Cannot turn off confirmation for outgoing messages. */
   assistantConfirm?: AssistantConfirm;
 }
 
@@ -98,6 +105,8 @@ interface Pending {
   timer: NodeJS.Timeout;
   /** Private target IDs and exact routed socket for a viewer's DSH dispatch. */
   runtimeTask?: { dispatch: RuntimeTaskDispatch; target: Conn };
+  /** Acknowledgement may arrive after a tab was reused for another session. */
+  touch?: { key: string; session?: string; origin: ReturnType<typeof originOf> };
   /** For the log. */
   method: string;
   from: string;
@@ -163,6 +172,7 @@ export class Relay {
   readonly events: EventLog;
   private notifyWss: WebSocketServer;
   private notifySubs = new Set<{ ws: WebSocket; deviceId: string; alive: boolean }>();
+  private liveCall?: { ws: WebSocket; deviceId: string };
   private runtimeTaskUploadRate = new RuntimeTaskUploadRate();
   readonly ledger: LedgerService;
   readonly assistant: Assistant;
@@ -198,10 +208,10 @@ export class Relay {
     const initialTargets = this.modelConfig.targets();
     const llm =
       opts.llm ??
-      (initialTargets.length
+      (isAstraModel(initialTargets[0]?.model)
         ? this.buildLlm(initialTargets)
         : undefined);
-    const hasVoice = Boolean(opts.live && (opts.live.provider === "local" || opts.live.apiKey));
+    const hasVoice = opts.live?.provider === "local";
     this.assistant = new Assistant({
       store: this.store,
       llm,
@@ -211,6 +221,7 @@ export class Relay {
       voice: hasVoice,
       chatVoice: opts.live?.provider === "local",
       confirm: opts.assistantConfirm,
+      releaseReportsEnabled: Boolean(opts.releaseReportToken),
       ...opts.assistantTiming,
       host: {
         devices: () => this.devices(),
@@ -281,6 +292,31 @@ export class Relay {
     const rawPathname = url.pathname || "/";
     const path = rawPathname.replace(/\/+$/, "") || "/";
 
+    if (path === "/v1/assistant/release-reports") {
+      const key = this.opts.releaseReportToken;
+      if (!key) sendError(res, 404, "not_found", "发布报告入口未启用");
+      else if (!safeEqual(req.headers.authorization ?? "", `Bearer ${key}`)) {
+        sendError(res, 401, "unauthorized", "需要发布流水线报告令牌");
+      } else if (req.method === "GET") {
+        sendJson(res, 200, { releases: this.assistant.releaseJobs() });
+      } else if (req.method === "POST") {
+        let report;
+        try {
+          report = parseReleaseReport(await readJson(req, 32 * 1024));
+        } catch (e) {
+          sendError(res, 400, "bad_request", (e as Error).message);
+          return;
+        }
+        try {
+          this.assistant.submitReleaseReport(report);
+          sendJson(res, 202, { accepted: true });
+        } catch (e) {
+          sendError(res, 409, "bad_request", (e as Error).message);
+        }
+      } else sendError(res, 404, "not_found", "发布报告入口不支持此方法");
+      return;
+    }
+
     // Desktop Web / PWA client served at `/app/`.
     if ((req.method === "GET" || req.method === "HEAD") && (path === "/app" || path.startsWith("/app/"))) {
       if (rawPathname === "/app") {
@@ -326,7 +362,7 @@ export class Relay {
         online: this.conns.size,
         // Which services are configured (names only, never keys or addresses).
         assistant: [...new Set(activeTargets.map((t) => t.provider))],
-        voice: this.opts.live ? (this.opts.live.provider ?? "moss-live") : null,
+        voice: this.opts.live?.provider === "local" ? "local" : null,
       });
       return;
     }
@@ -479,6 +515,10 @@ export class Relay {
         sendError(res, 404, "not_found", "这个加入请求已经过期或处理过了，让对方重新显示二维码");
         return;
       }
+      if (join.req.kind === "viewer" && auth !== "admin" && !this.store.mayPairViewer(auth.id)) {
+        sendError(res, 403, "forbidden", "请用已配对手机或管理员身份处理新手机的加入请求。");
+        return;
+      }
       if (req.method === "GET") {
         sendJson(res, 200, join.req);
         return;
@@ -507,6 +547,10 @@ export class Relay {
       }
       const body = (await readJson(req)) ?? {};
       const kind = body.kind === "host" || body.kind === "viewer" ? (body.kind as DeviceKind) : undefined;
+      if (kind !== "host" && auth !== "admin" && !this.store.mayPairViewer(auth.id)) {
+        sendError(res, 403, "forbidden", "请用已配对手机或管理员身份添加手机。添加电脑请指定 host。");
+        return;
+      }
       const ttlSec = typeof body.ttlSec === "number" ? body.ttlSec : undefined;
       const row = this.store.createPairCode({ kind, ttlSec, createdBy: auth === "admin" ? "admin" : auth.id });
       const out: PairCode = { code: row.code, expiresAt: row.expiresAt, link: pairLink(this.publicUrl(req), row.code) };
@@ -530,6 +574,10 @@ export class Relay {
         return;
       }
       const id = m[1]!;
+      if (auth !== "admin" && auth.kind === "host" && this.store.getDevice(id)?.kind === "viewer") {
+        sendError(res, 403, "forbidden", "请用已配对手机或管理员身份移除手机。");
+        return;
+      }
       if (!this.removeDevice(id, `revoked by ${auth === "admin" ? "admin" : auth.id}`)) {
         sendError(res, 404, "not_found", "没有这个设备");
         return;
@@ -640,13 +688,16 @@ export class Relay {
         return;
       }
       const download = url.searchParams.get("download") === "1";
-      const safeFilename = media.name.replace(/["\\\r\n]/g, "_");
+      const name = media.name.replace(/[/\\\x00-\x1f\x7f]/g, "_");
+      const fallback = name.replace(/[^\x20-\x7e]|["%]/g, "_");
+      const encoded = encodeURIComponent(Buffer.from(name).toString("utf8"))
+        .replace(/['()*]/g, (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
       res.writeHead(200, {
         "Content-Type": media.mime,
         "Content-Length": String(media.bytes),
         "Cache-Control": "private, max-age=86400",
         "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${safeFilename}"`,
+        "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${fallback}"; filename*=UTF-8''${encoded}`,
       });
       res.end(req.method === "HEAD" ? undefined : media.data);
       return;
@@ -852,10 +903,28 @@ export class Relay {
           this.events.record({
             kind: "ledger",
             level: out.duplicate ? "debug" : "info",
-            msg: `wechat_notify ${out.duplicate ? "duplicate" : "recorded"} ${out.transaction.direction} ${(out.transaction.amountCents / 100).toFixed(2)}`,
-            data: { txId: out.transaction.id, title: out.transaction.title, duplicate: out.duplicate },
+            msg: `wechat_notify ${out.duplicate ? "duplicate" : "recorded"}`,
+            data: { txId: out.transaction.id, duplicate: out.duplicate },
           });
-          if (!out.duplicate) this.assistant.onLedgerCapture(out);
+          if (!out.duplicate) {
+            const version = this.ledger.captureVersion(out.transaction.id);
+            let suppressed = false;
+            try {
+              const alert = await this.assistant.onLedgerCapture(out);
+              if (alert === "suppressed") suppressed = true;
+              else if (alert) out.alert = alert;
+            } catch {
+              suppressed = true;
+              this.events.record({ kind: "ledger", level: "warn", msg: "wechat_notify announcement failed", data: { txId: out.transaction.id } });
+            }
+            if (suppressed || !version || this.ledger.captureVersion(out.transaction) !== version) {
+              // Android must acknowledge this exact upload without posting a stale alert.
+              sendJson(res, 200, {
+                duplicate: false, transaction: { externalId: out.transaction.externalId }, announcementsSuppressed: true,
+              });
+              return;
+            }
+          }
         }
         sendJson(res, 200, out);
       } catch (e) {
@@ -895,17 +964,75 @@ export class Relay {
 
   private async handleAssistant(req: IncomingMessage, res: ServerResponse, path: string, auth: Device | "admin"): Promise<void> {
     const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
+    const payload = req.method === "POST" || req.method === "PUT" || req.method === "PATCH"
+      ? await readJson(req, path === "/v1/assistant/voice" ? 4 * 1024 * 1024 : MAX_BODY) : null;
+    // Pairing can be revoked during a slow body upload. Revalidate before dispatch.
+    if (!this.assistant.permissions.owner(asker.id)) {
+      sendError(res, 401, "unauthorized", "手机授权已失效。");
+      return;
+    }
     if (req.method === "GET" && path === "/v1/assistant") {
-      sendJson(res, 200, this.assistant.state());
+      sendJson(res, 200, this.assistant.state(asker.id));
+      return;
+    }
+    if (req.method === "POST" && ["/v1/assistant/work", "/v1/assistant/interrupt", "/v1/assistant/exclude-reply"].includes(path)) {
+      try {
+        if (path === "/v1/assistant/work") this.assistant.controlWork(asker.id, payload as unknown as AssistantWorkCommand);
+        else if (path === "/v1/assistant/exclude-reply") this.assistant.excludeReply(asker.id, payload as unknown as AssistantReplyCorrection);
+        else this.assistant.interrupt(asker.id, payload?.id);
+        sendJson(res, 200, this.assistant.state(asker.id));
+      } catch (error) { sendError(res, 409, "bad_request", (error as Error).message); }
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/permissions") {
+      try {
+        this.assistant.permissions.change(asker.id, payload as PermissionCommand);
+        this.toViewers({ type: "assistant_reset" });
+        sendJson(res, 200, this.assistant.state(asker.id));
+      } catch (error) { sendError(res, 409, "bad_request", (error as Error).message); }
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/compose") {
+      try {
+        const { agent, session, replyId, instruction } = payload ?? {};
+        if (typeof agent !== "string" || typeof session !== "string" || typeof replyId !== "string" || typeof instruction !== "string") throw new Error("拟稿参数不完整。");
+        sendJson(res, 200, { item: await this.assistant.compose(agent, session, replyId, instruction, asker) });
+      } catch (error) { sendError(res, 409, "bad_request", (error as Error).message); }
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/affairs") {
+      try {
+        await this.assistant.manage(payload as import("@xiaoaixiaoai/protocol").AffairCommand, asker.id);
+        sendJson(res, 200, this.assistant.state(asker.id));
+      } catch (error) { sendError(res, 409, "bad_request", (error as Error).message); }
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
-      const text = str((await readJson(req))?.text, 4000)?.trim();
-      if (!text) {
+      const text = payload?.text;
+      if (typeof text==="string" && text.length>4000) {
+        sendError(res, 400, "bad_request", "消息超过四千字，请缩短后再发。");
+        return;
+      }
+      if (typeof text!=="string" || !text.trim()) {
         sendError(res, 400, "bad_request", "消息是空的");
         return;
       }
       sendJson(res, 200, { item: this.assistant.say(text, asker) });
+      return;
+    }
+    if (req.method === "POST" && path === "/v1/assistant/reply-drafts") {
+      const { itemId, replyId, instruction } = payload ?? {};
+      if (typeof itemId !== "string" || !itemId || typeof replyId !== "string" || !replyId ||
+        typeof instruction !== "string" || !instruction.trim() || instruction.length > 2000) {
+        sendError(res, 400, "bad_request", "请选择原消息，并用 1 到 2000 个字说明怎么回复。");
+        return;
+      }
+      try {
+        const item = await this.assistant.prepareReply({ itemId, replyId, instruction: instruction.trim() }, asker);
+        sendJson(res, 200, { item });
+      } catch (e) {
+        sendError(res, 409, "bad_request", (e as Error).message);
+      }
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/voice/warmup") {
@@ -914,7 +1041,7 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/voice") {
-      const body = await readJson(req, 4 * 1024 * 1024);
+      const body = payload;
       const audioBase64 = typeof body?.audioBase64 === "string" ? body.audioBase64.trim() : "";
       if (!audioBase64 || audioBase64.length > 3_600_000) {
         sendError(res, 400, "bad_request", "音频数据无效或超过 60 秒限制");
@@ -935,14 +1062,21 @@ export class Relay {
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/speak") {
-      const body = await readJson(req);
-      const itemId = str(body?.itemId, 120)?.trim();
-      const text = str(body?.text, 4000)?.trim();
-      if (!itemId && !text) {
-        sendError(res, 400, "bad_request", "需要 itemId 或 text");
+      const { itemId, text, adviceVersion } = payload ?? {};
+      // No clipping or falling back to the full answer on an invalid
+      // section, including an old request carrying a combined transcript.
+      if (typeof itemId !== "string" || !itemId.trim() || itemId.length > 120 ||
+          (text !== undefined && (typeof text !== "string" || !text.trim())) ||
+          (adviceVersion !== undefined && (typeof adviceVersion !== "string" || !adviceVersion))) {
+        sendError(res, 409, "bad_request", "请从原消息重新播放。");
         return;
       }
-      const started = this.assistant.speakItem(itemId || "manual", text);
+      const line = this.assistant.playbackText(itemId, text?.trim(), adviceVersion);
+      if (!line) {
+        sendError(res, 409, "bad_request", "请从原消息重新播放。");
+        return;
+      }
+      const started = this.assistant.speakItem(itemId, line, undefined, adviceVersion);
       if (!started) {
         sendError(res, 503, "offline", "电脑未在线或未开启本地语音服务");
         return;
@@ -961,15 +1095,15 @@ export class Relay {
         return;
       }
       if (req.method === "POST") {
-        const body = await readJson(req);
+        const body = payload;
         const hasConfirm = body != null && Object.hasOwn(body, "confirm");
         const hasReplyMode = body != null && Object.hasOwn(body, "replyMode");
         if (!hasConfirm && !hasReplyMode) {
           sendError(res, 400, "bad_request", "需要提供 confirm 或 replyMode");
           return;
         }
-        if (hasConfirm && body!.confirm !== "never" && body!.confirm !== "always") {
-          sendError(res, 400, "bad_request", "confirm 需要是 never 或 always");
+        if (hasConfirm && body!.confirm !== "explicit" && body!.confirm !== "always") {
+          sendError(res, 400, "bad_request", "请选择明确委托时直接发送或逐条确认。");
           return;
         }
         if (hasReplyMode && body!.replyMode !== "text" && body!.replyMode !== "voice") {
@@ -977,22 +1111,29 @@ export class Relay {
           return;
         }
         const by = auth === "admin" ? "admin" : auth.name;
-        let settings = this.assistant.settings();
-        if (hasConfirm) settings = this.assistant.setConfirm(body!.confirm as "never" | "always", by);
+        let settings = hasConfirm ? this.assistant.setConfirm(body!.confirm as AssistantConfirm, by) : this.assistant.settings();
         if (hasReplyMode) settings = this.assistant.setReplyMode(body!.replyMode as "text" | "voice", by);
         sendJson(res, 200, settings);
         return;
       }
     }
     const am = /^\/v1\/assistant\/actions\/([A-Za-z0-9_-]{1,40})$/.exec(path);
+    if (am && req.method === "PATCH") {
+      try {
+        const text = payload?.text;
+        if (typeof text !== "string") throw new Error("请填写正文。");
+        sendJson(res, 200, { item: this.assistant.editDraft(am[1]!, text) });
+      } catch (error) { sendError(res, 409, "bad_request", (error as Error).message); }
+      return;
+    }
     if (am && req.method === "POST") {
-      const decision = (await readJson(req))?.decision;
+      const decision = payload?.decision;
       if (decision !== "confirm" && decision !== "cancel") {
         sendError(res, 400, "bad_request", "decision 需要是 confirm 或 cancel");
         return;
       }
       try {
-        sendJson(res, 200, { item: await this.assistant.decide(am[1]!, decision) });
+        sendJson(res, 200, { item: await this.assistant.decide(am[1]!, decision, asker.id) });
       } catch (e) {
         sendError(res, 404, "not_found", (e as Error).message);
       }
@@ -1021,7 +1162,7 @@ export class Relay {
         return;
       }
       if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
-        const body = await readJson(req);
+        const body = payload;
         if (!body || typeof body !== "object") {
           sendError(res, 400, "bad_request", "需要 JSON 对象");
           return;
@@ -1048,22 +1189,23 @@ export class Relay {
         sendJson(
           res,
           200,
-          this.assistant.memory.list({
+          { ...this.assistant.memory.list({
             category: sp.get("category") ?? undefined,
             q: sp.get("q") ?? undefined,
             limit: Number.isFinite(limit) ? limit : undefined,
-          }),
+          }), version: this.store.memoryVersion() },
         );
         return;
       }
       if (req.method === "POST") {
-        const body = await readJson(req);
+        const body = payload;
         if (!body || typeof body !== "object") {
           sendError(res, 400, "bad_request", "需要 JSON 对象");
           return;
         }
         try {
           const resMem = this.assistant.memory.remember({
+            preventConflict: body.preventConflict === true,
             category: body.category,
             slotKey: body.slotKey ?? body.slot_key,
             content: body.content,
@@ -1081,6 +1223,11 @@ export class Relay {
         return;
       }
       if (req.method === "DELETE") {
+        const previous = new URL(req.url ?? path, "http://relay").searchParams.get("previous");
+        if (previous !== this.store.memoryVersion()) {
+          sendError(res, 409, "bad_request", "记忆列表已变化，请重新核对后再确认清空。");
+          return;
+        }
         const removed = this.assistant.memory.clear();
         this.assistant.notifyMemoriesChanged();
         sendJson(res, 200, { ok: true, removed });
@@ -1090,13 +1237,14 @@ export class Relay {
     const mm = /^\/v1\/assistant\/memories\/([A-Za-z0-9_-]{1,64})$/.exec(path);
     if (mm) {
       if (req.method === "PATCH" || req.method === "PUT") {
-        const body = await readJson(req);
+        const body = payload;
         if (!body || typeof body !== "object") {
           sendError(res, 400, "bad_request", "需要 JSON 对象");
           return;
         }
         try {
           const item = this.assistant.memory.update(mm[1]!, {
+            previous: body.previous,
             ...(Object.hasOwn(body, "category") ? { category: body.category } : {}),
             ...(Object.hasOwn(body, "slotKey") || Object.hasOwn(body, "slot_key") ? { slotKey: body.slotKey ?? body.slot_key } : {}),
             ...(Object.hasOwn(body, "content") ? { content: body.content } : {}),
@@ -1108,12 +1256,20 @@ export class Relay {
           sendJson(res, 200, { item });
         } catch (e) {
           const msg = (e as Error).message;
-          sendError(res, msg.includes("没有找到") ? 404 : 400, msg.includes("没有找到") ? "not_found" : "bad_request", msg);
+          sendError(res, msg.includes("没有找到") ? 404 : msg.includes("已经变化") ? 409 : 400, msg.includes("没有找到") ? "not_found" : "bad_request", msg);
         }
         return;
       }
       if (req.method === "DELETE") {
-        const out = this.assistant.memory.forget({ id: mm[1]! });
+        const previous = new URL(req.url ?? path,"http://relay").searchParams.get("previous");
+        let out;
+        try {
+          if (!previous || !Number.isSafeInteger(Number(previous))) throw new Error("请核对记忆版本后再删除。");
+          out = this.assistant.memory.forget({id:mm[1]!,previous:Number(previous)});
+        } catch(e) {
+          sendError(res,409,"bad_request",(e as Error).message);
+          return;
+        }
         if (!out.removed) {
           sendError(res, 404, "not_found", "没有这条记忆");
           return;
@@ -1236,12 +1392,8 @@ export class Relay {
         todayRemainingCents: ledgerState.plan.todayRemainingCents,
         txCount: ledgerState.recentTransactions.length,
       },
-      voice: live
-        ? live.provider === "local"
-          ? { provider: "local", model: live.model, endpoint: "local-host" }
-          : live.apiKey
-            ? { provider: live.provider ?? "moss-live", model: live.model, endpoint: hostOf(live.url) }
-            : null
+      voice: live?.provider === "local"
+        ? { provider: "local", model: live.model, endpoint: "local-host" }
         : null,
       last24h: { warn: trouble.filter((e) => e.level === "warn").length, error: trouble.filter((e) => e.level === "error").length },
       actions: assistantState.items
@@ -1311,7 +1463,7 @@ export class Relay {
   private applyModelRuntime(summary: string): void {
     const targets = this.modelConfig.targets();
     if (!this.opts.llm) {
-      const nextLlm = targets.length ? this.buildLlm(targets) : undefined;
+      const nextLlm = isAstraModel(targets[0]?.model) ? this.buildLlm(targets) : undefined;
       this.assistant.setModelRuntime(nextLlm, targets[0]?.model);
     }
     this.events.record({
@@ -1486,7 +1638,12 @@ export class Relay {
       this.notifySubs.delete(sub);
       sub.ws.close(4001, "revoked");
     }
-    this.agents.delete(id);
+    if (this.agents.delete(id)) this.assistant.onHostOffline(id);
+    if (this.liveCall?.deviceId === id) {
+      this.liveCall.ws.close(4001, "revoked");
+      endAllCalls();
+    }
+    this.toViewers({ type: "assistant_reset" });
     this.broadcast({ type: "device_removed", seq: ++this.seq, id });
     return true;
   }
@@ -1565,13 +1722,14 @@ export class Relay {
       return;
     }
     const live = this.opts.live;
-    const voiceEnabled = Boolean(live && (live.provider === "local" || live.apiKey));
-    if (!live || !voiceEnabled) {
-      socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+    if (live?.provider !== "local") {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n实时通话需开启本地语音转写和播报。请先用文字与爱弥斯对话。");
       return;
     }
     this.notifyWss.handleUpgrade(req, socket, head, (ws) => {
       this.log(`live: call from "${auth.name}" (${auth.id})`);
+      this.liveCall = { ws, deviceId: auth.id };
+      ws.once("close", () => { if (this.liveCall?.ws === ws) this.liveCall = undefined; });
       startCall(ws, auth.id, live, this.assistant, this.log);
     });
   }
@@ -1616,6 +1774,13 @@ export class Relay {
     if (prev) {
       // A newer connection of the same device wins.
       this.conns.delete(device.id);
+      if (device.kind === "host") {
+        this.failPendingFor(device.id);
+        if (this.agents.delete(device.id)) {
+          this.assistant.onHostOffline(device.id);
+          this.broadcast({ type: "agents", seq: ++this.seq, deviceId: device.id, agents: [] });
+        }
+      }
       prev.ws.close(4000, "replaced");
       // Before this connection's frames: a phone subscribes again right away, often with the same ids.
       this.endStreams(prev);
@@ -1650,6 +1815,7 @@ export class Relay {
       this.endStreams(conn);
       this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
       if (this.agents.delete(device.id)) {
+        this.assistant.onHostOffline(device.id);
         this.broadcast({ type: "agents", seq: ++this.seq, deviceId: device.id, agents: [] });
       }
       const d = this.store.getDevice(device.id);
@@ -1728,21 +1894,11 @@ export class Relay {
             this.store.bindRuntimeTask({ hostId: conn.device.id, ...dispatch }, p.caller.device.id, Date.now());
           } catch { /* Notice persistence is best-effort; leave the real RPC result unchanged and private. */ }
         }
-        if (
-          !("resolve" in p.caller) &&
-          p.caller.device.kind === "viewer" &&
-          frame.error === undefined &&
-          (p.method === "terminal.send" || p.method === "terminal.keys") &&
-          p.params &&
-          typeof p.params === "object"
-        ) {
-          const rawAgent = (p.params as Record<string, unknown>).agent;
-          if (typeof rawAgent === "string" && rawAgent) {
-            const key = rawAgent.includes("/")
-              ? rawAgent
-              : (this.agents.get(conn.device.id)?.find((a) => a.localId === rawAgent || a.key === rawAgent)?.key ?? `${conn.device.id}/${rawAgent}`);
-            this.assistant.noteUserTouch(key);
-          }
+        const touch = p.touch;
+        if (touch && frame.error === undefined) {
+          const current = this.agents.get(conn.device.id)?.find((a) => a.key === touch.key);
+          if (current && !current.isShell && current.sessionKey === touch.session && sameOrigin(touch.origin, current))
+            this.assistant.noteUserTouch(touch.key);
         }
         this.rpcEvent(p, frame.error);
         if ("resolve" in p.caller) {
@@ -1863,7 +2019,16 @@ export class Relay {
       this.rpcEvent(audit, error);
       fail(error);
     }, Math.max(this.opts.rpcTimeoutMs ?? 30_000, SLOW_RPC_MS[method] ?? 0));
-    this.pending.set(id, { ...audit, caller, callerId, timer, runtimeTask: dispatch && { dispatch, target } });
+    let touch: Pending["touch"];
+    if (caller.device.kind === "viewer" && (method === "terminal.send" || method === "terminal.keys")) {
+      const requested = (params as { agent?: unknown } | null)?.agent;
+      if (typeof requested === "string" && requested) {
+        const candidates = this.agents.get(to)?.filter((a) => a.key === requested || a.localId === requested);
+        const a = candidates?.length === 1 ? candidates[0] : undefined;
+        if (a && !a.isShell) touch = { key: a.key, session: a.sessionKey, origin: originOf(a) };
+      }
+    }
+    this.pending.set(id, { ...audit, caller, callerId, timer, touch, runtimeTask: dispatch && { dispatch, target } });
     this.send(target, { type: "rpc", id, from, method, params });
   }
 
@@ -1944,7 +2109,7 @@ export class Relay {
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": Buffer.byteLength(data) });
   res.end(data);
 }
 

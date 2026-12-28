@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import {
   isRuntimeId, isRuntimeRequestId, RUNTIME_SESSION_TEXT_LIMIT,
-  type RuntimeProject, type RuntimeSession, type RuntimeSessionReceipt, type RuntimeSessionSend,
+  type RuntimeSessionDetail, type RuntimeSessionMessage, type RuntimeProject, type RuntimeSession, type RuntimeSessionReceipt, type RuntimeSessionSend,
 } from "@xiaoaixiaoai/protocol";
 
 const OPERATION_MS = 8_000;
@@ -50,6 +51,8 @@ interface AllowedThread {
   projectTitle: string;
   /** Explicit write grant; the operator must prevent concurrent input from other clients. */
   canSend?: boolean;
+  /** Exact working directory attested for this client's already-open window. */
+  verifiedWindowCwd?: string;
 }
 
 interface CodexRuntimeOptions {
@@ -61,8 +64,8 @@ interface CodexRuntimeOptions {
 interface AppServerParams {
   initialize: { clientInfo: { name: string; title: string; version: string } };
   "thread/loaded/list": Record<string, never>;
-  "thread/read": { threadId: string; includeTurns: false };
-  "turn/start": { threadId: string; input: [{ type: "text"; text: string }] };
+  "thread/read": { threadId: string; includeTurns: boolean };
+  "turn/start": { threadId: string; clientUserMessageId?: string; input: [{ type: "text"; text: string }] };
 }
 
 interface Pending {
@@ -117,6 +120,43 @@ function readThread(value: unknown, expectedId: string): { title: string; state:
   return { title: label(thread.name, `Codex ${expectedId}`), state: stateOf(thread.status) };
 }
 
+function readConversation(value: unknown, t: AllowedThread, limit: number): RuntimeSessionDetail {
+  const thread = record(record(value)?.thread);
+  if (thread?.id !== t.id || !Array.isArray(thread.turns) || (t.verifiedWindowCwd && thread.cwd !== t.verifiedWindowCwd)) {
+    throw new CodexRuntimeError("thread_state_unverified");
+  }
+  const state = stateOf(thread.status);
+  const messages: RuntimeSessionMessage[] = [];
+  const seen = new Set<string>();
+  let complete = true;
+  for (const raw of thread.turns) {
+    const turn = record(raw);
+    if (!isRuntimeId(turn?.id) || !Array.isArray(turn?.items) || seen.has(turn.id)) throw new CodexRuntimeError("protocol_error");
+    seen.add(turn.id);
+    if (turn.itemsView !== undefined && turn.itemsView !== "full") throw new CodexRuntimeError("thread_state_unverified");
+    const before = messages.length;
+    for (const entry of turn.items) {
+      const item = record(entry);
+      if (item?.type !== "userMessage" && item?.type !== "agentMessage") continue;
+      const user = item.type === "userMessage";
+      const parts = Array.isArray(item.content) ? item.content.map(record) : [];
+      const text = user ? parts.filter(x => x?.type === "text").map(x => x?.text).join("") : item.text;
+      if (!isRuntimeId(item.id) || typeof text !== "string") throw new CodexRuntimeError("protocol_error");
+      const truncated = user && (!parts.length || parts.some(x => x?.type !== "text" || typeof x.text !== "string"));
+      const id = createHash("sha256").update(JSON.stringify([turn.id, item.id, item.type, text])).digest("hex");
+      messages.push({ id, turnId: turn.id, ...(user && isRuntimeRequestId(item.clientId) ? { clientId:item.clientId } : {}), role: user ? "user" : "assistant", text: text || "（非文字消息）",
+        ...(truncated || !text ? { truncated: true } : {}),
+        ...(!user && (turn.status !== "completed" || item.phase === "commentary") ? { partial: true } : {}),
+        ...(typeof turn.startedAt === "number" ? { ts: turn.startedAt * 1000 } : {}) });
+    }
+    complete = messages.length > before && !messages.at(-1)?.partial && !messages.at(-1)?.truncated &&
+      turn.status === "completed" && messages.at(-1)?.role === "assistant";
+  }
+  return { runtime: "codex", project: { id: t.projectId, title: t.projectTitle },
+    session: { id: t.id, title: label(thread.name, "Codex"), state, canSend: !!t.canSend && complete && state === "idle" },
+    pendingQuestions: [], messages: messages.slice(-limit) };
+}
+
 class Deadline {
   #controller = new AbortController();
   #end = performance.now() + OPERATION_MS;
@@ -134,12 +174,12 @@ class Deadline {
   }
 }
 
-function websocket(url: string, token?: string): WebSocket {
+function websocket(url: string, token?: string, history = false): WebSocket {
   try {
     return new WebSocket(url, {
       agent: false,
       followRedirects: false,
-      maxPayload: MAX_FRAME,
+      maxPayload: history ? 8 * 1024 * 1024 : MAX_FRAME,
       perMessageDeflate: false,
       ...(token === undefined ? {} : { headers: { Authorization: `Bearer ${token}` } }),
     });
@@ -188,11 +228,11 @@ class AppServerWire {
   #pending = new Map<number, Pending>();
   #changes = new Map<string, ThreadChange>();
 
-  constructor(url: string, token: string, deadline: Deadline, watch: (id: string) => boolean) {
+  constructor(url: string, token: string, deadline: Deadline, watch: (id: string) => boolean, history: boolean) {
     deadline.check();
     this.#deadline = deadline;
     this.#watch = watch;
-    this.#socket = websocket(url, token);
+    this.#socket = websocket(url, token, history);
     this.#ready = new Promise<void>((resolve, reject) => {
       this.#rejectReady = reject;
       this.#socket.once("open", () => { this.#rejectReady = undefined; resolve(); });
@@ -329,7 +369,7 @@ export class CodexRuntime {
   #threads = new Map<string, AllowedThread>();
   #operations = new Set<Deadline>();
   #writing = new Set<string>();
-  #uncertain = new Set<string>();
+  #uncertain = new Map<string, string>();
   #closed = false;
 
   constructor(options: CodexRuntimeOptions) {
@@ -345,24 +385,25 @@ export class CodexRuntime {
     for (const t of options.threads) {
       if (!t || !isRuntimeId(t.id) || this.#threads.has(t.id) || !isRuntimeId(t.projectId) ||
           typeof t.projectTitle !== "string" || t.projectTitle.length > 4_096 ||
+          (t.verifiedWindowCwd !== undefined && (typeof t.verifiedWindowCwd !== "string" || !t.verifiedWindowCwd.trim())) ||
           (t.canSend !== undefined && typeof t.canSend !== "boolean")) throw new CodexRuntimeError("invalid_config");
       const title = label(t.projectTitle, "Codex");
       const previous = titles.get(t.projectId);
       if (previous !== undefined && previous !== title) throw new CodexRuntimeError("invalid_config");
       titles.set(t.projectId, title);
       if (titles.size > MAX_PROJECTS) throw new CodexRuntimeError("invalid_config");
-      this.#threads.set(t.id, { id: t.id, projectId: t.projectId, projectTitle: title, canSend: t.canSend === true });
+      this.#threads.set(t.id, { id: t.id, projectId: t.projectId, projectTitle: title, canSend: t.canSend === true, verifiedWindowCwd: t.verifiedWindowCwd });
     }
   }
 
-  async #run<T>(watch: (id: string) => boolean, fn: (wire: AppServerWire) => Promise<T>): Promise<T> {
+  async #run<T>(watch: (id: string) => boolean, fn: (wire: AppServerWire) => Promise<T>, history = false): Promise<T> {
     if (this.#closed) throw new CodexRuntimeError("aborted");
     if (this.#operations.size >= MAX_OPERATIONS) throw new CodexRuntimeError("unavailable");
     const deadline = new Deadline();
     this.#operations.add(deadline);
     try {
       await requireAuthentication(this.#url, deadline);
-      const wire = new AppServerWire(this.#url, this.#token, deadline, watch);
+      const wire = new AppServerWire(this.#url, this.#token, deadline, watch, history);
       await wire.initialize();
       return await fn(wire);
     } finally {
@@ -412,7 +453,36 @@ export class CodexRuntime {
     });
   }
 
-  async send(input: RuntimeSessionSend): Promise<RuntimeSessionReceipt> {
+  enqueue(input: RuntimeSessionSend, after: string | null) {
+    return this.send(input, after);
+  }
+
+  originalWindow(projectId: string, sessionId: string): boolean {
+    const t = this.#threads.get(sessionId);
+    return !!t?.verifiedWindowCwd && t.projectId === projectId && t.canSend === true;
+  }
+
+  async recoverTurn(projectId: string, sessionId: string, requestId: string, text: string): Promise<string | undefined> {
+    const page = await this.detail(projectId, sessionId, 100);
+    const matches = page.messages.filter(m => m.role === "user" && m.clientId === requestId);
+    const m = matches[0];
+    if (matches.length !== 1 || !m?.turnId || m.truncated || m.text !== text) return;
+    if (this.#uncertain.get(sessionId) === requestId) this.#uncertain.delete(sessionId);
+    return m.turnId;
+  }
+
+  async detail(projectId: string, sessionId: string, limit = 60): Promise<RuntimeSessionDetail> {
+    const t = this.#threads.get(sessionId);
+    if (!t || t.projectId !== projectId) throw new CodexRuntimeError("thread_not_allowed");
+    return this.#run(id => id === sessionId, async wire => {
+      const loaded = await wire.loaded();
+      const page = readConversation(await wire.request("thread/read", { threadId: sessionId, includeTurns: true }), t, limit);
+      if (!loaded.has(sessionId) || wire.change(sessionId) || this.#uncertain.has(sessionId)) page.session.canSend = false;
+      return page;
+    }, true);
+  }
+
+  async send(input: RuntimeSessionSend, after?: string | null): Promise<RuntimeSessionReceipt> {
     const p = record(input);
     if (!p || Object.keys(p).some((key) => !["runtime", "projectId", "sessionId", "requestId", "text"].includes(key)) ||
         p.runtime !== "codex" || !isRuntimeId(p.projectId) || !isRuntimeId(p.sessionId) || !isRuntimeRequestId(p.requestId) ||
@@ -430,7 +500,12 @@ export class CodexRuntime {
       return await this.#run((id) => id === sessionId, async (wire) => {
         const started = performance.now();
         if (!(await wire.loaded()).has(sessionId)) throw new CodexRuntimeError("thread_not_loaded");
-        const snapshot = readThread(await wire.request("thread/read", { threadId: sessionId, includeTurns: false }), sessionId);
+        const raw = await wire.request("thread/read", { threadId: sessionId, includeTurns: after !== undefined });
+        const page = after === undefined ? undefined : readConversation(raw, t, 1);
+        if (page && (!this.originalWindow(projectId, sessionId) || !page.session.canSend || (page.messages.at(-1)?.id ?? null) !== after)) {
+          throw new CodexRuntimeError("thread_state_unverified");
+        }
+        const snapshot = page?.session ?? readThread(raw, sessionId);
         const changed = wire.change(sessionId);
         if (changed) throw new CodexRuntimeError(changed);
         if (snapshot.state === "inactive") throw new CodexRuntimeError("thread_not_loaded");
@@ -440,7 +515,7 @@ export class CodexRuntime {
         }
         // There is no atomic only-if-idle parameter. The explicit write grant
         // requires single-writer operation outside this fresh same-wire check.
-        const result = record(await wire.request("turn/start", { threadId: sessionId, input: [{ type: "text", text }] }));
+        const result = record(await wire.request("turn/start", { threadId: sessionId, ...(after !== undefined ? { clientUserMessageId: requestId } : {}), input: [{ type: "text", text }] }));
         const turn = record(result?.turn);
         if (turn?.status !== "inProgress" || !isRuntimeId(turn.id) ||
             (result?.threadId !== undefined && result.threadId !== sessionId) ||
@@ -448,9 +523,9 @@ export class CodexRuntime {
           throw new CodexRuntimeError("turn_acceptance_unknown");
         }
         return { accepted: true, requestId, receiptId: turn.id };
-      });
+      }, after !== undefined);
     } catch (error) {
-      if (error instanceof CodexRuntimeError && error.code === "turn_acceptance_unknown") this.#uncertain.add(sessionId);
+      if (error instanceof CodexRuntimeError && error.code === "turn_acceptance_unknown") this.#uncertain.set(sessionId, requestId);
       throw error;
     } finally {
       this.#writing.delete(sessionId);

@@ -1,5 +1,6 @@
 package dev.notifier.xiaoaixiaoai.bridge
 
+import java.security.MessageDigest
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
@@ -15,7 +16,14 @@ class Prefs(ctx: Context) {
     private val lock = Any()
   }
 
-  class Pairing(val server: String, val token: String)
+  class Pairing(val server: String, val token: String) {
+    // Pending data stays with the exact account, even on the same server.
+    // Do not copy the bearer token into a preference name, transaction or log.
+    val ledgerQueueKey: String by lazy {
+      val bytes = MessageDigest.getInstance("SHA-256").digest((server + "\u0000" + token).toByteArray(Charsets.UTF_8))
+      "wcPending." + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP or android.util.Base64.URL_SAFE)
+    }
+  }
   private val server: String? get() = p.getString("server", null)
   val token: String? get() = p.getString("token", null)
   val notify: Boolean get() = p.getBoolean("notify", false)
@@ -29,6 +37,19 @@ class Prefs(ctx: Context) {
   val ledgerSnapshot: String? get() = p.getString("ledgerSnapshot", null)
   fun setLedgerSnapshot(json: String?) = synchronized(lock) {
     p.edit().putString("ledgerSnapshot", json).apply()
+  }
+
+  fun syncLedger(pair: Pairing, enabled: Boolean, snapshot: String): Boolean = synchronized(lock) {
+    if (server != pair.server || token != pair.token) return@synchronized false
+    p.edit().putBoolean("ledgerEnabled", enabled)
+      .putString("ledgerSnapshot", if (enabled) snapshot else null).apply()
+    true
+  }
+
+  // Only local bookkeeping belongs in this block. Network I/O stays outside.
+  fun <T> withLedger(pair: Pairing, block: () -> T): T? = synchronized(lock) {
+    if (!ledgerEnabled || server != pair.server || token != pair.token) return@synchronized null
+    block()
   }
 
   data class WeChatCardLine(val text: String, val collapsedHintCount: Int = 0, val countDelta: Int = 0)
@@ -125,44 +146,41 @@ class Prefs(ctx: Context) {
     true
   }
 
-  fun enqueuePendingLedger(item: JSONObject) = synchronized(lock) {
-    val raw = p.getString("wcPendingQueue", "[]") ?: "[]"
-    val arr = try { JSONArray(raw) } catch (_: Throwable) { JSONArray() }
-    val ext = item.optString("externalId")
-    for (i in 0 until arr.length()) {
-      if (ext.isNotEmpty() && arr.optJSONObject(i)?.optString("externalId") == ext) return@synchronized
-    }
-    arr.put(item)
-    while (arr.length() > 50) arr.remove(0)
-    p.edit().putString("wcPendingQueue", arr.toString()).apply()
-  }
-
-  fun drainPendingLedger(): List<JSONObject> = synchronized(lock) {
-    val raw = p.getString("wcPendingQueue", "[]") ?: "[]"
-    p.edit().remove("wcPendingQueue").apply()
+  private fun pending(pair: Pairing): List<JSONObject> {
+    val raw = p.getString(pair.ledgerQueueKey, "[]") ?: "[]"
     val arr = try { JSONArray(raw) } catch (_: Throwable) { return emptyList() }
-    val out = ArrayList<JSONObject>(arr.length())
-    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(out::add)
-    out
+    return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
   }
 
-  fun restorePendingLedger(items: List<JSONObject>) = synchronized(lock) {
-    val existing = drainPendingLedger()
-    val merged = JSONArray()
-    val seen = HashSet<String>()
-    for (item in items + existing) {
-      val ext = item.optString("externalId")
-      if (ext.isEmpty() || seen.add(ext)) merged.put(item)
-      if (merged.length() >= 50) break
-    }
-    p.edit().putString("wcPendingQueue", merged.toString()).apply()
+  // Older versions used a shared "wcPendingQueue". Its ownership cannot be
+  // proven after a switch, so leave it untouched and never replay it here.
+  fun pendingLedger(pair: Pairing): List<JSONObject> = withLedger(pair) { pending(pair) } ?: emptyList()
+
+  fun enqueuePendingLedger(pair: Pairing, item: JSONObject) = synchronized(lock) {
+    val items = pending(pair)
+    val id = item.optString("externalId")
+    if (id.isEmpty() || items.any { it.optString("externalId") == id }) return@synchronized
+    p.edit().putString(pair.ledgerQueueKey, JSONArray((items + item).takeLast(50)).toString()).apply()
+  }
+
+  // Read without draining. A process exit or connection failure during sync
+  // must leave the unacknowledged entries available for this pairing only.
+  fun acknowledgeLedger(pair: Pairing, id: String) = synchronized(lock) {
+    val remaining = pending(pair).filterNot { it.optString("externalId") == id }
+    val edit = p.edit()
+    if (remaining.isEmpty()) edit.remove(pair.ledgerQueueKey)
+    else edit.putString(pair.ledgerQueueKey, JSONArray(remaining).toString())
+    edit.apply()
   }
   private val lastTs: Long get() = p.getLong("lastTs", 0L)
 
   fun configure(server: String?, token: String?, enabled: Boolean, kinds: Set<String>, name: String?) = synchronized(lock) {
     val edit = p.edit().putString("server", server).putString("token", token)
       .putBoolean("notify", enabled && !server.isNullOrEmpty() && !token.isNullOrEmpty()).putStringSet("kinds", kinds)
-    if (server != this.server || token != this.token) edit.remove("lastTs").remove("recentIds")
+    if (server != this.server || token != this.token) {
+      edit.remove("lastTs").remove("recentIds").remove("wcRecentKeys").remove("wcCardStates")
+        .remove("ledgerSnapshot").putBoolean("ledgerEnabled", false)
+    }
     if (!name.isNullOrEmpty()) edit.putString("assistantName", name)
     edit.apply()
   }
@@ -177,13 +195,13 @@ class Prefs(ctx: Context) {
   fun ledgerPairing(): Pairing? = synchronized(lock) {
     val s = server
     val t = token
-    if (!s.isNullOrEmpty() && !t.isNullOrEmpty()) Pairing(s, t) else null
+    if (ledgerEnabled && !s.isNullOrEmpty() && !t.isNullOrEmpty()) Pairing(s, t) else null
   }
 
   fun matches(pair: Pairing): Boolean = synchronized(lock) { notify && server == pair.server && token == pair.token }
 
   fun revoke(pair: Pairing) = synchronized(lock) {
-    if (matches(pair)) p.edit().putBoolean("notify", false).apply()
+    if (matches(pair)) p.edit().putBoolean("notify", false).putBoolean("ledgerEnabled", false).remove("ledgerSnapshot").apply()
   }
 
   fun since(pair: Pairing): Long? = synchronized(lock) {

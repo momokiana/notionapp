@@ -9,7 +9,7 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, { Easing, FadeOut, LinearTransition, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
-import type { Agent, Reminder, Supervision } from "@xiaoaixiaoai/protocol";
+import { sameProjectTarget, type Agent, type Reminder, type Supervision } from "@xiaoaixiaoai/protocol";
 import { cancelReminder, stopSupervision } from "../lib/assistant";
 import { useLive, useSettings } from "../lib/store";
 import { agentTitle, dueTime } from "../lib/format";
@@ -156,6 +156,9 @@ function SupervisionCard({ s, now, scale, agent, deviceName }: { s: Supervision;
   const [failed, setFailed] = useState<string | null>(null);
   const until = dueTime(s.expiresAt, now);
   const everyMin = Math.max(1, Math.round(s.checkEveryMs / 60_000));
+  const release = s.grants?.release;
+  const label = s.assignment ? `${s.assignment.project} · ${s.assignment.role}` : s.scope;
+  const target = !s.assignment || sameProjectTarget(s.assignment, agent) ? agent : undefined;
 
   async function stop() {
     setStopping(true);
@@ -183,14 +186,19 @@ function SupervisionCard({ s, now, scale, agent, deviceName }: { s: Supervision;
           <View style={{ backgroundColor: p.accentContainer, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 2 }}>
             <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 * scale }}>自主托管中</Text>
           </View>
-          {s.scope ? (
+          {label ? (
             <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 * scale, fontFamily: fonts.bodySemi }}>
-              {s.scope}
+              {label}
             </Text>
           ) : null}
         </View>
 
         <ClampedText text={s.goal} scale={scale} />
+        {s.handoff ? <ClampedText text={`验收：${s.handoff.acceptance}`} scale={scale} /> : null}
+        {s.handoff?.confirmBefore ? <ClampedText text={`等你拍板：${s.handoff.confirmBefore}`} scale={scale} /> : null}
+        {release ? (
+          <ClampedText text={`${!release.verification ? "旧版发布授权" : release.requested ? "已提交 · 等待发布后验收" : "已授权 · 等待发布前校验"}：${release.target} · ${release.condition}`} scale={scale} />
+        ) : null}
 
         <Text style={{ fontSize: 12.5 * scale, lineHeight: 18 * scale, color: p.muted }}>
           每 {everyMin} 分钟巡检 · 已 {s.turns}/{s.maxTurns} 轮 · {until.rel}截止（{until.abs}）
@@ -202,13 +210,13 @@ function SupervisionCard({ s, now, scale, agent, deviceName }: { s: Supervision;
           </Text>
         ) : null}
 
-        {s.agent ? <AgentStrip agent={agent} deviceName={agent ? deviceName(agent.deviceId) : undefined} scale={scale} /> : null}
+        {s.agent ? <AgentStrip agent={target} deviceName={target ? deviceName(target.deviceId) : undefined} scale={scale} /> : null}
         {failed ? <Text style={{ color: p.error, fontSize: 12.5 * scale, lineHeight: 18 * scale }}>没停掉：{failed}</Text> : null}
       </View>
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`停止自主托管：${s.scope || s.goal.slice(0, 24)}`}
+        accessibilityLabel={`停止自主托管：${label || s.goal.slice(0, 24)}`}
         accessibilityState={{ disabled: stopping, busy: stopping }}
         disabled={stopping}
         onPress={() => void stop()}
@@ -314,7 +322,7 @@ function AgentStrip({ agent, deviceName, scale }: { agent?: Agent; deviceName?: 
           </>
         ) : (
           <Text numberOfLines={2} style={{ color: p.faint, fontSize: 13 * scale, lineHeight: 18 * scale }}>
-            暂时找不到这个 agent
+            暂时找不到原会话
           </Text>
         )}
       </View>

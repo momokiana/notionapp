@@ -215,8 +215,8 @@ export const createRelayApi = (auth: StoredAuth) => ({
       token: auth.token,
       body: input,
     }),
-  deleteMemory: (id: string) =>
-    apiFetch<{ ok: boolean }>(auth.server, `/v1/assistant/memories/${encodeURIComponent(id)}`, {
+  deleteMemory: (id: string, previous: number) =>
+    apiFetch<{ ok: boolean }>(auth.server, `/v1/assistant/memories/${encodeURIComponent(id)}?previous=${previous}`, {
       token: auth.token,
       method: "DELETE",
     }),

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
+import { randomUUID } from "node:crypto";
+import { DshRuntime, RuntimeSessions, encodeRuntimeSessionKey } from "../src/runtime-sessions.ts";
 import { createRequire } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -141,13 +143,13 @@ fixtureTest("catalog is opt-in, bounded, ordered, and projects only metadata", a
   assert.equal(observed.headers["cache-control"], "no-store");
   assert.deepEqual(observed.body, { projects: [
     { id: "second", title: "Selected", sessions: [
-      { id: "cold", title: "Cold title", state: "inactive", canSend: false },
-      { id: "live", title: "Running title", state: "running", canSend: false },
-      { id: "migrating", title: "Old session", state: "attention", canSend: false },
+      { id: "cold", title: "Cold title", state: "inactive", canSend: false, updatedAt: 1 },
+      { id: "live", title: "Running title", state: "running", canSend: false, updatedAt: 1 },
+      { id: "migrating", title: "Old session", state: "attention", canSend: false, updatedAt: 1 },
     ] },
     { id: "first", title: "工作区 first", sessions: [
-      { id: "fork", title: "会话 fork", state: "idle", canSend: false },
-      { id: "locked", title: "Another session", state: "idle", canSend: false },
+      { id: "fork", title: "会话 fork", state: "idle", canSend: false, updatedAt: 1 },
+      { id: "locked", title: "Another session", state: "idle", canSend: false, updatedAt: 1 },
     ] },
   ] });
   assert.deepEqual((await f.send()).body, { error: "not_allowed" });
@@ -170,6 +172,23 @@ fixtureTest("20 configured projects share a 100-row catalog budget", async (t) =
   assert.equal(result.projects.flatMap((p) => p.sessions).length, 100);
   assert.equal(result.projects[8]?.sessions.length, 4);
   assert.equal(result.projects[9]?.sessions.length, 0);
+});
+
+fixtureTest("directory changes carry only native session timestamps, never a polling clock or transcript", async (t) => {
+  const f = await setup(t);
+  await f.start();
+  const native = f.items.find((item) => item.sessionId === "live")!;
+  const lookup = () => readDirectory(f, { view: "exact", sessionIds: ["live"] });
+  for (const updatedAt of [120_000, 120_000, 121_000, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    native.updatedAt = updatedAt;
+    const direct = await lookup();
+    const paged = await readDirectory(f, { view: "sessions", search: "live" });
+    assert.deepEqual(paged.entries, direct.entries);
+    assert.equal(paged.entries[0]!.session.updatedAt,
+      updatedAt > 0 && Number.isSafeInteger(updatedAt) ? updatedAt : undefined);
+    assert.doesNotMatch(JSON.stringify(paged), /private prompt|private transcript/);
+  }
+  assert.deepEqual(f.prompts, []);
 });
 
 fixtureTest("profile browse pages the whole registry by stable ID and searches only display metadata", async (t) => {
@@ -229,7 +248,7 @@ fixtureTest("profile browse pages the whole registry by stable ID and searches o
     assert.deepEqual(await readDirectory(f, { view: "sessions", search }), {
       view: "sessions", scope: "profile", entries: [{
         project: { id: last.id, title: last.title },
-        session: { id: needleId, title: "Late directory match", state: "inactive", canSend: false }, archived: false,
+        session: { id: needleId, title: "Late directory match", state: "inactive", canSend: false, updatedAt: 1 }, archived: false,
       }],
     });
   }
@@ -274,7 +293,7 @@ for (const scope of ["profile", "selected"] as const) {
     const byId = new Map(exact.entries.map((item) => [item.session.id, item]));
     assert.deepEqual(byId.get("fork"), {
       project: { id: "first", title: "工作区 first" },
-      session: { id: "fork", title: "会话 fork", state: "idle", canSend: false }, archived: false,
+      session: { id: "fork", title: "会话 fork", state: "idle", canSend: false, updatedAt: 1 }, archived: false,
     });
     assert.equal(byId.get("live")?.session.canSend, true);
     for (const [projectId, sessionId, archived] of [
@@ -321,7 +340,7 @@ fixtureTest("exact follow tracks a moved session without transferring its write 
   assert.deepEqual(await follow(), {
     view: "exact", scope: "profile", entries: [{
       project: { id: "second", title: "Selected" },
-      session: { id: "live", title: "Running title", state: "running", canSend: true }, archived: false,
+      session: { id: "live", title: "Running title", state: "running", canSend: true, updatedAt: 1 }, archived: false,
     }],
   });
   assert.equal((await f.send({ projectId: "first", sessionId: "locked" })).status, 403);
@@ -336,7 +355,7 @@ fixtureTest("exact follow tracks a moved session without transferring its write 
   assert.deepEqual(await follow(), {
     view: "exact", scope: "profile", entries: [{
       project: { id: "outside", title: "Invisible" },
-      session: { id: "live", title: "Running title", state: "running", canSend: false }, archived: false,
+      session: { id: "live", title: "Running title", state: "running", canSend: false, updatedAt: 1 }, archived: false,
     }],
   });
   assert.deepEqual((await readDirectory(f, { view: "sessions", projectId: "second", search: "live" })).entries, []);
@@ -575,7 +594,7 @@ test("installed Cordis Loader activates and disposes the file-URL plugin with sy
   const f = await setup(t);
   const manifest = JSON.parse(await readFile(dshPackage!, "utf8")) as { name: string; version: string };
   assert.equal(manifest.name, "@deepseek-ai/dsh");
-  assert.equal(manifest.version, "0.2.1-rc.3");
+  assert.ok(["0.2.1-rc.3", "0.3.0-rc.2"].includes(manifest.version));
   const resolveFromDsh = createRequire(dshPackage!).resolve;
   const installed = (name: string) => import(pathToFileURL(resolveFromDsh(name)).href);
   const { Context } = await installed("@deepseek-ai/cordis") as { Context: new () => {
@@ -830,4 +849,99 @@ fixtureTest("POST /v4/detail includes DSH command tool outputs/exit codes and pr
   assert.match(lastTool.text, /bash：npm test #12/);
   assert.match(lastTool.text, /exit=0/);
   assert.match(lastTool.text, /PASS 42\/42 tests/);
+});
+
+async function originalFixture(t:TestContext) {
+  const f = await setup(t);
+  const projectId="second", sessionId="live";
+  const events:Record<string,unknown>[] = [];
+  const log=(type:string,data:object)=>events.push({type,data,seq:events.length,time:1000+events.length});
+  const user=(rpcId:string,text:string)=>log("user/message",{source:{kind:"user",rpcId},content:[{type:"text",text}]});
+  const reply=(turn:number,text:string)=> log("assistant/message",{turn,step:0,message:{content:[{type:"text",text}]}});
+  const finish=(turn:number)=>log("turn/end",{turn,reason:{kind:"completed"}});
+  log("turn/start",{turn:1}); user(randomUUID(),"请查一下"); reply(1,"请说明范围"); finish(1);
+  const a=f.live.get(sessionId)!;
+  a.status="idle";
+  f.items.find(i=>i.sessionId===sessionId)!.running=false;
+  const inbox={nextStep:[] as unknown[],nextTurn:[] as unknown[]};
+  Object.assign(a,{inbox});
+  Object.assign(a.session,{snapshotEvents:()=>events});
+  await f.start({enableSend:true});
+  const open=()=>new RuntimeSessions("phone",{dsh:new DshRuntime(f.socketPath,[{projectId,sessionId}])},join(f.dir,"claims"));
+  const view=open();
+  const page=()=>view.detail({runtime:"dsh",projectId,sessionId});
+  const req={session:encodeRuntimeSessionKey("dsh",projectId,sessionId),agent:"dev/test",requestId:randomUUID(),
+    after:(await page()).messages.at(-1)!.id,input:"  第一行\n第二行  "};
+  t.after(()=>view.close());
+  return {...f,page,view,open,req,log,user,reply,finish,inbox};
+}
+
+fixtureTest("DSH original uses the active controller, binds rpcId and completed turn across restart, and fences replay",async t=>{
+  const f=await originalFixture(t);
+  assert.equal(f.view.originalWindow("dsh","second","live"),true);
+  assert.equal(f.view.originalWindow("dsh","first","live"),false);
+  assert.equal((await f.view.original(f.req,"relay",false)).status,"queued");
+  assert.deepEqual(f.prompts,[{sessionId:"live",mode:"queue",requestId:f.req.requestId,content:[{type:"text",text:f.req.input}]}]);
+  f.log("turn/start",{turn:2}); f.user(randomUUID(),f.req.input); f.reply(2,"手动输入"); f.finish(2);
+  assert.equal((await f.view.original(f.req,"relay",true)).status,"unknown");
+  f.log("turn/start",{turn:3}); f.user(f.req.requestId,f.req.input); f.reply(3,"执行中");
+  const resumed=f.open();t.after(()=>resumed.close());
+  const got=await resumed.original(f.req,"relay",true);
+  assert.equal(got.status,"accepted");
+  assert.equal((await f.page()).messages.at(-1)?.partial,true);
+  f.reply(3,"已核对"); f.finish(3);
+  const turn=(await f.page()).messages.filter(m=>m.turnId===got.turnId);
+  assert.deepEqual(turn.map(m=>m.text),[f.req.input,"执行中","已核对"]);
+  assert.equal(turn.at(-1)?.partial,undefined);
+  assert.equal(turn[1]?.partial,true);
+  assert.deepEqual(await resumed.original(f.req,"relay",false),got);
+  assert.equal(f.prompts.length,1);
+});
+
+fixtureTest("DSH original refuses pending approvals, busy inbox, stale heads and inactive targets without resuming",async t=>{
+  const f=await originalFixture(t);
+  const attempt=async()=>assert.equal((await f.view.original({...f.req,requestId:randomUUID()},"relay",false)).status,"rejected");
+  f.inbox.nextTurn.push({}); await attempt(); f.inbox.nextTurn.pop();
+  f.live.get("child")!.status="running"; await attempt(); f.live.get("child")!.status="idle";
+  f.log("approval/asked",{id:1}); await attempt(); f.log("approval/decided",{id:1});
+  f.log("turn/start",{turn:2}); f.user(randomUUID(),"电脑接手"); f.reply(2,"收到"); f.finish(2);
+  await attempt(); f.live.delete("live"); await attempt();
+  assert.equal(f.prompts.length,0);
+});
+
+fixtureTest("DSH 0.3 list registry excludes child sessions and keeps the original proof after a long tool run", async t => {
+  const f = await originalFixture(t);
+  Object.assign(f.ctx.agents, { roots: undefined, list: () => [...f.live.values()] });
+  const request = { ...f.req, requestId: randomUUID() };
+  assert.equal((await f.view.original(request, "relay", false)).status, "queued");
+  f.log("turn/start", { turn: 2 });
+  f.user(request.requestId, request.input);
+  for (let i = 0; i < 130; i++) f.log("tool/result", { message: { toolCallId: String(i), content: [] } });
+  f.reply(2, "处理完毕");
+  f.finish(2);
+  assert.equal((await f.view.original(request, "relay", true)).status, "accepted");
+  Object.assign(f.live.get("live")!.session.header, { origin: "subagent" });
+  await assert.rejects(f.page());
+  assert.equal(f.prompts.length, 1);
+});
+
+fixtureTest("a verified DSH original stays visible beyond the directory preview without widening the grant", async t => {
+  const f = await setup(t);
+  f.live.get("live")!.status = "idle";
+  f.items.find(item => item.sessionId === "live")!.running = false;
+  const ids = Array.from({length: 205}, (_, i) => `a-${String(i).padStart(3, "0")}`);
+  for (const id of ids) {
+    f.items.push(summary(id, id));
+    f.live.set(id, agent(id));
+    f.workspaces.get("first")!.sessionIds.push(id);
+  }
+  await f.start({ enableSend: true });
+  const adapter = new DshRuntime(f.socketPath, [{projectId:"second", sessionId:"live"},
+    {projectId:"second", sessionId:"archived"}, {projectId:"second",sessionId:"locked"}]);
+  const view = new RuntimeSessions("phone", {dsh:adapter}, join(f.dir,"claims"));
+  t.after(() => view.close());
+  const entries = await view.unifiedEntries();
+  assert.equal(entries.filter(e => e.session.id === "live").length,1);
+  assert.equal(entries.some(e => ["archived","locked","child"].includes(e.session.id)),false);
+  assert.equal(entries.length,81);
 });

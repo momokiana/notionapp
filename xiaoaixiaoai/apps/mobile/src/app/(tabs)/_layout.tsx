@@ -1,31 +1,36 @@
 import { Redirect, Tabs } from "expo-router";
 import type { BottomTabBarButtonProps } from "expo-router/js-tabs";
 import { Pressable, View } from "react-native";
-import { LinearGradient } from "expo-linear-gradient";
+import { WingHeart } from "../../components/companion/WingHeart";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
-import { useSettings, useLive, allAgents } from "../../lib/store";
+import { useSettings } from "../../lib/store";
+import { Decisions, useDecisionQueue } from "../../lib/attention";
 import { useAssistant } from "../../lib/assistant";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { usePalette } from "../../theme/theme";
 import { fonts } from "../../theme/tokens";
 
-/** The selected tab sits on a small blue-to-pink pill. */
-function TabIcon({ name, focused, color }: { name: CuteIconName; focused: boolean; color: string }) {
+function TabIcon({ name, focused, color }: { name: CuteIconName | "heartWing"; focused: boolean; color: string }) {
   const p = usePalette();
   return (
-    <View style={{ width: 56, height: 30, borderRadius: 15, overflow: "hidden", alignItems: "center", justifyContent: "center" }}>
-      {focused ? <LinearGradient pointerEvents="none" colors={[p.skyContainer, p.accentContainer]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ position: "absolute", inset: 0, borderRadius: 15 }} /> : null}
-      <CuteIcon name={name} size={22} color={color} fill={focused ? (p.dark ? p.surface : "#FFFFFF") : "none"} strokeWidth={2} />
+    <View style={{ width: 48, height: 29, alignItems: "center", justifyContent: "center" }}>
+      {name === "heartWing" ? <WingHeart focused={focused} color={color} /> :
+        <CuteIcon name={name} size={22} color={color} fill={focused ? p.accentContainer : "none"} strokeWidth={2} />}
     </View>
   );
 }
 
-/**
- * Tab button without React Navigation's default Android ripple (a borderless
- * gray circle). The selected tab's gradient pill is the selection cue; a press gives
- * the same small squash as the app's other buttons.
- */
-function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor: _pressColor, pressOpacity: _pressOpacity, hoverEffect: _hover, style, children, ...rest }: BottomTabBarButtonProps) {
+function TabButton({
+  ref: _ref,
+  href: _href,
+  android_ripple: _ripple,
+  pressColor: _pressColor,
+  pressOpacity: _pressOpacity,
+  hoverEffect: _hover,
+  style,
+  children,
+  ...rest
+}: BottomTabBarButtonProps) {
   return (
     <Pressable {...rest} style={({ pressed }) => [style, { transform: [{ scale: pressed ? 0.94 : 1 }] }]}>
       {children}
@@ -36,13 +41,13 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
 export default function TabsLayout() {
   const p = usePalette();
   const server = useSettings((s) => s.server);
-  const needsYou = useLive((s) => allAgents(s.agents).filter((a) => a.status === "blocked").length);
+  const decisions = useDecisionQueue();
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
   const pendingActions = useAssistant((s) => s.items.filter((i) => i.action?.state === "pending").length + s.unread);
   if (!server) return <Redirect href="/connect" />;
 
   return (
-    <>
+    <Decisions.Provider value={decisions}>
       <Tabs
         screenOptions={{
           headerShown: false,
@@ -50,7 +55,7 @@ export default function TabsLayout() {
           tabBarButton: (props) => <TabButton {...props} />,
           tabBarActiveTintColor: p.accentText,
           tabBarInactiveTintColor: p.faint,
-          tabBarLabelStyle: { fontFamily: fonts.cute, fontSize: 11.5, marginTop: 2 },
+          tabBarLabelStyle: { fontFamily: fonts.bodySemi, fontSize: 12, marginTop: -3 },
           tabBarStyle: {
             borderTopWidth: 1,
             borderTopColor: p.divider,
@@ -62,31 +67,40 @@ export default function TabsLayout() {
         <Tabs.Screen
           name="index"
           options={{
-            title: "助理",
+            title: "爱弥斯",
             tabBarBadge: pendingActions || undefined,
-            tabBarBadgeStyle: { backgroundColor: p.primary, color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 11 },
+            tabBarBadgeStyle: {
+              backgroundColor: p.primary,
+              color: p.onPrimary,
+              fontFamily: fonts.bodyBold,
+              fontSize: 11,
+            },
+            tabBarIcon: ({ color, focused }) => <TabIcon name="heartWing" focused={focused} color={color as string} />,
+          }}
+        />
+        <Tabs.Screen
+          name="messages"
+          options={{
+            title: "消息",
+            tabBarBadge: decisions.size || undefined,
+            tabBarBadgeStyle: {
+              backgroundColor: p.primary,
+              color: p.onPrimary,
+              fontFamily: fonts.bodyBold,
+              fontSize: 11,
+            },
             tabBarIcon: ({ color, focused }) => <TabIcon name="chat" focused={focused} color={color as string} />,
           }}
         />
         <Tabs.Screen
-          name="agents"
+          name="affairs"
           options={{
-            title: "Agents",
-            tabBarBadge: needsYou || undefined,
-            tabBarBadgeStyle: { backgroundColor: p.primary, color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 11 },
-            tabBarIcon: ({ color, focused }) => <TabIcon name="robot" focused={focused} color={color as string} />,
+            title: "事务",
+            tabBarIcon: ({ color, focused }) => <TabIcon name="bell" focused={focused} color={color as string} />,
           }}
-        />
-        <Tabs.Screen
-          name="devices"
-          options={{ title: "设备", tabBarIcon: ({ color, focused }) => <TabIcon name="laptop" focused={focused} color={color as string} /> }}
-        />
-        <Tabs.Screen
-          name="settings"
-          options={{ title: "设置", tabBarIcon: ({ color, focused }) => <TabIcon name="gear" focused={focused} color={color as string} /> }}
         />
       </Tabs>
       <UpdatePrompt />
-    </>
+    </Decisions.Provider>
   );
 }

@@ -8,6 +8,7 @@ import { Mascot } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { completePairing, defaultDeviceName, friendlyError, takeScannedInvite } from "../lib/session";
+import { usePairRedirect } from "../lib/usePairRedirect";
 import { normalizeServer } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { useSettings } from "../lib/store";
@@ -15,10 +16,19 @@ import { useSettings } from "../lib/store";
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");
 
 export default function PairLinkScreen() {
+  const params = useLocalSearchParams<{ server?: string; code?: string }>();
+  const server = typeof params.server === "string" ? params.server : undefined;
+  const code = typeof params.code === "string" ? params.code : undefined;
+  // Scope consent and the success screen to this invitation, even if Expo
+  // reuses the route after another link opens.
+  return <PairInvite key={JSON.stringify([server, code])} server={server} code={code} />;
+}
+
+function PairInvite({ server, code }: { server?: string; code?: string }) {
   const p = usePalette();
-  const { server, code } = useLocalSearchParams<{ server?: string; code?: string }>();
   const [error, setError] = useState<string | null>(null);
   const [paired, setPaired] = useState(false);
+  usePairRedirect(paired);
   // Already set up before this link arrived: a failed link must not strand the person on the onboarding screen.
   const [mine] = useState(() => {
     const s = useSettings.getState().server;
@@ -35,12 +45,14 @@ export default function PairLinkScreen() {
     const key = `${server} ${code}`;
     if (tried.current === key) return;
     tried.current = key;
+    setError(null);
+    setPaired(false);
     completePairing(String(server), String(code), defaultDeviceName())
       .then(() => {
+        if (tried.current !== key) return;
         setPaired(true);
-        setTimeout(() => router.replace("/"), 1200);
       })
-      .catch((e) => setError(friendlyError(e)));
+      .catch((e) => {if (tried.current === key) setError(friendlyError(e));});
   }, [server, code, go]);
 
   const problem = !server || !code ? "这个邀请链接不完整" : error;

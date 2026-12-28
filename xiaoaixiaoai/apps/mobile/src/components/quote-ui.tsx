@@ -32,22 +32,24 @@ export function QuoteSnippet({ author, text, inverse }: { author?: string; text:
 
 /** Compact one-tap copy & quote-reply pills tucked neatly under a message. */
 export function MessageActions({
+  label,
   onCopy,
   onQuote,
   align = "left",
 }: {
+  label?: string;
   onCopy?: () => void;
   onQuote?: () => void;
   align?: "left" | "right";
 }) {
   const p = usePalette();
   if (!onCopy && !onQuote) return null;
-  const chip = (icon: "content-copy" | "reply-outline", label: string, onPress: () => void) => (
+  const chip = (icon: "content-copy" | "reply-outline", action: string, onPress: () => void) => (
     <Pressable
       onPress={onPress}
       hitSlop={6}
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={action + (label ?? "")}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
@@ -59,11 +61,13 @@ export function MessageActions({
       })}
     >
       <MaterialCommunityIcons name={icon} size={12} color={p.faint} />
-      <Text style={{ fontSize: 11, color: p.muted, fontFamily: fonts.bodySemi }}>{label}</Text>
+      <Text style={{ fontSize: 11, color: p.muted, fontFamily: fonts.bodySemi }}>{action}</Text>
     </Pressable>
   );
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: align === "right" ? "flex-end" : "flex-start", gap: 6 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: align === "right" ? "flex-end" : "flex-start",
+      gap: 6, ...(label && { width: "100%", flexWrap: "wrap" }) }}>
+      {label ? <Text style={{ color: p.muted, fontSize: 12 }}>{label}</Text> : null}
       {onCopy ? chip("content-copy", "复制", onCopy) : null}
       {onQuote ? chip("reply-outline", "引用", onQuote) : null}
     </View>

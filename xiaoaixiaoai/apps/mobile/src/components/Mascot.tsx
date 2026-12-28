@@ -8,6 +8,17 @@ import { Image } from "react-native";
 import Svg, { Path } from "react-native-svg";
 import { brand } from "../theme/tokens";
 
+export interface PortraitProps {
+  framing: "avatar" | "closeUp" | "halfBody";
+  phase: "idle" | "listening" | "thinking" | "speaking";
+  cue?: { replyId: string; expression?: "neutral" | "warm" | "joyful" | "concerned"; gesture?: "nod" | "tiltHead" | "wave" };
+}
+
+// A static renderer owns no chat history, playback, or action state.
+export function Portrait({ phase, size }: PortraitProps & { size: number }) {
+  return <Mascot mood={phase === "thinking" ? "waiting" : phase === "idle" ? "default" : "hello"} size={size} />;
+}
+
 export type MascotMood = "default" | "hello" | "waiting" | "sleepy" | "yay";
 
 // One user-selected portrait; do not fall back to the upstream character.

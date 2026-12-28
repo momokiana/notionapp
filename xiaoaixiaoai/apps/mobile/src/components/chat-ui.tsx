@@ -6,7 +6,7 @@ import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { ASTNode, RenderRules } from "react-native-markdown-display";
 import { usePalette } from "../theme/theme";
-import { fonts, radius, space } from "../theme/tokens";
+import { fonts, radius, space, type Palette } from "../theme/tokens";
 
 /** Centered subtle date / time divider between conversation segments. */
 export function TimeDividerChip({ label }: { label: string }) {
@@ -111,4 +111,48 @@ export function useChatMarkdownRules(onCopied?: () => void): RenderRules {
     }),
     [onCopied],
   );
+}
+
+export function mdStyles(p: Palette, scale: number) {
+  const base = 15.5 * scale;
+  return {
+    body: { color: p.ink, fontFamily: fonts.body, fontSize: base, lineHeight: base * 1.56 },
+    strong: { fontFamily: fonts.bodyBold, fontWeight: "700" as const, color: p.ink },
+    em: { fontStyle: "italic" as const },
+    paragraph: { marginTop: 0, marginBottom: 6 },
+    list_item: { marginBottom: 4 },
+    bullet_list: { marginTop: 2, marginBottom: 6 },
+    ordered_list: { marginTop: 2, marginBottom: 6 },
+    heading1: { fontFamily: fonts.bodyBold, fontSize: base * 1.22, lineHeight: base * 1.55, marginTop: 8, marginBottom: 4, color: p.ink },
+    heading2: { fontFamily: fonts.bodyBold, fontSize: base * 1.12, lineHeight: base * 1.45, marginTop: 8, marginBottom: 4, color: p.ink },
+    heading3: { fontFamily: fonts.bodyBold, fontSize: base * 1.04, lineHeight: base * 1.4, marginTop: 6, marginBottom: 3, color: p.accentText },
+    link: { color: p.accentText },
+    bullet_list_icon: { color: p.accentText, marginTop: 1 },
+    ordered_list_icon: { color: p.accentText, fontFamily: fonts.bodyBold },
+    code_inline: {
+      fontFamily: fonts.mono,
+      fontSize: base * 0.85,
+      backgroundColor: p.surface3,
+      color: p.skyText,
+      borderRadius: radius.xs,
+      paddingHorizontal: 5,
+    },
+    fence: {
+      fontFamily: fonts.mono,
+      fontSize: 12.5 * scale,
+      lineHeight: 12.5 * scale * 1.55,
+      backgroundColor: p.surface,
+      color: p.ink,
+      borderRadius: radius.sm,
+      borderWidth: 1,
+      borderColor: p.divider,
+      padding: space.md,
+    },
+    code_block: { fontFamily: fonts.mono, fontSize: 12.5 * scale, backgroundColor: p.surface2, borderRadius: radius.sm, padding: space.md, borderWidth: 0 },
+    blockquote: { backgroundColor: p.surface2, paddingHorizontal: space.md, paddingVertical: 6, marginVertical: 4, borderRadius: radius.sm },
+    hr: { backgroundColor: p.divider, height: 1, marginVertical: 8 },
+    table: { borderColor: p.divider, borderRadius: radius.xs },
+    th: { padding: 6 },
+    td: { padding: 6, borderColor: p.divider },
+  };
 }

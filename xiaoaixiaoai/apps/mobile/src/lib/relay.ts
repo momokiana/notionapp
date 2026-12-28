@@ -1,3 +1,4 @@
+import { checkedPairing, exchange, ConnectionFailure } from "./response";
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import { XiaoaiNative } from "../../modules/xiaoaixiaoai-native";
 import {
@@ -16,7 +17,7 @@ import {
 } from "@xiaoaixiaoai/protocol";
 import { useLive } from "./store";
 import { isMockServer, mockLink, mockApi } from "./mock";
-import { loadAssistant, onAssistantFrame } from "./assistant";
+import { loadAssistant, onAssistantFrame, refreshDraftRecipients, resetWorkView } from "./assistant";
 import { onAssistantSpeechFrame } from "./chat-voice";
 import { onLedgerFrame } from "./ledger";
 import { applog } from "./applog";
@@ -53,17 +54,14 @@ export function normalizeServer(input: string): string {
 async function rest<T>(server: string, path: string, init: RequestInit & { token?: string } = {}): Promise<T> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (init.token) headers.authorization = `Bearer ${init.token}`;
-  let res: Response;
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 12_000);
-  try {
-    res = await fetch(`${server}${path}`, { ...init, signal: abort.signal, headers: { ...headers, ...(init.headers as object) } });
-  } catch {
-    throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}，检查一下服务器地址和网络`);
-  } finally {
-    clearTimeout(timer);
-  }
-  const body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
+  const { token: _token, ...options } = init;
+  const { res, body } = await exchange<{ error?: RpcError } & T>(server, path, {
+    ...options,
+    headers: { ...headers, ...(init.headers as object) },
+  }).catch((e) => {
+    if (e instanceof ConnectionFailure) throw new RelayError(e.timedOut ? "timeout" : "offline", e.message);
+    throw e;
+  });
   if (!res.ok) {
     const e = body.error;
     throw new RelayError(e?.code ?? (res.status === 401 ? "unauthorized" : "internal"), e?.message ?? `HTTP ${res.status}`);
@@ -72,15 +70,27 @@ async function rest<T>(server: string, path: string, init: RequestInit & { token
 }
 
 /** `previousToken`: this phone's current token on the same relay, so the relay replaces that registration. */
-export async function pairDevice(server: string, code: string, name: string, platform: string, previousToken?: string): Promise<PairResponse> {
+export async function pairDevice(
+  server: string,
+  code: string,
+  name: string,
+  platform: string,
+  previousToken?: string,
+): Promise<PairResponse> {
   if (isMockServer(server)) return mockApi.pair(code, name, platform);
   try {
-    const r = await rest<PairResponse>(server, "/v1/pair", {
-      method: "POST",
-      token: previousToken,
-      body: JSON.stringify({ code: code.trim().toUpperCase(), name, kind: "viewer", platform }),
-    });
-    applog("info", "pair", `paired as "${r.device.name}"${previousToken ? " (replacing this phone's old registration)" : ""}`);
+    const r = checkedPairing(
+      await rest<PairResponse>(server, "/v1/pair", {
+        method: "POST",
+        token: previousToken,
+        body: JSON.stringify({ code: code.trim().toUpperCase(), name, kind: "viewer", platform }),
+      }),
+    );
+    applog(
+      "info",
+      "pair",
+      `paired as "${r.device.name}"${previousToken ? " (replacing this phone's old registration)" : ""}`,
+    );
     return r;
   } catch (e) {
     applog("warn", "pair", `pairing failed: ${(e as Error).message}`);
@@ -302,6 +312,7 @@ class SocketLink implements Link {
   private onFrame(f: ServerFrame) {
     switch (f.type) {
       case "welcome":
+        resetWorkView();
         this.welcomed = true;
         this.backoff = 1000;
         this.attempts = 0;
@@ -316,10 +327,17 @@ class SocketLink implements Link {
         useLive.setState({ devices, agents, link: "online" });
         break;
       }
-      case "device":
+      case "device": {
+        const live = useLive.getState();
+        const before = live.devices[f.device.id]?.online;
+        const agents = live.agents[f.device.id] ?? [];
+        if (before !== f.device.online && agents.length)
+          void refreshDraftRecipients(f.device.id, before ? agents : [], f.device.online ? agents : []);
         useLive.setState((s) => ({ devices: { ...s.devices, [f.device.id]: f.device } }));
         break;
+      }
       case "device_removed":
+        void refreshDraftRecipients(f.id, useLive.getState().agents[f.id], []);
         useLive.setState((s) => {
           const devices = { ...s.devices };
           const agents = { ...s.agents };
@@ -328,9 +346,12 @@ class SocketLink implements Link {
           return { devices, agents };
         });
         break;
-      case "agents":
+      case "agents": {
+        const previous = useLive.getState().agents[f.deviceId];
         useLive.setState((s) => ({ agents: { ...s.agents, [f.deviceId]: f.agents } }));
+        void refreshDraftRecipients(f.deviceId, previous, f.agents);
         break;
+      }
       case "stream_open": {
         const s = this.streams.get(f.id);
         if (f.error) applog("warn", "stream", `${s?.stream ?? "?"} stream failed: ${f.error.code}: ${f.error.message}`, { to: s?.to });

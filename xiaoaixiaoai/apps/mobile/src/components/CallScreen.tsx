@@ -10,16 +10,20 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import { router } from "expo-router";
 import Animated, { FadeIn, FadeInDown, FadeOut, LinearTransition } from "react-native-reanimated";
-import type { Notice } from "@xiaoaixiaoai/protocol";
+import type { AssistantItem } from "@xiaoaixiaoai/protocol";
 import { callPhase, dismissCallMessage, hangup, toggleMute, useVoice, type CallLine, type CallPhase } from "../lib/voice";
 import { useAssistant } from "../lib/assistant";
-import { findAgent } from "../lib/store";
+import { captionItem, replyOriginLabel, replySections } from "../lib/chat-presentation";
+import { findAgent, useLive } from "../lib/store";
+import { noticeOriginal } from "../lib/inbox";
+import { callLayout, nearCaptionEnd } from "../lib/call-layout";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { CallFace, LevelBars, VoiceOrb } from "./VoiceOrb";
 import { NoticeIcon, noticeLook } from "./notice";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { IconTile } from "./ui";
+import { WorkStrip } from "./companion/WorkStrip";
 
 
 function usePhase(): CallPhase {
@@ -64,7 +68,7 @@ function useCallClock(): string {
 }
 
 /** The newest thing the assistant brought up on its own during this call, for a short while. */
-function useCallNotice(): Notice | null {
+function useCallNotice(): AssistantItem | null {
   const startedAt = useVoice((s) => s.startedAt);
   const items = useAssistant((s) => s.items);
   const latest = useMemo(() => {
@@ -72,7 +76,7 @@ function useCallNotice(): Notice | null {
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i]!;
       if (it.ts < startedAt) break;
-      if (it.role === "notice" && it.notice) return it.notice;
+      if (it.role === "notice" && it.notice) return it;
     }
     return null;
   }, [items, startedAt]);
@@ -88,7 +92,8 @@ function useCallNotice(): Notice | null {
 export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () => void }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const { width, height } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
+  const [middle, setMiddle] = useState(() => Math.max(0, height - 335));
   const phase = usePhase();
   const muted = useVoice((s) => s.muted);
   const task = useVoice((s) => s.task);
@@ -98,6 +103,10 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
   const notice = useCallNotice();
   const [captions, setCaptions] = useState(true);
   const scroller = useRef<ComponentRef<typeof ScrollView>>(null);
+  const followCaptions = useRef(true);
+  const followLast = () => {
+    if (followCaptions.current) scroller.current?.scrollToEnd({ animated: false });
+  };
 
   useEffect(() => {
     if (!callMessage) return;
@@ -114,7 +123,7 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
     return () => sub.remove();
   }, [onMinimize]);
 
-  const orb = Math.round(Math.min(width * (captions ? 0.68 : 0.82), height * (captions ? 0.34 : 0.44), 340));
+  const { gap, orb } = callLayout(width, middle, fontScale, captions);
   const accent = phase === "muted" || phase === "connecting" ? p.muted : p.accentText;
 
   return (
@@ -130,43 +139,56 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, fontVariant: ["tabular-nums"] }}>{phase === "connecting" ? "正在接通" : `通话中 ${clock}`}</Text>
           </View>
         </View>
-        <RoundButton icon={captions ? "captions" : "captionsOff"} label={captions ? "隐藏字幕" : "显示字幕"} onPress={() => setCaptions((v) => !v)} active={captions} />
+        <RoundButton icon={captions ? "captions" : "captionsOff"} label={captions ? "隐藏字幕" : "显示字幕"} onPress={() => { followCaptions.current = true; setCaptions((v) => !v); }} active={captions} />
       </View>
 
-      <Animated.View layout={LinearTransition.duration(260)} style={{ alignItems: "center", paddingTop: captions ? space.md : space.xxxl }}>
-        <VoiceOrb phase={phase} size={orb} />
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, marginTop: space.xs, minHeight: 30 }}>
-          <Text accessibilityLiveRegion="polite" style={{ fontFamily: fonts.cute, fontSize: 21, lineHeight: 30, color: accent }}>
-            {phaseText(phase, name, !!task)}
-          </Text>
-          <LevelBars active={phase === "speaking" || phase === "listening"} color={p.primary} />
-        </View>
-      </Animated.View>
-
-      <View style={{ flex: 1, paddingTop: space.md }}>
+      <View
+        style={{ flex: 1, justifyContent: captions ? "flex-start" : "center" }}
+        onLayout={({ nativeEvent }) => setMiddle(Math.floor(nativeEvent.layout.height))}
+      >
+        <Animated.View layout={LinearTransition.duration(200)} style={{ alignItems: "center", paddingTop: space.sm }}>
+          {orb ? <VoiceOrb phase={phase} size={orb} /> : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, marginTop: space.xs, minHeight: 30 }}>
+            <Text accessibilityLiveRegion="polite" maxFontSizeMultiplier={1.4} numberOfLines={1}
+              style={{ fontFamily: fonts.cute, fontSize: 21, lineHeight: 30, color: accent }}>
+              {phaseText(phase, name, !!task)}
+            </Text>
+            <LevelBars active={phase === "speaking" || phase === "listening"} color={p.primary} />
+          </View>
+        </Animated.View>
         {captions ? (
-          lines.length ? (
-            <ScrollView
-              ref={scroller}
-              onContentSizeChange={() => scroller.current?.scrollToEnd({ animated: true })}
-              contentContainerStyle={{ paddingHorizontal: space.lg, paddingVertical: space.xs, gap: space.sm }}
-              showsVerticalScrollIndicator={false}
-            >
-              {lines.map((l, i) => (
-                <Caption key={l.id} line={l} recent={i >= lines.length - 2} />
-              ))}
-            </ScrollView>
-          ) : (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: space.xxl }}>
-              <Text style={{ color: p.muted, textAlign: "center", lineHeight: 22 }}>
-                {phase === "connecting" ? "接通后直接说话就行。" : "直接说话就行，比如“谁在等我”“帮我看看哪个跑完了”。"}
-              </Text>
-            </View>
-          )
+          <View style={{ flex: 1, paddingTop: space.sm }}>
+            {lines.length ? (
+              <ScrollView
+                ref={scroller}
+                onContentSizeChange={followLast}
+                onLayout={followLast}
+                onScrollBeginDrag={() => { followCaptions.current = false; }}
+                onScrollEndDrag={({ nativeEvent: e }) => {
+                  followCaptions.current = nearCaptionEnd(e.contentOffset.y, e.layoutMeasurement.height, e.contentSize.height);
+                }}
+                onMomentumScrollEnd={({ nativeEvent: e }) => {
+                  followCaptions.current = nearCaptionEnd(e.contentOffset.y, e.layoutMeasurement.height, e.contentSize.height);
+                }}
+                contentContainerStyle={{ paddingHorizontal: space.lg, paddingVertical: space.xs, gap: space.sm }}
+                showsVerticalScrollIndicator={false}
+              >
+                {lines.map((l, i) => (
+                  <Caption key={l.id} line={l} recent={i >= lines.length - 2} />
+                ))}
+              </ScrollView>
+            ) : (
+              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: space.xxl }}>
+                <Text style={{ color: p.muted, textAlign: "center", lineHeight: 22 }}>
+                  {phase === "connecting" ? "稍等一下，正在接通。" : "听得到。想慢慢说也没关系。"}
+                </Text>
+              </View>
+            )}
+          </View>
         ) : null}
       </View>
 
-      <View style={{ minHeight: 44, alignItems: "center", justifyContent: "center", paddingHorizontal: space.lg, paddingBottom: space.sm, gap: space.sm }}>
+      <View style={{ alignItems: "center", paddingHorizontal: space.lg, paddingVertical: space.sm }}>
         {callMessage ? (
           <Animated.View entering={FadeInDown.duration(200)} exiting={FadeOut.duration(160)} style={{ maxWidth: "100%" }}>
             <Pressable
@@ -181,8 +203,8 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
             </Pressable>
           </Animated.View>
         ) : null}
-        {notice ? <CallNotice notice={notice} onOpen={onMinimize} /> : null}
-        {task ? (
+        {!callMessage && notice ? <CallNotice item={notice} onOpen={onMinimize} /> : null}
+        {!callMessage && !notice && task ? (
           <Animated.View
             entering={FadeInDown.duration(220)}
             exiting={FadeOut.duration(160)}
@@ -196,7 +218,8 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
         ) : null}
       </View>
 
-      <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "flex-start", gap: space.xxxl + space.sm, paddingBottom: Math.max(insets.bottom, space.sm) }}>
+      <WorkStrip onMinimize={onMinimize} />
+      <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "flex-start", gap }}>
         <CallButton icon={muted ? "micOff" : "mic"} label={muted ? "取消静音" : "静音"} onPress={toggleMute} active={muted} />
         <CallButton icon="hangup" label="挂断" onPress={hangup} big />
         <CallButton icon="keyboard" label="打字" onPress={onMinimize} />
@@ -207,6 +230,12 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
 
 function Caption({ line, recent }: { line: CallLine; recent: boolean }) {
   const p = usePalette();
+  const item = useAssistant(s => captionItem(line, s.items));
+  // Earlier transcripts already contained both sections. Keep the words
+  // actually heard under their own label. Never expand an attachment here.
+  const d = item?.dialogue;
+  const sections = item && replySections(item, d?.passage === undefined && d?.advice === undefined ? d?.version : undefined);
+  const origin = sections && !sections.unverified ? "核对结果" : item && replyOriginLabel(item);
   if (line.role === "user") {
     return (
       <Animated.View entering={FadeIn.duration(180)} style={{ alignSelf: "flex-end", maxWidth: "82%", opacity: recent ? 1 : 0.5, backgroundColor: p.surface3, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 8, borderWidth: 1, borderColor: p.divider }}>
@@ -219,26 +248,40 @@ function Caption({ line, recent }: { line: CallLine; recent: boolean }) {
       entering={FadeIn.duration(180)}
       style={{ alignSelf: "flex-start", maxWidth: "90%", opacity: recent ? 1 : 0.5, backgroundColor: p.surface, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.lg, paddingVertical: 11, elevation: p.dark || !recent ? 0 : 2, shadowColor: p.shadow, shadowOpacity: 0.12, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } }}
     >
-      <Text style={{ color: p.ink, fontSize: 16.5, lineHeight: 25, fontFamily: fonts.bodySemi }}>{line.text}</Text>
+      {origin ? <Text style={{ color: origin === "业务记录" ? p.skyText : origin === "未核实" ? p.error : p.accentText, fontSize: 12, marginBottom: 3 }}>{origin}</Text> : null}
+      <Text style={{ color: p.ink, fontSize: 16.5, lineHeight: 25, fontFamily: fonts.bodySemi }}>{sections?.passage ? sections.records : line.text}</Text>
+      {sections?.passage ? <>
+        <Text style={{ color: item?.dialogue?.excluded ? p.error : p.accentText, fontSize: 12, marginVertical: 3 }}>{sections.label}</Text>
+        <Text style={{ color: p.ink, fontSize: 16.5, lineHeight: 25, fontFamily: fonts.bodySemi }}>{sections.passage}</Text>
+      </> : null}
     </Animated.View>
   );
 }
 
 /** Something the assistant brings up by itself mid-call (it also says it out loud). */
-function CallNotice({ notice, onOpen }: { notice: Notice; onOpen: () => void }) {
+function CallNotice({ item, onOpen }: { item: AssistantItem; onOpen: () => void }) {
+  const notice = item.notice!;
   const p = usePalette();
   const look = noticeLook(notice, p);
-  const agent = notice.agent ? findAgent(notice.agent) : undefined;
+  const agent = useLive((s) => notice.agent
+    ? s.agents[notice.agent.split("/")[0]!]?.find(a => a.key === notice.agent)
+    : undefined);
+  const affairs = useAssistant(s => s.affairs);
+  const target = noticeOriginal(item, agent, affairs);
   return (
     <Animated.View entering={FadeInDown.duration(240)} exiting={FadeOut.duration(180)} style={{ alignSelf: "stretch" }}>
       <Pressable
-        accessibilityRole={agent ? "button" : "text"}
-        accessibilityLabel={`${notice.title}。${notice.body}`}
-        disabled={!agent}
+        accessibilityRole={target ? "button" : "text"}
+        accessibilityLabel={`${notice.title}。${notice.body}${target ? "。查看原话" : ""}`}
+        disabled={!target}
         onPress={() => {
-          if (!agent) return;
+          if (!target) return;
+          const current = useAssistant.getState();
+          const original = current.items.find(i => i.id === item.id);
+          const params = original && noticeOriginal(original, findAgent(target.agent), current.affairs);
+          if (!params || params.agent !== target.agent || params.session !== target.session || params.event !== target.event) return;
           onOpen();
-          router.push({ pathname: "/agent/[key]", params: { key: agent.key } });
+          router.push({ pathname: "/conversation", params });
         }}
         style={{ flexDirection: "row", alignItems: "center", gap: space.md, backgroundColor: p.surface, borderRadius: radius.card, padding: space.md, elevation: p.dark ? 0 : 2, shadowColor: p.shadow, shadowOpacity: 0.14, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } }}
       >
@@ -255,7 +298,7 @@ function CallNotice({ notice, onOpen }: { notice: Notice; onOpen: () => void }) 
             </Text>
           ) : null}
         </View>
-        {agent ? <CuteIcon name="chevronRight" size={18} color={p.faint} /> : null}
+        {target ? <CuteIcon name="chevronRight" size={18} color={p.faint} /> : null}
       </Pressable>
     </Animated.View>
   );
@@ -336,7 +379,7 @@ export function CallBar({ name, onExpand }: { name: string; onExpand: () => void
           </Text>
           <LevelBars active={phase === "speaking" || phase === "listening"} color={p.accentText} />
         </View>
-        <Text style={{ color: p.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{phase === "connecting" ? "正在接通" : `通话中 ${clock} · 点这里回到通话`}</Text>
+        <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{phase === "connecting" ? "正在接通" : `${clock} · 返回通话`}</Text>
       </View>
       <IconTile icon={muted ? "micOff" : "mic"} tone="plain" size={40} active={muted} onPress={toggleMute} a11y={muted ? "取消静音" : "静音"} />
       <IconTile icon="hangup" tone="danger" size={40} onPress={hangup} a11y="挂断" />

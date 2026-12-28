@@ -1,0 +1,15 @@
+{
+  "display_name": "爱弥斯原会话",
+  "description": "在本机已配对的电脑端中连接获准的会话。",
+  "command": "C:\\Program Files\\nodejs\\node.exe",
+  "args": [
+    "C:\\Apps\\xiaoaixiaoai\\apps\\hostd\\src\\cli.ts",
+    "run",
+    "--runtime-only",
+    "--allow",
+    "approved-phone-id",
+    "--runtime-config",
+    "C:\\Users\\<User>\\Private\\runtime.json"
+  ],
+  "restart_policy": "never"
+}

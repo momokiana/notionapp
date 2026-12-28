@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
+import { DarkTheme, DefaultTheme, ThemeProvider } from "expo-router";
 import * as SystemUI from "expo-system-ui";
 import { useColorScheme } from "react-native";
 import { MD3DarkTheme, MD3LightTheme, PaperProvider, type MD3Theme } from "react-native-paper";
@@ -46,8 +47,9 @@ function paperTheme(p: Palette): MD3Theme {
     fonts: paperFonts(),
     colors: {
       ...base.colors,
-      primary: p.primary,
-      onPrimary: p.onPrimary,
+      // Paper also uses primary as text on light surfaces and for focused input labels.
+      primary: p.accentText,
+      onPrimary: p.surface,
       primaryContainer: p.accentContainer,
       onPrimaryContainer: p.accentText,
       secondary: p.skyText,
@@ -91,13 +93,20 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
   const dark = mode === "system" ? scheme === "dark" : mode === "dark";
   const palette = useMemo(() => makePalette(dark), [dark]);
   const theme = useMemo(() => paperTheme(palette), [palette]);
+  const navigation = useMemo(() => {
+    const base = palette.dark ? DarkTheme : DefaultTheme;
+    return {...base, colors:{...base.colors,background:palette.page,card:palette.surface,
+      primary:palette.accentText,text:palette.ink,border:palette.divider,notification:palette.error}};
+  },[palette]);
   useEffect(() => {
     // Window background shows behind the gesture bar on edge-to-edge Android.
     SystemUI.setBackgroundColorAsync(palette.page).catch(() => undefined);
   }, [palette.page]);
   return (
     <PaletteContext.Provider value={palette}>
-      <PaperProvider theme={theme}>{children}</PaperProvider>
+      <ThemeProvider value={navigation}>
+        <PaperProvider theme={theme}>{children}</PaperProvider>
+      </ThemeProvider>
     </PaletteContext.Provider>
   );
 }

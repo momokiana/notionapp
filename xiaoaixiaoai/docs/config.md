@@ -1,60 +1,81 @@
-# Relay configuration: text model and voice
+# Relay configuration for Astra and voice
 
-The relay has two model-backed parts:
-
-- the **text assistant** (chat in the app, and the tasks a voice call hands over), which can use many providers with an ordered fallback;
-- **voice calls**, through MOSS-Live (default and recommended) or a service that speaks the OpenAI Realtime protocol.
-
-Keys stay on the relay. They are never sent to the phone, never shown by `/v1/health` or the admin page, and removed from upstream error messages before those are logged.
+Astra handles conversation, planning and tool selection for text, speech transcripts and authorized events. The relay verifies every proposed operation against the authenticated owner, current permissions, destination and version. Local speech recognition and playback are optional.
 
 ## Where settings come from
 
-1. **Environment variables**, usually from `/etc/xiaoaixiaoai/relay.env` (systemd) or `relay.env` next to the Docker Compose file. Template: [`deploy/relay.env.example`](../deploy/relay.env.example).
-2. **An optional JSON file** named by `POCKET_CONFIG`, for the text-model, voice and time-zone settings only (format below). Other relay settings (port, database, admin token, public URL) are environment-only.
+1. Set environment variables in the service's private environment file. Common paths are `/etc/xiaoaixiaoai/relay.env` for systemd and `relay.env` beside the Docker Compose file. The [example file](../deploy/relay.env.example) lists variable names.
+2. Optionally set `POCKET_CONFIG` to a JSON file containing text, voice and time zone settings. A nonempty environment variable takes precedence over a file value. An unreadable or invalid JSON file stops startup. Set the port, database path, admin token and public URL through the environment.
+3. An admin can override providers and model order in `/admin`. These changes take effect immediately and persist in SQLite across restarts. `POST /v1/admin/models/reset` explicitly clears them and restores startup settings. Check the saved order before assuming an environment change has taken effect.
 
-Precedence, per setting: a non-empty environment variable, then the file, then the built-in default. A variable that is set but empty (`POCKET_X=`) counts as unset, so the empty lines of the template never hide a value from the file. A file that cannot be read or parsed stops the relay at startup with the reason.
+Keep API keys, tokens and credential files on the relay, outside source control. `/v1/health` exposes provider names only. The admin provider list masks keys. A model request can disclose authorized conversation context to the selected endpoint, so use a trusted endpoint and keep secrets out of prompts.
 
-At startup the relay prints one line per problem it found (a model without a key, an unknown provider, and so on) and a summary such as `[relay] assistant: deepseek, qwen  voice: moss-live`.
+## 托管发布的流水线报告
 
-JSON values in an env file (`*_EXTRA_BODY`) go in single quotes: `POCKET_OPENAI_EXTRA_BODY='{"reasoning_effort":"low"}'`. systemd and Docker Compose remove the quotes; the relay also accepts them if a loader keeps them.
+在 relay 的环境中设置独立的 `POCKET_RELEASE_REPORT_TOKEN`，至少 32 个字符，且与管理员令牌不同。把同一个随机令牌放进可信流水线的密钥存储。该令牌只用来查看已确认的发布任务和提交程序检查结果。CI 请求使用 HTTPS 和 `Authorization: Bearer …`。聊天、终端内容和手机令牌都不能提交报告。
+
+交接卡确认后，流水线用 `GET /v1/assistant/release-reports` 查找 `releases` 中项目、版本和环境完全匹配的任务。任务带有 `releaseId`、`preflightChecks`、`acceptanceChecks`，以及两阶段各自最近的报告序号。未确认或已结束的任务不在列表中。
+
+把最终工件的校验值和实际检查结果作为 JSON 发送至 `POST /v1/assistant/release-reports`。例如，发布前要求自动测试 18/18 通过和回滚演练通过时，检查 ID 可分别用 `tests` 和 `rollback`，与交接卡保持一致。
+
+```json
+{
+  "releaseId": "f81d4fae-7dec-11d0-a765-00a0c91e6bf6",
+  "project": "demo",
+  "version": "v1.4.2",
+  "environment": "staging",
+  "phase": "preflight",
+  "sequence": 1,
+  "runId": "build-42",
+  "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "checks": [
+    { "id": "tests", "ok": true, "passedTests": 18, "totalTests": 18 },
+    { "id": "rollback", "ok": true }
+  ]
+}
+```
+
+报告收到 HTTP 202 表示已记录。修正结果时使用递增序号，两个阶段独立计数。缺项或失败会记录在检查结果里。**预检通过只更新记录，仍须本人另行确认发布。** 报告接口不会发送 Agent 指令或部署工件。送达状态不明时，请查执行现场和流水线回执。
+
+只有已有 `submitted` 记录的任务才能提交 `phase: "acceptance"` 报告。报告必须匹配原来的 `releaseId`、`runId`、工件 SHA-256 和目标。请填写实际部署结果，例如 `{ "id": "deployment", "ok": true }`，以及交接卡要求的后置检查，例如 `{ "id": "health-http-200", "ok": true }`。已过期的授权、目标不匹配或序号冲突会返回 HTTP 409。
 
 ## Text assistant
 
-### The model list
+### Selecting a single primary
 
-`POCKET_ASSISTANT_MODELS` is a comma-separated list, tried in order. A model is skipped and the next one asked when its request fails, or when no first token arrives within `POCKET_ASSISTANT_FIRST_TOKEN_MS` (default 25 000 ms). One answer may take at most 120 s.
-
-Each entry is `provider:model`:
+`POCKET_ASSISTANT_MODELS` holds a comma-separated list of `provider:model` entries. **Only the first entry receives assistant requests.** Remaining entries are candidates for an explicit switch. There is no built-in model selection.
 
 ```sh
-POCKET_ASSISTANT_MODELS=deepseek:deepseek-flash,qwen:qwen3.7-plus,ollama:qwen3:8b
+POCKET_ASSISTANT_MODELS=gpt-login:gpt-6.3-astra,gpt-login:gpt-6.2-astra
 ```
 
-The part before the first colon counts as a provider only if it names one (a preset below, `custom`, a provider in the config file, or an id with its own `POCKET_<ID>_BASE_URL`). Otherwise the whole entry is a model name for the default provider (`POCKET_ASSISTANT_PROVIDER`, default `custom`). So `ollama:qwen3:8b` is model `qwen3:8b` at Ollama, and with `POCKET_ASSISTANT_PROVIDER=ollama` a bare `qwen3:8b` means the same.
+Use the exact ID available to your account. The pinned Pi catalog includes `gpt-6-astra`, `gpt-6.2-astra` and `gpt-6.3-astra`. HTTP adapters accept the `astra` alias or a GPT-6 Astra ID, including the `openai/` prefix or an Astra healthcare variant. The returned model ID must match the requested ID exactly. Catalog membership alone cannot establish account access or verify how a third-party gateway routes requests.
 
-There is no default model list. Without models, or when no listed model has a usable provider, the assistant answers only that it is not set up.
+A provider prefix can name a preset, `gpt-login`, `custom`, a file-defined provider or a provider with its own base URL. Entries without a recognized prefix use `POCKET_ASSISTANT_PROVIDER` (default `custom`). The parser preserves existing non-Astra settings. Selecting a non-Astra primary disables intelligent operations. Missing configuration, authentication failure, a timeout or an invalid response stops new decisions. There is no automatic switch, local planning or replay when service returns. Previously scheduled reminders, authorized synchronization, manual controls and receipt handling can continue.
+
+The transport normally allows 25 seconds for first content and 120 seconds total. A shorter turn deadline or cancellation can stop it earlier. During OAuth refresh only the total timer runs. When a saved primary is missing after restart, the console keeps its place in the order. Explicitly choose another primary before deleting an active provider, or reset the overrides.
 
 ### Providers
+
+These are transport presets from [providers.ts](../apps/relay/src/assistant/providers.ts). They preserve the existing configuration format. A preset by itself does not enable a model or guarantee Astra support.
 
 | id | Vendor | Protocol | Default base URL | Notes |
 |---|---|---|---|---|
 | `anthropic` | Anthropic | Anthropic Messages | `https://api.anthropic.com` | `x-api-key` header, `anthropic-version: 2023-06-01` |
 | `openai` | OpenAI | Chat Completions | `https://api.openai.com/v1` | sends `max_completion_tokens` (`max_tokens` is deprecated there) |
-| `gpt-login` | existing GPT OAuth | Pi OpenAI Responses (`pi-openai-oauth`) | provider-owned, not configurable | explicit credential file only; see the dedicated GPT example below |
+| `gpt-login` | existing GPT OAuth | Pi OpenAI Responses (`pi-openai-oauth`) | fixed by Pi | explicit credential file only |
 | `deepseek` | DeepSeek | Chat Completions | `https://api.deepseek.com` | Anthropic-compatible: `https://api.deepseek.com/anthropic` |
 | `qwen` | Alibaba Cloud Model Studio (DashScope) | Chat Completions | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Singapore: `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`. Keys belong to one region. Anthropic-compatible: `https://dashscope.aliyuncs.com/apps/anthropic` |
 | `moonshot` | Moonshot Kimi | Chat Completions | `https://api.moonshot.cn/v1` | International: `https://api.moonshot.ai/v1`. Sends `max_completion_tokens` (its docs deprecate `max_tokens`). Anthropic-compatible: `https://api.moonshot.cn/anthropic` |
-| `zhipu` | Zhipu GLM (BigModel) | Chat Completions | `https://open.bigmodel.cn/api/paas/v4` | Z.ai: `https://api.z.ai/api/paas/v4`. Tool arguments come in one piece unless `tool_stream` is set; both work. Anthropic-compatible: `https://open.bigmodel.cn/api/anthropic` |
+| `zhipu` | Zhipu GLM (BigModel) | Chat Completions | `https://open.bigmodel.cn/api/paas/v4` | Z.ai uses `https://api.z.ai/api/paas/v4` |
 | `siliconflow` | SiliconFlow | Chat Completions | `https://api.siliconflow.cn/v1` | International: `https://api.siliconflow.com/v1` |
 | `volcengine` | Volcengine Ark (Doubao) | Chat Completions | `https://ark.cn-beijing.volces.com/api/v3` | |
 | `openrouter` | OpenRouter | Chat Completions | `https://openrouter.ai/api/v1` | model names look like `vendor/model` |
-| `gemini` | Google Gemini | Chat Completions | `https://generativelanguage.googleapis.com/v1beta/openai` | Gemini's OpenAI-compatible endpoint; streamed tool calls are not confirmed by its docs |
+| `gemini` | Google Gemini | Chat Completions | `https://generativelanguage.googleapis.com/v1beta/openai` | |
 | `ollama` | Ollama (local) | Chat Completions | `http://localhost:11434/v1` | no key. In Docker use `http://host.docker.internal:11434/v1` |
 | `custom` | your own gateway | Anthropic Messages unless set | none: set `POCKET_ASSISTANT_URL` or `POCKET_CUSTOM_BASE_URL` | the meaning `POCKET_ASSISTANT_URL` always had |
 
-Chat Completions requests go to `{base}/chat/completions` with `Authorization: Bearer <key>`; Anthropic requests go to `{base}/v1/messages`. Both stream. The assistant's tools are sent as functions and the answers translated back, so any listed provider can call them, provided the model supports tool calling.
-
-Example model ids from the vendors' docs in 2026-11 (check the vendor's current list): DeepSeek `deepseek-flash`, `deepseek-v4-pro`; Qwen `qwen3.7-plus`, `qwen3.8-max`; Kimi `kimi-k3`; GLM `glm-5.3`; Doubao `doubao-seed-2.1-pro`. For a voice-friendly assistant prefer fast models without long thinking: the first token has to arrive within the limit above.
+Chat Completions uses `{base}/chat/completions` and Messages uses `{base}/v1/messages`. Both require a complete server-sent event stream. Chat Completions must identify the model in the first chunk and end with a matching finish reason and `[DONE]`. Messages must identify the model at `message_start` and close each content block and the message. Tool arguments must decode to an object. A structurally valid unknown tool in a tool-enabled turn goes to the permission check for rejection and correction. Incomplete calls or damaged streams terminate the turn before any call from that response runs.
 
 ### Per-provider variables
 
@@ -64,11 +85,13 @@ Example model ids from the vendors' docs in 2026-11 (check the vendor's current 
 |---|---|
 | `POCKET_<ID>_API_KEY` | key for this provider (not needed for `ollama`) |
 | `POCKET_<ID>_BASE_URL` | replaces the preset's base URL (international endpoints, proxies). Required for ids that are not presets |
-| `POCKET_<ID>_PROTOCOL` | `openai` or `anthropic`. Example: `POCKET_DEEPSEEK_PROTOCOL=anthropic` with `POCKET_DEEPSEEK_BASE_URL=https://api.deepseek.com/anthropic` |
-| `POCKET_<ID>_AUTH` | `bearer`, `x-api-key`, `api-key` or `none`. Default: `x-api-key` for Anthropic, `bearer` for OpenAI |
-| `POCKET_<ID>_EXTRA_BODY` | JSON merged into every request body last, e.g. `'{"reasoning_effort":"low"}'`, `'{"enable_thinking":false}'`, or a larger output limit for a reasoning model (`'{"max_completion_tokens":4000}'`) |
+| `POCKET_<ID>_PROTOCOL` | `openai` or `anthropic` for HTTP providers |
+| `POCKET_<ID>_AUTH` | `bearer`, `x-api-key`, `api-key` or `none`. Defaults to `x-api-key` for Messages and `bearer` for Chat Completions |
+| `POCKET_<ID>_EXTRA_BODY` | JSON object of scalar generation options, e.g. `'{"reasoning_effort":"high"}'` |
 
-Any other id works as a provider once it has a base URL: `POCKET_MYGW_BASE_URL=https://llm.example.com/v1`, `POCKET_MYGW_API_KEY=…`, then `mygw:some-model` in the list. Such providers default to the OpenAI protocol. These ids are reserved: `assistant`, `voice`, `moss`, `admin`, `public`, `trust`, `port`, `host`, `db`, `config`.
+Allowed extra fields are `temperature`, `top_p`, `top_k`, `frequency_penalty`, `presence_penalty`, `seed`, `reasoning_effort`, `verbosity`, `enable_thinking`, `max_tokens` and `max_completion_tokens`. Unknown fields or overrides to routing, messages and tools block the request. Use single quotes around JSON in an environment file. The relay accepts loaders that retain the quotes.
+
+An additional gateway can use `POCKET_MYGW_BASE_URL=https://llm.example.com/v1`, `POCKET_MYGW_API_KEY=…` and `mygw:gpt-6.3-astra`. New provider IDs default to Chat Completions. Reserved IDs are `assistant`, `voice`, `moss`, `admin`, `public`, `trust`, `port`, `host`, `db`, `config` and the dedicated `gpt-login`. The console requires a new key for a different authenticated endpoint. It never forwards the previous destination's key or custom headers to that endpoint.
 
 ### Shorthand for the default provider and the other assistant settings
 
@@ -78,53 +101,59 @@ Any other id works as a provider once it has a base URL: `POCKET_MYGW_BASE_URL=h
 | `POCKET_ASSISTANT_KEY` | | key of the default provider (a provider's own `POCKET_<ID>_API_KEY` wins) |
 | `POCKET_ASSISTANT_URL` | | base URL of the default provider |
 | `POCKET_ASSISTANT_PROTOCOL` | provider's | protocol of the default provider |
-| `POCKET_ASSISTANT_USER_AGENT` | none | `User-Agent` sent to every text provider, for gateways that filter on it |
-| `POCKET_ASSISTANT_NAME` | `爱弥斯` | the assistant's display name in 小爱小爱 chat and on calls; single line, at most 40 Unicode characters, no control/format characters |
-| `POCKET_ASSISTANT_PERSONA` | none | optional style material, not a replacement system prompt; at most 2000 Unicode characters; file form: `assistant.persona` |
-| `POCKET_ASSISTANT_FIRST_TOKEN_MS` | `25000` | see the model list above |
-| `POCKET_ASSISTANT_CONFIRM` | `never` | `never`: the assistant acts at once. `always`: it asks before acting on agents in typed chats. Calls never wait. The app's Settings toggle "爱弥斯动手前先问我" and the /admin dashboard override it; the override is kept in the relay database (`settings` table, key `assistant.confirm`) |
+| `POCKET_ASSISTANT_USER_AGENT` | none | `User-Agent` for HTTP text providers |
+| `POCKET_ASSISTANT_NAME` | `爱弥斯` | display name up to 40 Unicode characters on one line |
+| `POCKET_ASSISTANT_PERSONA` | server preset | style material up to 8000 Unicode characters, also settable as `assistant.persona` |
+| `POCKET_ASSISTANT_FIRST_TOKEN_MS` | `25000` | timeout until first content, in milliseconds |
+| `POCKET_ASSISTANT_CONFIRM` | confirmation required | legacy setting. A value of `never` cannot disable confirmation |
+
+### Owner permissions and outgoing messages
+
+A paired viewer or an authenticated admin can inspect `grants` from `GET /v1/assistant`. Use the session authorization controls under 项目分工 or send a separately confirmed [PermissionCommand](../packages/protocol/src/index.ts) to `POST /v1/assistant/permissions`. An existing project binding or a request in chat grants no access.
+
+- A grant names the exact device, Agent, session, harness, location and current project binding. Select `read` (foreground), `background`, `notify` and `follow` independently. Set `expiresAt` to a future Unix time in milliseconds or `null` for a continuing grant.
+- Supply `previous` with the current grant version, or `null` for the first grant. Both grant and revoke require `confirmed: true`. Refresh the state on HTTP 409 before making a new decision. A revocation retains the version and clears the capabilities.
+- Every outgoing message requires owner confirmation of its current draft in the app. `POST /v1/assistant/actions/{id}` takes `{"decision":"confirm"}` or `{"decision":"cancel"}`. Recheck the current card after edits, a pause or changes to the target. Permission to follow up never authorizes sending.
+
+Authenticated `GET /v1/assistant/settings` returns `name`, `confirm: "always"` and `default: "always"`. With local voice enabled it also includes `replyMode`. A POST to this endpoint accepts `replyMode: "text"` or `"voice"`. Trying to set `confirm: "never"` returns HTTP 400.
 
 ### Display identity and persona
 
-The app is **小爱小爱** and the default assistant is **爱弥斯**, not 小羊. A relay operator can set a name and optional style, independently of whether any model is configured:
-
 ```sh
 POCKET_ASSISTANT_NAME=爱弥斯
-POCKET_ASSISTANT_PERSONA=温柔、耐心，像熟悉的朋友；回答先说重点，不用表情符号。
+POCKET_ASSISTANT_PERSONA=温柔、耐心，像熟悉的朋友。回答先说重点，不用表情符号。
 ```
 
-These settings are trimmed. Non-empty environment values override `assistant.name` / `assistant.persona` in JSON. Empty values add no custom style and an empty name falls back to 爱弥斯. Invalid types, excessive lengths or control/format characters are fatal configuration errors; errors name the setting without echoing its contents. Persona text permits line breaks and tabs. Do not put credentials, private facts, transcripts or tool instructions in it.
+Name and style work independently of model selection. Both are trimmed. Persona text allows line breaks and tabs. Excessive length, invalid types and other control or format characters stop startup with a diagnostic that omits the supplied text. The owner can inspect or edit the saved profile through `/v1/assistant/profile`. Saved profile fields take precedence over the server defaults.
 
-Persona is quoted style material **before** the complete fixed tool, permission and fact rules, never a replacement system prompt. It cannot grant permission, bypass confirmation, change the read-only wake tools or assert an operation succeeded. The assistant still checks actual tool results and permission gates in code. Prompt boundaries reduce accidental conflicts; they are not a guarantee against malicious model behavior. Text chat, delegated tasks, wake-ups and both voice paths share the profile; transport and tool execution stay unchanged. A prompt-epoch update excludes the older voice from model context, not from the app's visible history.
+The system prompt quotes persona text as style material. It cannot grant access or authorize an action. Keep credentials, sensitive facts, transcripts and tool instructions out of this text.
 
-Authenticated `GET /v1/assistant/settings` returns `{ "name": "爱弥斯", "confirm": "never", "default": "never" }`; the same name is in `AssistantState.settings`. `name` is read-only configuration, not an App user account or a POST setting. The app uses this existing settings channel (older relays without a name fall back to 爱弥斯). Persona text is never sent in settings, health or logs.
+### Choosing credentials for Astra
 
-### GPT on your own relay: choose one credential mode
+Use one credential mode per provider. The example keys and paths are placeholders. Parsing settings and listing the bundled OAuth catalog do not open the credential file or contact the model.
 
-The examples below contain **only placeholder model ids, paths and values**, and are not runnable credentials. Model availability depends on the chosen provider/account; replace the model id with an actually supported one. No account login or model call is performed by configuration parsing.
-
-**API key (ordinary `openai` Chat Completions transport):**
+**API key for a Chat Completions endpoint that supports the selected Astra ID**
 
 ```sh
 POCKET_ASSISTANT_NAME=爱弥斯
 POCKET_ASSISTANT_PROVIDER=openai
-POCKET_ASSISTANT_MODELS=openai:YOUR_CHAT_COMPLETIONS_MODEL_ID
+POCKET_ASSISTANT_MODELS=openai:gpt-6.3-astra
 POCKET_OPENAI_API_KEY=REPLACE_WITH_YOUR_SERVER_SIDE_API_KEY
 ```
 
-Keep the key in a private relay env/secret file, never in mobile config, screenshots, source or persona. A ChatGPT subscription is not an API key. Use a tool-capable model for the existing relay assistant loop.
+Keep the key in a private relay environment or secret file. A ChatGPT subscription requires the separate OAuth mode below.
 
-**Existing GPT OAuth credential (`gpt-login`, dedicated Pi OpenAI transport):**
+**Existing GPT OAuth credential through Pi OpenAI Responses**
 
 ```sh
 POCKET_ASSISTANT_NAME=爱弥斯
 POCKET_ASSISTANT_PROVIDER=gpt-login
-POCKET_ASSISTANT_MODELS=gpt-login:YOUR_PI_OPENAI_RESPONSES_MODEL_ID
+POCKET_ASSISTANT_MODELS=gpt-login:gpt-6.3-astra
 POCKET_GPT_LOGIN_CREDENTIALS_FILE=/var/lib/xiaoaixiaoai/secrets/gpt-oauth.json
-POCKET_GPT_LOGIN_REASONING=low
+POCKET_GPT_LOGIN_REASONING=xhigh
 ```
 
-Equivalent JSON (the path is deliberately fictitious):
+The equivalent JSON settings use a fictitious path.
 
 ```json
 {
@@ -132,195 +161,85 @@ Equivalent JSON (the path is deliberately fictitious):
     "name": "爱弥斯",
     "persona": "温柔、耐心，先说重点；不编造结果。",
     "provider": "gpt-login",
-    "models": ["YOUR_PI_OPENAI_RESPONSES_MODEL_ID"],
+    "models": ["gpt-6.3-astra"],
     "providers": {
       "gpt-login": {
         "credentialsFile": "/var/lib/xiaoaixiaoai/secrets/gpt-oauth.json",
-        "reasoning": "low"
+        "reasoning": "xhigh"
       }
     }
   }
 }
 ```
 
-- This reuses the **existing** `pi-openai-oauth` implementation and its SSE transport. It does not create an App login, run interactive OAuth, discover local accounts, import another agent's session or replace the relay's tool loop. Prepare the existing supported credential file outside the App using the authorized operator's supported login flow. Do not copy a real credential into this repository or issue login/refresh commands just to test configuration.
-- `POCKET_GPT_LOGIN_CREDENTIALS_FILE` must be an explicit **absolute** path to an existing regular file (no symlink). It is a Pi credential map containing an `openai` OAuth entry, not an arbitrary Codex/ChatGPT export or API-key file. Parsing the relay config does not open it; the existing driver validates/opens it only on a model request.
-- On POSIX, the file must be owned by the relay service user with **0600** permissions. Keep its parent directory private and writable by that user: refresh uses a sibling lock plus a same-directory temporary file and atomic rename. In a container, privately mount the writable directory, not a read-only single-file secret; never bake the file into an image. Do not share it with an unrelated credential writer. Do not print its contents to diagnose failures.
-- Optional `POCKET_GPT_LOGIN_PROTOCOL=pi-openai-oauth` is the only accepted protocol; normally omit it. Reasoning may be `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (model support still varies).
-- Do **not** set `POCKET_GPT_LOGIN_API_KEY`, `BASE_URL`, `AUTH`, `EXTRA_BODY` or file-only `headers` / `maxTokensField` for this provider. With `POCKET_ASSISTANT_PROVIDER=gpt-login`, also leave `POCKET_ASSISTANT_KEY`, `URL` and `USER_AGENT` unset. Mixed credential/endpoint settings stop startup rather than silently switching transport. Other providers can have their own separately named settings.
-- Credential/refresh failure is fail-closed; it does not silently switch account or fall back to an API-key provider. Retrying eligible model failures can use only the same explicitly configured OAuth credential file, and never concatenate a partially streamed draft with a fallback answer.
-- This text setting does **not** enable voice. MOSS-Live/OpenAI Realtime retain separate `POCKET_VOICE_*` credentials; the GPT OAuth file is never reused for voice or sent to the phone.
-
-Validate in stages: first offline config/fixture tests and local fake model/socket tests; only after separate explicit authorization should an operator verify a real account/model, host agent, production relay or phone. The current change claims only those offline/local checks, not real-account eligibility, a successful deployment or real-device behavior.
-
-### Examples
-
-```sh
-# One vendor
-POCKET_DEEPSEEK_API_KEY=sk-...
-POCKET_ASSISTANT_MODELS=deepseek:deepseek-flash
-
-# Two vendors, the second when the first fails or is slow
-POCKET_QWEN_API_KEY=sk-...
-POCKET_MOONSHOT_API_KEY=sk-...
-POCKET_ASSISTANT_MODELS=qwen:qwen3.7-plus,moonshot:kimi-k3
-
-# Your own OpenAI-compatible gateway, several models on it
-POCKET_ASSISTANT_URL=https://llm.example.com/v1
-POCKET_ASSISTANT_PROTOCOL=openai
-POCKET_ASSISTANT_KEY=...
-POCKET_ASSISTANT_MODELS=model-a,model-b
-
-# An Anthropic-compatible gateway (what POCKET_ASSISTANT_URL meant before providers existed)
-POCKET_ASSISTANT_URL=https://gateway.example.com
-POCKET_ASSISTANT_KEY=...
-POCKET_ASSISTANT_MODELS=model-a,model-b
-```
-
-### Upgrading from the single-gateway settings
-
-Earlier versions read only `POCKET_ASSISTANT_KEY`, `POCKET_ASSISTANT_URL`, `POCKET_ASSISTANT_MODELS`, `POCKET_ASSISTANT_NAME` and `POCKET_ASSISTANT_USER_AGENT`, and filled in a built-in gateway, model list and user agent when they were missing. Those variables keep their meaning (an Anthropic-protocol gateway, models tried in order, the same requests), but nothing is filled in any more: set `POCKET_ASSISTANT_URL` and `POCKET_ASSISTANT_MODELS` explicitly, and `POCKET_ASSISTANT_USER_AGENT` if your gateway needs a particular one.
+- Prepare the credential file separately using an authorized operator's supported login flow. The relay never opens an interactive login or discovers accounts. Keep real credentials out of source, mobile configuration, screenshots, prompts and logs.
+- `POCKET_GPT_LOGIN_CREDENTIALS_FILE` must be an explicit absolute path to an existing, regular, non-symlink file. Use a Pi credential map containing an `openai` OAuth entry. The driver opens the file on a model request.
+- On POSIX the relay service user must own the file and its mode must be **0600**. Keep the parent directory private and writable by that user. Refresh uses a sibling lock, temporary file and atomic rename in that directory. Mount the writable directory privately in a container and keep it out of images. Avoid concurrent use by another credential writer.
+- The only accepted protocol is `pi-openai-oauth`. Normally omit `POCKET_GPT_LOGIN_PROTOCOL`. The parser accepts `minimal`, `low`, `medium`, `high`, `xhigh` or `max` for reasoning. Use a level supported by the selected model.
+- Leave `POCKET_GPT_LOGIN_API_KEY`, `POCKET_GPT_LOGIN_BASE_URL`, `POCKET_GPT_LOGIN_AUTH`, `POCKET_GPT_LOGIN_EXTRA_BODY`, provider `headers` and `maxTokensField` unset. When `gpt-login` is the default, also omit `POCKET_ASSISTANT_KEY`, `POCKET_ASSISTANT_URL` and `POCKET_ASSISTANT_USER_AGENT`. Mixed settings disable this provider with a warning. Authentication failure stops the request without switching accounts.
+- For an isolated check run `node --test test/gpt-login-config.test.ts test/gpt-login.test.ts test/llm.test.ts` from `apps/relay`. The tests use virtual credentials and simulated HTTP. Check real account access, deployments, host sessions and devices only with explicit authorization.
 
 ## Time zone
 
 `POCKET_TIMEZONE` (or `"timeZone"` at the top level of the config file) is the IANA zone the assistant tells the time in, both spoken and written, and in which it understands reminder times. Examples: `Asia/Shanghai`, `Europe/Berlin`, `America/New_York`. Default: `Asia/Shanghai`. A name this system's time-zone data does not know is ignored with a warning, and the default stays.
 
-In `Asia/Shanghai` the assistant calls its times 北京时间, as before. In any other zone they are 当地时间, and the model is also told the current UTC offset (daylight saving included), so reminder times it writes carry the right one. On a MOSS-Live call the zone is also passed as the call's `time_zone`.
-
 ## Admin token
 
-`POCKET_ADMIN_TOKEN` is optional. A relay with no devices prints a one-time setup code and link for the first one, so pairing works without it. Only the `/admin` dashboard and the admin APIs need it; it must be at least 24 characters (`openssl rand -hex 24`), and a shorter one stops the relay at startup.
+`POCKET_ADMIN_TOKEN` is optional. A relay without devices prints a one-time setup code and link for the first device. The admin APIs require the token. Set at least 24 characters in a private environment file. A shorter token stops startup.
 
 ## Voice calls
 
-`POCKET_VOICE_PROVIDER` selects the service: `moss-live` (default) or `openai-realtime`. Calls are off while the provider has no key. The phone app is the same for both: the relay converts audio and events, and the app never sees which service is behind a call. One call is open at a time; a new call replaces the old one.
+Enable a local speech adapter on the relay and supply an online, paired computer advertising `local-voice`. The computer runs recognition and speech synthesis. Astra receives transcripts through the regular assistant turn and the same permission checks apply.
 
-### MOSS-Live (default, recommended)
+```sh
+POCKET_VOICE_PROVIDER=local
+POCKET_VOICE_SPEED=1.0
+# Optional preferred computer for live calls
+POCKET_VOICE_HOST=YOUR_PAIRED_HOST_ID
+```
 
-| Variable | Older name | Default |
-|---|---|---|
-| `POCKET_VOICE_KEY` | `POCKET_MOSS_KEY` | (required) key from platform.mosi.cn → API Keys |
-| `POCKET_VOICE_URL` | `POCKET_MOSS_URL` | `wss://api.mosi.cn/v1/realtime` |
-| `POCKET_VOICE_MODEL` | `POCKET_MOSS_MODEL` | `moss-live-1.0` |
-| `POCKET_VOICE_VOICE` | `POCKET_MOSS_VOICE` | the model's default voice |
-| `POCKET_VOICE_SPEED` | `POCKET_MOSS_SPEED` | `1.1` (0.5–1.5; 1 is normal) |
+Configure the computer through the host's [localVoice runtime settings](../apps/hostd/src/local-voice-config.ts). The relay uses `voice.warmup`, `voice.transcribe`, `voice.synthesize`, `voice.cancel` and `voice.release` over the existing host connection. For a call it prefers `POCKET_VOICE_HOST` when available, otherwise the first eligible online host. Voice notes use an available speech host. Pair only computers trusted to handle this audio.
 
-When both names are set, `POCKET_VOICE_*` wins. Behaviour is unchanged from earlier versions.
-
-### OpenAI Realtime protocol
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `POCKET_VOICE_KEY` | (required) | the service's key. `POCKET_MOSS_KEY` is not used here |
-| `POCKET_VOICE_URL` | `wss://api.openai.com/v1/realtime` | `?model=` is added unless the URL has it |
-| `POCKET_VOICE_MODEL` | `gpt-realtime` | realtime model, or the deployment name on Azure |
-| `POCKET_VOICE_VOICE` | service default | OpenAI: `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, `cedar` |
-| `POCKET_VOICE_SPEED` | service default | 0.25–1.5 |
-| `POCKET_VOICE_AUTH` | `bearer` | `api-key` sends an `api-key` header (Azure) |
-| `POCKET_VOICE_TRANSCRIBE_MODEL` | `gpt-4o-mini-transcribe` | speech-to-text for captions of what the person says; `none` turns it off |
-| `POCKET_VOICE_LANGUAGE` | `zh` | language hint for transcription; `auto` leaves it out |
-| `POCKET_VOICE_VAD` | `server_vad` | turn detection: `server_vad` or `semantic_vad` |
-| `POCKET_VOICE_DIALECT` | `ga` | `beta`: the older flat session fields and `response.audio.*` events (see the table below) |
-| `POCKET_VOICE_INPUT_RATE` / `POCKET_VOICE_OUTPUT_RATE` | `24000` | PCM sample rates the service takes and gives. OpenAI's `audio/pcm` is 24 kHz only |
-
-How a call works on this protocol: the phone's 16 kHz microphone audio is resampled to the service's rate and its speech back to the phone's 48 kHz. The voice gets the same persona and instructions as on MOSS-Live, plus one function tool, `ask_backend`. A call of that tool is a task for the text assistant (the call screen shows it as one); the result goes back as the tool's output, and the voice reads its line aloud. When the person talks over an answer, the phone stops playback at once and the relay truncates the answer upstream to what was actually played, so the model knows what was heard.
-
-Which services speak it, checked against their docs in 2026-11:
-
-| Service | Works | How to set it up |
-|---|---|---|
-| OpenAI | yes | key and model; defaults above |
-| Azure OpenAI | yes (same GA protocol) | `POCKET_VOICE_URL=wss://<resource>.openai.azure.com/openai/v1/realtime`, `POCKET_VOICE_MODEL=<deployment>`, `POCKET_VOICE_AUTH=api-key`. The older `api-version=…-preview` URL form is deprecated |
-| Alibaba Qwen-Omni-Realtime | partly; untested | older event names (`POCKET_VOICE_DIALECT=beta`), 16 kHz input (`POCKET_VOICE_INPUT_RATE=16000`), its own transcription model (`qwen3-asr-flash-realtime`), a URL with your workspace id. No truncation of cut-off answers. Its docs do not claim OpenAI compatibility |
-| StepFun realtime | partly; untested | older event names (`POCKET_VOICE_DIALECT=beta`); sample rate not stated in its docs; no truncation |
-| Zhipu GLM-Realtime | partly; untested | older event names (`POCKET_VOICE_DIALECT=beta`); how the model is selected is not stated in its docs; no truncation |
-| Volcengine / Doubao realtime dialogue | no | its own binary protocol |
-| xAI Grok voice | unverified | its docs could not be read when this was written |
-| MiniMax | no | no documented speech-to-speech realtime API |
-
-"Partly; untested" means the relay has a mode for it, but it was never run against that service. Expect to adjust settings.
-
-### Differences from MOSS-Live on the OpenAI Realtime protocol
-
-- **Notices during a call** are better: when nobody is speaking, the relay asks the voice to say them right away. MOSS-Live can only bring them up on its next turn or inside a running task. While the person talks or an answer plays, a notice waits until that is over, or goes out with a running task's result.
-- **A cut-off answer's caption** is estimated: the share of its text equal to the share of its audio that was played. MOSS-Live reports the heard text exactly.
-- **Captions of the person's words** need a transcription model. Without one there are none, and tasks get less context. Transcripts can arrive after the answer has started, so a spoken question can land in the chat thread just after its answer.
-- **A task cannot be called off.** MOSS-Live cancels a delegated task when the person changes their mind. Here the task runs to the end and the voice then says its result.
-- **Silent notes and the spoken line** reach the voice in one tool output, labelled. MOSS-Live has separate channels for them. Keeping the notes silent relies on the model following the instructions.
-- **The `beta` dialect** sets no speaking rate and sends no truncation, and services may reject fields this relay sends. If the session setup is refused, the call ends with "语音会话配置失败（<code>）" and the code is logged.
+- Live calls use the authenticated viewer WebSocket `/v1/assistant/live`. One call can be active at a time. Input is 16 kHz mono PCM16LE and output is 48 kHz mono. `POCKET_VOICE_SPEED` sets a positive synthesis speed, default 1.0. `POCKET_VOICE_MODEL` labels the adapter in diagnostics and defaults to `aemeath-v2proplus`. The host configuration determines the speech weights.
+- Voice notes use `POST /v1/assistant/voice` with `audioBase64` and an optional `sampleRate` from 8000 through 48000, default 16000. Chat playback can be stopped via `POST /v1/assistant/speak/stop`. Voice reply mode also keeps the text in chat.
+- The parser recognizes older MOSS-Live and OpenAI Realtime settings for configuration compatibility. Neither opens a remote conversation. Without the local adapter, the relay rejects the live call with HTTP 503 and reports `voice: null` in health. No voice account can replace Astra when the model is unavailable.
 
 ## Config file
 
-`POCKET_CONFIG=/etc/xiaoaixiaoai/relay.json` (keep it `chmod 600` like the env file: it can hold keys). Every key is optional; environment variables win per setting.
+Set `POCKET_CONFIG=/etc/xiaoaixiaoai/relay.json` and restrict access to the relay user (mode 0600). Each top-level key is optional.
 
 ```json
 {
   "timeZone": "Asia/Shanghai",
   "assistant": {
     "name": "爱弥斯",
-    "persona": "温柔、耐心，像熟悉的朋友；先说重点。",
-    "provider": "deepseek",
-    "models": ["deepseek-flash", "qwen:qwen3.7-plus", "mygw:model-a"],
+    "persona": "温柔、耐心，像熟悉的朋友。先说重点。",
+    "provider": "mygw",
+    "models": ["gpt-6.3-astra"],
     "firstTokenMs": 25000,
     "userAgent": "my-relay",
     "providers": {
-      "deepseek": { "apiKey": "sk-..." },
-      "qwen": { "apiKey": "sk-...", "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
-      "openai": { "apiKey": "sk-...", "extraBody": { "reasoning_effort": "low" } },
       "mygw": {
         "protocol": "openai",
         "baseUrl": "https://llm.example.com/v1",
-        "apiKey": "...",
+        "apiKey": "REPLACE_WITH_YOUR_SERVER_SIDE_API_KEY",
         "auth": "bearer",
         "headers": { "x-team": "pocket" },
-        "maxTokensField": "max_tokens"
+        "maxTokensField": "max_completion_tokens",
+        "extraBody": { "reasoning_effort": "high" }
       }
     }
   },
-  "voice": {
-    "provider": "moss-live",
-    "apiKey": "...",
-    "voice": "",
-    "speed": 1.1
-  }
+  "voice": { "provider": "local", "speed": 1.0 }
 }
 ```
 
-- `timeZone` is the file form of `POCKET_TIMEZONE`.
-- `assistant.name` / `assistant.persona` set display identity and optional style (limits and fixed-rule boundary above), even when there is no model.
-- `assistant.models` may also be a comma-separated string. `assistant.apiKey`, `assistant.url` and `assistant.protocol` are the file forms of the default-provider shorthand.
-- `providers.<id>` takes `protocol`, `baseUrl`, `apiKey`, `auth`, `headers` (file only), `maxTokensField` (`max_tokens` or `max_completion_tokens`, file only) and `extraBody`.
-- `voice` takes `provider`, `apiKey`, `url`, `model`, `voice`, `speed`, and for `openai-realtime` also `auth`, `dialect`, `transcribeModel`, `language`, `vad`, `inputRate` and `outputRate`.
+- `assistant.models` can also be a comma-separated string. `assistant.apiKey`, `assistant.url` and `assistant.protocol` are the default-provider shorthand.
+- HTTP providers support `protocol`, `baseUrl`, `apiKey`, `auth`, `extraBody` and the file-only fields `headers` and `maxTokensField` (`max_tokens` or `max_completion_tokens`). Keep separate endpoints' credentials isolated.
+- Local voice uses `provider`, `model` and `speed`. The preferred host ID is set only through the environment.
 
 ## Health
 
-`GET /v1/health` (no auth) now also reports which services are configured, by name only:
+Unauthenticated `GET /v1/health` returns configuration names, for example `{"ok":true,"assistant":["gpt-login"],"voice":"local"}`. An empty model list appears as `[]`. The provider list includes configured candidates. Consult authenticated `GET /v1/assistant` for the selected `model` and whether an Astra transport is configured (`ready`). Neither endpoint checks credentials, account access or speech host availability.
 
-```json
-{ "ok": true, "assistant": ["deepseek", "qwen"], "voice": "moss-live", "...": "..." }
-```
-
-`assistant` is empty and `voice` is `null` when they are off.
-
-## Sources
-
-Vendor documentation the presets and the voice table were checked against (2026-11). Where a vendor's own page could not be opened from the build machine, the official SDK or cookbook was used instead; that is noted.
-
-- Anthropic Messages: official Python SDK (`anthropics/anthropic-sdk-python`, `_client.py`, `types/message_create_params.py`, `types/input_json_delta.py`); docs page not reachable.
-- OpenAI Chat Completions: official Python SDK (`openai/openai-python`, `types/chat/completion_create_params.py`, `types/chat/chat_completion_chunk.py`); docs pages not reachable.
-- DeepSeek: https://api-docs.deepseek.com/, https://api-docs.deepseek.com/guides/tool_calls, https://api-docs.deepseek.com/guides/anthropic_api
-- Qwen (DashScope): https://help.aliyun.com/zh/model-studio/base-url, https://help.aliyun.com/zh/model-studio/qwen-function-calling, https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages
-- Moonshot Kimi: https://platform.kimi.com/docs/api/chat, https://platform.kimi.ai/docs/overview
-- Zhipu GLM: https://docs.bigmodel.cn/cn/guide/develop/openai/introduction, https://docs.bigmodel.cn/cn/guide/capabilities/stream-tool, https://docs.bigmodel.cn/cn/guide/develop/claude/introduction, https://docs.z.ai/guides/develop/openai/python
-- SiliconFlow: https://docs.siliconflow.cn/cn/api-reference/chat-completions/chat-completions, https://docs.siliconflow.com/en/api-reference/chat-completions/chat-completions
-- Volcengine Ark: https://docs.volcengine.com/docs/82379/1298454, https://docs.volcengine.com/docs/ark/base-url-and-authentication
-- OpenRouter: https://openrouter.ai/docs/api-reference/overview
-- Gemini: Google's cookbook `quickstarts/Get_started_OpenAI_Compatibility.ipynb` (`google-gemini/cookbook`); https://ai.google.dev/gemini-api/docs/openai not reachable.
-- Ollama: https://docs.ollama.com/api/openai-compatibility
-- OpenAI Realtime (GA): official SDK types (`openai/openai-node` `src/resources/realtime/realtime.ts`; `openai/openai-python` `src/openai/types/realtime/`) and Microsoft's migration guide below.
-- Azure OpenAI realtime: https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-websockets, https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-audio-preview-api-migration-guide
-- Qwen-Omni-Realtime: https://www.alibabacloud.com/help/en/model-studio/realtime, https://www.alibabacloud.com/help/en/model-studio/server-events
-- StepFun: https://platform.stepfun.com/docs/zh/api-reference/realtime/chat
-- Zhipu GLM-Realtime: https://docs.bigmodel.cn/cn/guide/models/sound-and-video/glm-realtime
-- Volcengine realtime dialogue: https://docs.volcengine.com/docs/6561/1594356
-- MOSS-Live: https://platform.mosi.cn/docs/reference/moss-live
+The transport presets are defined in [providers.ts](../apps/relay/src/assistant/providers.ts), the configuration parser in [config.ts](../apps/relay/src/config.ts) and the request validation in [llm.ts](../apps/relay/src/assistant/llm.ts).

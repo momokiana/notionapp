@@ -144,7 +144,7 @@ class XiaoaiService : Service() {
         .setPriority(NotificationCompat.PRIORITY_LOW)
         .addAction(0, "挂断", hang)
     } else {
-      b.setContentTitle("${name}在线").setContentText("agent 需要你或跑完时会提醒你").setPriority(NotificationCompat.PRIORITY_LOW)
+      b.setContentTitle("${name}在线").setContentText("有消息和到点的约定，我会提醒你").setPriority(NotificationCompat.PRIORITY_LOW)
     }
     val notification: Notification = b.build()
     var type = 0

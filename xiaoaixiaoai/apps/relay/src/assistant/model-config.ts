@@ -1,12 +1,12 @@
 /**
  * Runtime text-model & provider overrides persisted in SQLite (`settings` table).
- * Env / POCKET_CONFIG targets stay the fallback baseline; admin console changes
+ * Env / POCKET_CONFIG targets are the defaults until explicitly overridden. Console changes
  * apply immediately via `Assistant.setModelRuntime()` without restarting the
  * relay, and can be reverted cleanly with `reset()`. API keys are never returned
  * in full to clients—only masked tails (`…xxxx`).
  */
 import type { Store } from "../store.ts";
-import { redact } from "../eventlog.ts";
+import { record } from "./model-protocol.ts";
 import type { AuthStyle, GptLoginTarget, HttpLlmTarget, LlmProvider, LlmTarget } from "./llm.ts";
 import { TEXT_PRESETS } from "./providers.ts";
 
@@ -81,7 +81,7 @@ type ServerProviderEntry =
   | {
       kind: "oauth";
       id: string;
-      target: GptLoginTarget;
+      target: Omit<GptLoginTarget, "model">;
     };
 
 function maskSecret(key: string | undefined): string {
@@ -134,7 +134,7 @@ export class ModelConfigService {
         this.serverProviders.set(p.provider, {
           kind: "oauth",
           id: p.provider,
-          target: { ...p, model: "gpt-6-sol" },
+          target: { ...p },
         });
       } else {
         this.serverProviders.set(p.provider, {
@@ -156,13 +156,14 @@ export class ModelConfigService {
 
   private loadSaved(): StoredModelOverride | null {
     const raw = this.store.getSetting<Partial<StoredModelOverride>>(SETTING_MODELS);
-    if (!raw || typeof raw !== "object") return null;
+    if (raw == null) return null;
+    if (!record(raw)) return { rev: 0, updatedAt: 0, updatedBy: "", providers: {}, order: [] };
     return {
       rev: typeof raw.rev === "number" ? raw.rev : 1,
       updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : this.now(),
       updatedBy: typeof raw.updatedBy === "string" ? raw.updatedBy : "admin",
-      providers: raw.providers && typeof raw.providers === "object" ? raw.providers : {},
-      order: Array.isArray(raw.order) ? raw.order : undefined,
+      providers: record(raw.providers) ? raw.providers : {},
+      order: raw.order === undefined ? undefined : Array.isArray(raw.order) ? raw.order : [],
     };
   }
 
@@ -173,31 +174,29 @@ export class ModelConfigService {
   private resolveProvider(id: string, saved: StoredModelOverride | null): ServerProviderEntry | null {
     const srv = this.serverProviders.get(id);
     if (srv?.kind === "oauth") return srv;
-    const ov = saved?.providers[id];
-    if (ov) {
-      return {
-        kind: "http",
-        id,
-        protocol: ov.protocol,
-        baseUrl: ov.baseUrl,
-        apiKey: ov.apiKey !== undefined && ov.apiKey !== "" ? ov.apiKey : (srv?.kind === "http" ? srv.apiKey : undefined),
-        auth: ov.auth ?? (srv?.kind === "http" ? srv.auth : undefined),
-        headers: srv?.kind === "http" ? srv.headers : undefined,
-        maxTokensField: ov.maxTokensField ?? (srv?.kind === "http" ? srv.maxTokensField : undefined),
-        extraBody: srv?.kind === "http" ? srv.extraBody : undefined,
-      };
-    }
-    return srv ?? null;
+    if (!saved || !Object.hasOwn(saved.providers, id)) return srv ?? null;
+    const ov = saved.providers[id];
+    if (!ov || (ov.protocol !== "openai" && ov.protocol !== "anthropic") || typeof ov.baseUrl !== "string") return null;
+    // An override may change endpoint. Never borrow a key or private headers intended for another recipient.
+    const same = srv?.baseUrl.replace(/\/+$/, "") === ov.baseUrl.replace(/\/+$/, "") ? srv : undefined;
+    const apiKey = ov.apiKey || same?.apiKey;
+    const auth = ov.auth ?? same?.auth;
+    if (!apiKey && auth !== "none" && !TEXT_PRESETS[id]?.keyless) return null;
+    return {
+      kind: "http", id, protocol: ov.protocol, baseUrl: ov.baseUrl, apiKey, auth,
+      headers: same?.headers, maxTokensField: ov.maxTokensField ?? same?.maxTokensField, extraBody: same?.extraBody,
+    };
   }
 
   /** Returns active ordered `LlmTarget[]` for runtime LLM calls & probes. */
   targets(): LlmTarget[] {
     const saved = this.loadSaved();
-    const order = saved?.order ?? this.serverTargets.map((t) => ({ provider: t.provider, model: t.model }));
     const out: LlmTarget[] = [];
-    for (const item of order) {
+    for (const item of saved?.order ?? this.serverTargets) {
+      // Preserve indices for manual probes. A missing slot must never promote the next provider.
+      if (!item || typeof item.provider !== "string" || typeof item.model !== "string" || !item.model.trim()) break;
       const p = this.resolveProvider(item.provider, saved);
-      if (!p) continue;
+      if (!p) break;
       if (p.kind === "oauth") {
         out.push({ ...p.target, model: item.model });
       } else {
@@ -257,21 +256,19 @@ export class ModelConfigService {
         });
       }
     }
-    const activeTargets = this.targets();
     return {
       modified: Boolean(saved && (Object.keys(saved.providers).length > 0 || saved.order !== undefined)),
       rev: saved?.rev ?? 0,
       updatedAt: saved?.updatedAt ?? null,
       updatedBy: saved?.updatedBy ?? null,
       providers,
-      order: activeTargets.map((t, idx) => ({
-        index: idx + 1,
-        provider: t.provider,
-        model: t.model,
-        protocol: t.protocol,
-        endpointHost: hostOf(t.baseUrl),
-        isPrimary: idx === 0,
-      })),
+      order: (saved?.order ?? this.serverTargets).map((item, idx) => {
+        const provider = typeof item?.provider === "string" ? item.provider : "";
+        const model = typeof item?.model === "string" ? item.model : "";
+        const p = providers.find(p => p.id === provider);
+        return { index: idx + 1, provider, model, protocol: p?.protocol ?? "unavailable",
+          endpointHost: p ? hostOf(p.baseUrl) : "", isPrimary: idx === 0 };
+      }),
       presets: Object.entries(TEXT_PRESETS).map(([id, p]) => ({
         id,
         label: p.label,
@@ -308,20 +305,22 @@ export class ModelConfigService {
     }
     const baseUrl = validUrl(String(input.baseUrl ?? ""));
     const cur = this.loadSaved();
-    const prevOv = cur?.providers[id];
+    const old = cur?.providers[id];
+    const prevOv = old?.baseUrl === baseUrl ? old : undefined;
+    const matchingServer = existingSrv?.baseUrl.replace(/\/+$/, "") === baseUrl ? existingSrv : undefined;
     const apiKeyInput = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
-    const keepKey = apiKeyInput || prevOv?.apiKey || (existingSrv?.kind === "http" ? existingSrv.apiKey : undefined);
+    const keepKey = apiKeyInput || prevOv?.apiKey || matchingServer?.apiKey;
     const preset = TEXT_PRESETS[id];
     const auth = input.auth && ["bearer", "x-api-key", "api-key", "none"].includes(input.auth)
       ? (input.auth as AuthStyle)
-      : (prevOv?.auth ?? (existingSrv?.kind === "http" ? existingSrv.auth : undefined));
+      : (prevOv?.auth ?? matchingServer?.auth);
     if (!keepKey && !preset?.keyless && auth !== "none") {
       throw new Error("请填写 API Key");
     }
     const field =
       input.maxTokensField === "max_tokens" || input.maxTokensField === "max_completion_tokens"
         ? input.maxTokensField
-        : (prevOv?.maxTokensField ?? (existingSrv?.kind === "http" ? existingSrv.maxTokensField : undefined));
+        : (prevOv?.maxTokensField ?? matchingServer?.maxTokensField);
     const label = typeof input.label === "string" && input.label.trim() ? input.label.trim().slice(0, 40) : undefined;
     const ov: StoredProviderOverride = {
       ...(label ? { label } : {}),
@@ -347,18 +346,15 @@ export class ModelConfigService {
   removeProvider(idRaw: string, by: string): ModelConfigView {
     const id = idRaw.trim().toLowerCase();
     const cur = this.loadSaved();
-    if (!cur || !(id in cur.providers)) {
+    if (!cur || !Object.hasOwn(cur.providers, id)) {
       throw new Error(this.serverProviders.has(id) ? "服务器预设服务商本身没有可还原的修改" : "没有这个服务商");
+    }
+    if ((cur.order ?? this.serverTargets)[0]?.provider === id) {
+      throw new Error("请先选择其他首选模型，或明确重置为服务器配置。");
     }
     const providers = { ...cur.providers };
     delete providers[id];
-    const isConsoleOnly = !this.serverProviders.has(id);
-    let order = cur.order;
-    if (isConsoleOnly) {
-      const baseOrder = order ?? this.serverTargets.map((t) => ({ provider: t.provider, model: t.model }));
-      const filtered = baseOrder.filter((m) => m.provider !== id);
-      order = filtered.length ? filtered : undefined;
-    }
+    const order = this.serverProviders.has(id) ? cur.order : cur.order?.filter(m => m?.provider !== id);
     if (!Object.keys(providers).length && order === undefined) {
       this.store.putSetting(SETTING_MODELS, null);
       return this.view();
@@ -418,22 +414,15 @@ export class ModelConfigService {
     const p = this.resolveProvider(id, this.loadSaved());
     if (!p) throw new Error(`未知服务商 "${id}"`);
     if (p.kind === "oauth") {
-      const { createModels, InMemoryModelsStore } = await import("@earendil-works/pi-ai");
+      // The pinned provider catalog is local. A list operation needs no credential access.
       const { openaiProvider } = await import("@earendil-works/pi-ai/providers/openai");
-      const { GptLoginCredentials } = await import("./gpt-login-credentials.ts");
-      const catalog = createModels({
-        credentials: new GptLoginCredentials(p.target.credentialsFile),
-        modelsStore: new InMemoryModelsStore(),
-        authContext: { env: async () => undefined, fileExists: async () => false },
-      });
-      catalog.setProvider(openaiProvider());
-      const list = (catalog.getModels("openai") ?? [])
+      const list = openaiProvider().getModels()
         .filter((m) => m.api === "openai-responses")
         .map((m) => m.id);
       return {
         provider: id,
         models: [...new Set(list)],
-        note: "ChatGPT OAuth 内置目录（如 gpt-6-sol / gpt-6.1-sol / gpt-6-luna / gpt-5.6-sol，是否可用视订阅额度而定）",
+        note: "ChatGPT OAuth 内置目录。助理只使用手动选定的 Astra，实际可用性取决于账号权限。",
       };
     }
     const base = p.baseUrl.replace(/\/+$/, "");
@@ -446,10 +435,10 @@ export class ModelConfigService {
       else if (style === "api-key") headers["api-key"] = p.apiKey;
     }
     if (p.protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(12_000) });
+    const res = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(12_000) });
     if (!res.ok) {
-      const body = redact((await res.text().catch(() => "")).slice(0, 180));
-      throw new Error(`HTTP ${res.status}${body ? `: ${body}` : ""}`);
+      await res.body?.cancel();
+      throw new Error(`HTTP ${res.status}`);
     }
     const json = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: unknown }> };
     const models = (Array.isArray(json?.data) ? json.data : [])

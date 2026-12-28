@@ -74,7 +74,7 @@ export function defaultImageRoots(extra: string[] = []): string[] {
  */
 export async function readSafeImage(
   rawPath: string,
-  opts: { cwd?: string; extraRoots?: string[]; maxBytes?: number } = {},
+  opts: { cwd?: string; extraRoots?: readonly string[]; maxBytes?: number } = {},
 ): Promise<ReadImageResult> {
   const maxBytes = opts.maxBytes ?? MEDIA_LIMITS.fileBytes;
   const candidate = normalizeCandidatePath(rawPath, opts.cwd);

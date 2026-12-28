@@ -7,11 +7,13 @@ import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
 import { effectiveAgentStatus, type Agent } from "@xiaoaixiaoai/protocol";
 import { ChatView } from "../../components/chat";
-import { Composer, InfoView, TerminalView } from "../../components/detail";
+import { Composer } from "../../components/detail";
+import { InfoView } from "../../components/agent/InfoView";
+import { TerminalView } from "../../components/agent/TerminalView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { ConnectionBanner } from "../../components/agents";
 import { EmptyState, HarnessAvatar, PageBackground, StatusPill } from "../../components/ui";
-import { useLive } from "../../lib/store";
+import { useLive, useSettings } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
@@ -46,6 +48,7 @@ export default function AgentDetail() {
   const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string }>();
   const key = decodeURIComponent(String(params.key));
   const agent = useLive((s) => s.agents[key.split("/")[0] ?? ""]?.find((a) => a.key === key));
+  const account = useSettings(s => JSON.stringify([s.server, s.deviceId]));
   const trail = useMemo(() => parseTrail(params.trail), [params.trail]);
 
   // Just created from the phone: it shows up in agents.list a moment later.
@@ -81,8 +84,9 @@ export default function AgentDetail() {
       </PageBackground>
     );
   }
-  if (params.sub) return <SubDetail agent={agent} sub={String(params.sub)} trail={trail} />;
-  return <MainDetail agent={agent} initialTab={params.tab} />;
+  const scope = JSON.stringify([account, key, agent.sessionKey, agent.harness, agent.cwd, agent.where, params.sub]);
+  if (params.sub) return <SubDetail key={scope} agent={agent} sub={String(params.sub)} trail={trail} />;
+  return <MainDetail key={scope} agent={agent} initialTab={params.tab} />;
 }
 
 function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {

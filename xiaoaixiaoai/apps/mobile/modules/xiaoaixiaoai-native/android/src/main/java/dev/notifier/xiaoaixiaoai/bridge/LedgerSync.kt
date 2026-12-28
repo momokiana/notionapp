@@ -19,15 +19,17 @@ import kotlin.math.max
  */
 object LedgerSync {
   private val client = OkHttpClient.Builder()
+    .followRedirects(false)
+    .followSslRedirects(false)
     .connectTimeout(6, TimeUnit.SECONDS)
     .readTimeout(8, TimeUnit.SECONDS)
     .writeTimeout(6, TimeUnit.SECONDS)
     .build()
   private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
 
-  fun submitOrQueue(ctx: Context, bill: ParsedWeChatBill, externalId: String, ts: Long) {
+  @Synchronized
+  fun submitOrQueue(ctx: Context, pair: Prefs.Pairing, bill: ParsedWeChatBill, externalId: String, ts: Long) {
     val prefs = Prefs(ctx)
-    val pair = prefs.ledgerPairing() ?: return
     val payload = JSONObject().apply {
       put("direction", bill.direction)
       put("amountCents", bill.amountCents)
@@ -38,48 +40,43 @@ object LedgerSync {
       put("ts", ts)
     }
 
+    prefs.enqueuePendingLedger(pair, payload)
+    if (prefs.withLedger(pair) { true } != true) return
     val synced = postTransaction(pair, payload)
-    if (synced != null) {
-      val dup = synced.optBoolean("duplicate", false)
-      val state = synced.optJSONObject("state")
-      if (state != null) prefs.setLedgerSnapshot(state.toString())
-      if (!dup) {
-        val alert = synced.optJSONObject("alert")
-        val title = alert?.optString("title")?.takeIf { it.isNotEmpty() } ?: fallbackTitle(bill)
-        val body = alert?.optString("body")?.takeIf { it.isNotEmpty() } ?: "已同步账单记录。"
-        post(ctx, "ledger-$externalId", title, body, "ledger")
-        XiaoaiBus.emit("onLedgerUpdated", emptyMap())
+    if (synced != null) prefs.acknowledgeLedger(pair, externalId)
+    prefs.withLedger(pair) {
+      if (synced == null) {
+        val offlineAlert = applyOptimisticCacheAndFormatAlert(prefs, bill, ts)
+        post(ctx, "ledger-$externalId", offlineAlert.first, offlineAlert.second, "ledger")
+      } else {
+        synced.optJSONObject("state")?.let { prefs.setLedgerSnapshot(it.toString()) }
+        if (!synced.optBoolean("duplicate", false) && !synced.optBoolean("announcementsSuppressed", false)) {
+          val alert = synced.optJSONObject("alert")
+          val title = alert?.optString("title")?.takeIf { it.isNotEmpty() } ?: fallbackTitle(bill)
+          val body = alert?.optString("body")?.takeIf { it.isNotEmpty() } ?: "已同步账单记录。"
+          post(ctx, "ledger-$externalId", title, body, "ledger")
+        }
       }
-      flushPending(ctx)
-      return
+      XiaoaiBus.emit("onLedgerUpdated", emptyMap())
     }
-
-    // Offline fallback: persist idempotently for later sync AND alert using optimistic cached math.
-    prefs.enqueuePendingLedger(payload)
-    val offlineAlert = applyOptimisticCacheAndFormatAlert(prefs, bill, ts)
-    post(ctx, "ledger-$externalId", offlineAlert.first, offlineAlert.second, "ledger")
-    XiaoaiBus.emit("onLedgerUpdated", emptyMap())
+    if (synced != null) flushPending(ctx)
   }
 
+  @Synchronized
   fun flushPending(ctx: Context) {
     val prefs = Prefs(ctx)
     val pair = prefs.ledgerPairing() ?: return
-    val queued = prefs.drainPendingLedger()
-    if (queued.isEmpty()) return
-    val remaining = mutableListOf<JSONObject>()
     var uploadedAny = false
-    for (item in queued) {
-      val res = postTransaction(pair, item)
-      if (res != null) {
+    for (item in prefs.pendingLedger(pair)) {
+      if (prefs.withLedger(pair) { true } != true) break
+      val res = postTransaction(pair, item) ?: break
+      prefs.acknowledgeLedger(pair, item.optString("externalId"))
+      prefs.withLedger(pair) {
+        res.optJSONObject("state")?.let { prefs.setLedgerSnapshot(it.toString()) }
         uploadedAny = true
-        val state = res.optJSONObject("state")
-        if (state != null) prefs.setLedgerSnapshot(state.toString())
-      } else {
-        remaining.add(item)
       }
     }
-    if (remaining.isNotEmpty()) prefs.restorePendingLedger(remaining)
-    if (uploadedAny) XiaoaiBus.emit("onLedgerUpdated", emptyMap())
+    if (uploadedAny) prefs.withLedger(pair) { XiaoaiBus.emit("onLedgerUpdated", emptyMap()) }
   }
 
   private fun postTransaction(pair: Prefs.Pairing, body: JSONObject): JSONObject? {
@@ -93,7 +90,8 @@ object LedgerSync {
       client.newCall(req).execute().use { resp ->
         if (!resp.isSuccessful) return null
         val raw = resp.body?.string() ?: return null
-        JSONObject(raw)
+        val id = body.optString("externalId")
+        JSONObject(raw).takeIf { id.isNotEmpty() && it.optJSONObject("transaction")?.optString("externalId") == id }
       }
     } catch (_: Throwable) {
       null

@@ -9,6 +9,7 @@ import {
   type Device, type RuntimeProject, type RuntimeSession, type RuntimeSessionReceipt, type SessionRuntime,
 } from "@xiaoaixiaoai/protocol";
 import { call, RelayError } from "../lib/relay";
+import { validRuntimeInput } from "../lib/runtime-directory";
 import { relTime } from "../lib/format";
 import { useLive, useSettings } from "../lib/store";
 import { fonts, radius, space } from "../theme/tokens";
@@ -98,7 +99,7 @@ export function RuntimeSessionsPanel({ host, onBack, focusSessionId }: { host: D
   const allowed = !!selected?.canSend && host.online && focused;
 
   async function submit() {
-    if (!target || !allowed || !draft.trim() || pending.current) { setConfirm(false); return; }
+    if (!target || !allowed || !validRuntimeInput(draft) || pending.current) { setConfirm(false); return; }
     pending.current = true;
     setBusy(true);
     const id = requestId();
@@ -108,7 +109,7 @@ export function RuntimeSessionsPanel({ host, onBack, focusSessionId }: { host: D
         runtime: target.project.runtime, projectId: target.project.id, sessionId: target.session.id, requestId: id, input: draft,
       }, 20_000);
       if (receipt?.accepted !== true || receipt.requestId !== id) throw new Error("unverified receipt");
-      setResult({ text: `「${name}」已接收。接收不代表已完成。`, warn: false });
+      setResult({ text: `「${name}」运行环境已接收，窗口显示未核实。`, warn: false });
       setDraft("");
       setTarget(undefined);
     } catch (e) {
@@ -177,7 +178,7 @@ export function RuntimeSessionsPanel({ host, onBack, focusSessionId }: { host: D
                 <Text selectable style={{ color: p.muted, fontSize: 12 }}>会话 ID：{target.session.id}</Text>
                 <TextInput label="任务内容" mode="outlined" multiline maxLength={RUNTIME_SESSION_TEXT_LIMIT} value={draft} editable={!busy && allowed} onChangeText={setDraft} />
                 {!allowed ? <Text style={{ color: p.error }}>目标当前不可发，请先刷新核对。</Text> : null}
-                <Button mode="contained" disabled={!allowed || busy || !draft.trim()} onPress={() => setConfirm(true)}>确认目标</Button>
+                <Button mode="contained" disabled={!allowed || busy || !validRuntimeInput(draft)} onPress={() => setConfirm(true)}>确认目标</Button>
                 <Button disabled={busy} onPress={() => { setDraft(""); setTarget(undefined); }}>取消编辑</Button>
               </Card>
             ) : null}
@@ -212,10 +213,11 @@ export function RuntimeSessionsPanel({ host, onBack, focusSessionId }: { host: D
       </ScrollView>
       <Portal>
         <Dialog visible={confirm && !hideSensitive} dismissable={!busy} onDismiss={() => setConfirm(false)} style={{ borderRadius: radius.xl, backgroundColor: p.surface }}>
-          <Dialog.Title>发送给这个会话？</Dialog.Title>
+          <Dialog.Title>允许后台发送一次？</Dialog.Title>
           <Dialog.Content style={{ gap: space.sm }}>
             {target ? <Text>{caption(target)} · {target.session.id}</Text> : null}
-            <Text numberOfLines={5} style={{ color: p.muted }}>{draft}</Text>
+            <Text>可能在后台恢复此会话，原窗口显示未核验。</Text>
+            <ScrollView style={{ maxHeight: 220 }}><Text selectable style={{ color: p.muted }}>{draft}</Text></ScrollView>
           </Dialog.Content>
           <Dialog.Actions>
             <Button disabled={busy} onPress={() => setConfirm(false)}>取消</Button>

@@ -161,6 +161,13 @@ class XiaoaiNativeModule : Module() {
       context.startActivity(i)
     }
 
+    Function("syncPairedLedger") { server: String, token: String, enabled: Boolean, snapshot: String ->
+      val prefs = Prefs(context)
+      val accepted = prefs.syncLedger(Prefs.Pairing(server, token), enabled, snapshot)
+      if (accepted && enabled) Thread { LedgerSync.flushPending(context) }.start()
+      accepted
+    }
+
     Function("setLedgerPluginEnabled") { enabled: Boolean ->
       Prefs(context).ledgerEnabled = enabled
       if (enabled) Thread { LedgerSync.flushPending(context) }.start()

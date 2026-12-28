@@ -66,6 +66,8 @@ export interface RuntimeTaskEvent {
 export type AgentStatus = "working" | "blocked" | "done" | "idle" | "unknown";
 
 export interface Agent {
+  /** Existing, verified connection only. Absence never permits a background fallback. */
+  originalWindow?: true;
   /** Globally unique: `<deviceId>/<source>:<localId>`. */
   key: string;
   deviceId: string;
@@ -316,6 +318,7 @@ export type EventBody =
   | { kind: "system"; subtype?: string; text: string; summary?: string };
 
 export type ConvEvent = EventBody & {
+  turnId?: string;
   id: string;
   session: string;
   ts: number;
@@ -323,6 +326,33 @@ export type ConvEvent = EventBody & {
   partial?: boolean;
   truncated?: boolean;
 };
+
+/** Newest-last page. An earlier answer must never appear under a newer question. */
+export function latestAgentTurn(page: readonly ConvEvent[]) {
+  const start = page.findLastIndex((e) => e.kind === "user_message" && !e.synthetic);
+  const events = page.slice(Math.max(0, start));
+  const asked = page[start];
+  const last = events.findLast((e) => e.kind === "assistant_message" || e.kind === "turn_start");
+  return {
+    events,
+    asked: asked?.kind === "user_message" ? asked : undefined,
+    reply: last?.kind === "assistant_message" && !last.partial && last.text.trim() &&
+      (!asked?.turnId || asked.turnId === last.turnId) ? last : undefined,
+  };
+}
+
+/** Never type a drafted message into a running task, a shell or a confirmation prompt. */
+export function canReplyToAgent(agent: Agent): boolean {
+  const status = effectiveAgentStatus(agent);
+  return !agent.isShell && agent.canSend !== false && !agent.queued && (status === "idle" || status === "done");
+}
+
+/** A send receipt can predate the first event of its actual turn. */
+export function matchesSentMessage(action: AssistantAction, asked: ReturnType<typeof latestAgentTurn>["asked"]): boolean {
+  return action.kind === "send" && !!action.text && !!asked && !asked.truncated && !asked.partial &&
+    !!action.delivery?.turnId && action.delivery.status === "accepted" && action.delivery.turnId === asked.turnId &&
+    action.text === asked.text;
+}
 
 // ---------------------------------------------------------------------------
 // Files sent to an agent (terminal.put)
@@ -514,6 +544,10 @@ export interface RuntimePendingQuestion {
 }
 
 export interface RuntimeSessionMessage {
+  clientId?: string;
+  turnId?: string;
+  truncated?: boolean;
+  partial?: boolean;
   id: string;
   role: "user" | "assistant" | "tool" | "system";
   text: string;
@@ -562,7 +596,178 @@ export function isRuntimeRequestId(value: unknown): value is string {
   return typeof value === "string" && /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(value);
 }
 
+export interface OriginalRequest {
+  agent: string;
+  session: string;
+  requestId: string;
+  /** Last complete conversational event at composition, null for an empty conversation. */
+  after: string | null;
+  input: string;
+}
+
+export type Delivery = {
+  requestId: string;
+  status: "queued" | "unknown" | "rejected" | "accepted";
+  turnId?: string;
+  originalId?: string;
+  replyId?: string;
+  reason?: string;
+};
+
+export function deliveryText(d: Delivery): string {
+  if (d.status === "rejected") return d.reason || "请求被拒绝，未送出。";
+  if (d.status === "queued") return "电脑已排队，尚未确认接收。";
+  if (d.status === "unknown") return "结果未确认，请先核对原会话，避免重复发送。";
+  if (d.replyId) return "原会话有同一轮的回信，电脑窗口显示未核实。";
+  return d.originalId ? "已在原会话核对原文，电脑窗口显示未核实。" : "会话已接收，电脑窗口显示未核实。";
+}
+
+export function conversationHead(events: readonly ConvEvent[]): string | null {
+  return events.findLast(e => e.kind === "assistant_message" || (e.kind === "user_message" && !e.synthetic))?.id ?? null;
+}
+
+/** Never infer a reply from a matching title, nearby timestamp or repeated text. */
+export function reconcileDelivery(d: Delivery, session: string, text: string, events: readonly ConvEvent[]): Delivery {
+  if (d.status !== "accepted" || !isRuntimeId(d.turnId)) return d;
+  // An event link must identify exactly one record in the entire page, even
+  // if a different turn or a non-message event reused the same identifier.
+  const locatable = (id: string) => typeof id === "string" && !!id.trim() && id.length <= 256 &&
+    events.filter(e => e.id === id).length === 1;
+  const turn = events.filter(e => e.session === session && e.turnId === d.turnId);
+  const questions = turn.filter(e => e.kind === "user_message" && !e.synthetic);
+  const q = questions[0];
+  if (questions.length !== 1 || q?.kind !== "user_message" || q.partial || q.truncated || q.text !== text ||
+    !locatable(q.id) || (d.originalId !== undefined && d.originalId !== q.id)) return d;
+  const r = turn.slice(turn.indexOf(q) + 1).findLast(e => e.kind === "assistant_message");
+  return { ...d, originalId: q.id, ...(r?.kind === "assistant_message" &&
+    !r.partial && !r.truncated && r.text.trim() && locatable(r.id) ? { replyId: r.id } : {}) };
+}
+
+/** An owner-supplied project label is a shortcut to one exact conversation.
+ * It never grants a read, write, supervision or approval capability. */
+export type ProjectLink = {
+  agent: string;
+  session: string;
+  device: string;
+  harness: string;
+  title: string;
+  cwd?: string;
+  where?: string;
+  project: string;
+  role: string;
+  goal: string;
+  updatedAt: number;
+};
+
+export function sameProjectTarget(link: Pick<ProjectLink, "agent" | "session" | "device" | "harness" | "cwd" | "where">, a: Agent | undefined): boolean {
+  return !!a && !a.isShell && a.key === link.agent && a.deviceId === link.device && a.harness === link.harness &&
+    a.sessionKey === link.session && a.cwd === link.cwd && a.where === link.where;
+}
+
+/** Session scope never grants authority to submit a message. */
+export const AGENT_CAPABILITIES = ["read", "background", "notify", "follow"] as const;
+export type AgentCapability = typeof AGENT_CAPABILITIES[number];
+export type GrantTarget = Pick<ProjectLink, "agent" | "session" | "device" | "harness" | "cwd" | "where"> & {
+  /** null identifies a standalone session. Project membership changes invalidate the grant. */
+  binding: number | null;
+};
+
+export function grantTarget(a: Agent, link?: ProjectLink): GrantTarget {
+  if (a.isShell || !a.sessionKey || (link && !sameProjectTarget(link, a))) throw new Error("请先核对原会话和分工。");
+  return {
+    device: a.deviceId, agent: a.key, session: a.sessionKey, harness: a.harness,
+    cwd: a.cwd, where: a.where, binding: link?.updatedAt ?? null,
+  };
+}
+
+export type AgentGrant = {
+  /** For an inherited scope issuedBy identifies the paired host, never an acting viewer. */
+  source?: "pairing";
+  target: GrantTarget;
+  /** Empty after revocation. Keep the version to reject delayed confirmations. */
+  capabilities: AgentCapability[];
+  version: number;
+  issuedBy: string;
+  expiresAt: number | null;
+};
+
+/** Dedicated viewer/admin operation. Never accepted as an assistant tool or an affair. */
+export type PermissionCommand =
+  | { op: "grant"; target: GrantTarget; capabilities: AgentCapability[]; expiresAt: number | null; previous: number | null; confirmed: true }
+  | { op: "revoke"; agent: string; session: string; previous: number; confirmed: true };
+
+export type BriefSource = {
+  agent: string;
+  session: string;
+  /** Stable message id, absent for status-only observations. */
+  event?: string;
+  label: string;
+  at?: number;
+  /** Exact, self-contained line in a project brief. Older clients still have the full text. */
+  line?: string;
+  /** A preview hint for the same agent revision. It cannot authorize answering. */
+  review?: { origin: NonNullable<Affair["origin"]>; updatedAt: number; question?: string };
+};
+export type BriefSchedule = {
+  /** Local wall clock in the assistant time zone, HH:mm. */
+  time: string;
+  zone: string;
+  enabledAt: number;
+  lastDay?: string;
+};
+
+export type Affair = {
+  grantVersion?: number;
+  id: string;
+  /** Monotonic revision of a private appointment. Legacy entries start at 1. */
+  version?: number;
+  kind: "follow" | "todo" | "reminder";
+  text: string;
+  createdAt: number;
+  dueAt?: number;
+  reportedAt?: number;
+  state: "waiting" | "replied" | "decision" | "paused" | "done" | "cancelled";
+  agent?: string;
+  session?: string;
+  project?: string;
+  target?: string;
+  anchor?: string;
+  observed?: string;
+  /** First complete matching reply. A partial or a tool prompt alone never counts. */
+  replyReceivedAt?: number;
+  /** Keep the last review result across manual pauses so the same evidence is not announced twice. */
+  pausedFrom?: "waiting" | "replied" | "decision";
+  awaitingInput?: boolean;
+  /** A takeover can only be resumed from the new head after an explicit user action. */
+  takeover?: boolean;
+  origin?: { device: string; harness: Agent["harness"]; cwd?: string; where?: string };
+  turnId?: string;
+  actionId?: string;
+  onlyIfPending?: boolean;
+  /** Silence this deadline once a complete reply to the same request was verified, including progress. */
+  onlyIfNoReply?: boolean;
+  /** Notify the owner on verified completion. A progress reply alone is insufficient. */
+  onCompletion?: boolean;
+  latest?: string;
+  latestAt?: number;
+  nextCheck?: number;
+  problem?: string;
+};
+
+export type AffairCommand =
+  | { op: "bind"; agent: string; session: string; project: string; role: string; goal: string; previous?: number }
+  | { op: "unbind"; agent: string; session: string; previous: number }
+  | { op: "briefing"; time: string | null }
+  | { op: "create"; kind: Affair["kind"]; text: string; dueAt?: number; agent?: string; session?: string; anchor?: string; onlyIfPending?: boolean; onlyIfNoReply?: boolean; onCompletion?: boolean }
+  | { op: "pause" | "resume" | "cancel" | "done" | "reschedule"; id: string; dueAt?: number }
+  | { op: "quiet"; until: number }
+  // New clients name the marker they observed. A delayed update from
+  // another device cannot roll back a newer receipt.
+  | { op: "read"; agent: string; session: string; event: string; previous?: string | null };
+
 export interface RpcMethods {
+  "runtimeSessions.submit": { params: OriginalRequest; result: Delivery };
+  "runtimeSessions.receipt": { params: OriginalRequest; result: Delivery };
   /** On-demand directory for the one locally approved phone, not broadcast to models or peers. */
   "runtimeSessions.list": { params: Record<string, never>; result: RuntimeCatalog };
   /** Paged DSH metadata and exact lookups, with the same device authorization as list. */
@@ -587,9 +792,9 @@ export interface RpcMethods {
   };
   /** Paste text and press Enter (like `hc send`). */
   "terminal.send": {
-    params: { agent: string; text: string; enter?: boolean };
+    params: { agent: string; text: string; enter?: boolean; expectedSessionKey?: string };
     /**
-     * Accepted into the ordered input queue; `position=0` means sent.
+     * Accepted into the ordered input queue; `position=0` is only the first position, never proof of delivery.
      * `agentStatus`: the agent's status when the text arrived. `waiting`: it was
      * in a turn, so its program holds the text until the turn ends (the agent's
      * `queued` counts these). Older hosts send neither.
@@ -750,13 +955,8 @@ export interface RpcError {
 // Assistant (runs on the relay; one shared thread for the owner of all devices)
 // ---------------------------------------------------------------------------
 
-/**
- * Whether the assistant asks before it acts on real agents. `never` (the
- * default): it does what it is told at once and reports the real outcome.
- * `always`: in typed chats every action waits for the person's confirmation.
- * Voice calls never wait for a confirmation.
- */
-export type AssistantConfirm = "never" | "always";
+/** `never` can occur in historical settings. Outgoing actions always require the current card. */
+export type AssistantConfirm = "explicit" | "always" | "never";
 
 export type AssistantReplyMode = "text" | "voice";
 
@@ -768,18 +968,28 @@ export interface AssistantSettings {
   readonly name?: string;
 }
 
-/**
- * Something the assistant does to a real agent. With confirmation on it waits
- * as `pending` until the person confirms it (a button in the app, or saying so
- * in a later turn); otherwise it runs at once and the card shows the outcome.
- */
+/** A proposed operation can run only after the owner confirms the current card. */
 export interface AssistantAction {
+  /** Paused in this process. The previous confirmation is already void. */
+  held?: true;
+  grantVersion?: number;
+  /** A draft belongs to the exact computer, client and workspace visible at creation. */
+  origin?: Affair["origin"];
+  onlyIfPending?: boolean;
+  /** Silence this deadline once a complete reply to the same request was verified, including progress. */
+  onlyIfNoReply?: boolean;
+  /** Proposed follow-up, independent from permission to send. */
+  onCompletion?: boolean;
+  delivery?: Delivery;
+  after?: string | null;
+  dueAt?: number;
   id: string;
   /**
    * send / keys: input to an agent. create: a new agent. interrupt: the stop key.
    * close: end the terminal. herdr: a desktop herdr command. resume: reopen a session.
+   * supervise: confirm a planned supervision handoff.
    */
-  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume";
+  kind: "send" | "keys" | "create" | "interrupt" | "close" | "herdr" | "resume" | "supervise";
   /** Target agent key (send / keys / interrupt / close). */
   agent?: string;
   agentTitle?: string;
@@ -810,9 +1020,19 @@ export interface AssistantAction {
   session?: string;
   /** send: automatically watch for turn finish once sent (survives confirm card). */
   watch?: boolean;
+  /** A reply drafted from this event requires an explicit card decision. */
+  replyToEventId?: string;
+  /** Draft plan for a supervision handoff card. */
+  supervisionDraft?: Supervision;
+  /** A handoff that updates an active supervision instead of starting a new one. */
+  replacesSupervisionId?: string;
+  /** Active supervision that proposed this individual operation. */
+  supervisionId?: string;
+  /** Snapshot of the agent the supervision saw when proposing an operation. */
+  supervisionTarget?: Pick<Agent, "sessionKey" | "status" | "statusSince" | "statusNote" | "turn">;
   /** One line for people, e.g. 给「迁移脚本」发送：继续. */
   summary: string;
-  state: "pending" | "running" | "done" | "cancelled" | "failed" | "expired";
+  state: "pending" | "running" | "done" | "cancelled" | "failed" | "expired" | "unknown" | "queued";
   /** What happened, once it is no longer pending. */
   result?: string;
   createdAt: number;
@@ -837,6 +1057,13 @@ export interface NoticeHighlight {
 
 /** Something worth telling the person without being asked. */
 export interface Notice {
+  /** Recheck each source before replaying an earlier notification. */
+  grantVersions?: { agent: string; session: string; version: number }[];
+  /** Requested summaries and results are distinct from noisy per-step progress. */
+  service?: "daily" | "reply" | "digest";
+  agentSessionKey?: string;
+  affairId?: string;
+  eventId?: string;
   id: string;
   kind: NoticeKind;
   /** Short headline, e.g. 迁移脚本 · 已跑通. Also the phone notification title. */
@@ -871,7 +1098,55 @@ export interface Notice {
 
 export type NoticeVerdict = "ok" | "partial" | "review" | "working" | "decide" | "failed" | "quota" | "stopped";
 
+/** A correction applies only to one version of an assistant's words.
+ * It cannot change an execution record or undo a submitted operation. */
+export interface AssistantReplyCorrection {
+  id: string;
+  version: string;
+}
+
 export interface AssistantItem {
+  /** Only the relay can label a records-only status, generated conversation
+   * or explicitly unverified result. Never infer it for a legacy bubble. */
+  replyOrigin?: "records" | "conversation" | "quotation" | "unverified";
+  /** Minted by the relay. Covers only the generated passage, never a
+   * preceding control receipt or the outcome of a tool. */
+  dialogue?: {
+    version: string;
+    /** Device which requested this answer. A correction is scoped to
+     * that authenticated viewer even if the exchange is not indexed. */
+    deviceId: string;
+    purpose: "company" | "creation" | "discussion" | "explanation" | "advice";
+    /** Legacy source cue. Only used to replay earlier conversations. */
+    deliveryUnchecked?: true;
+    /** Legacy. At the time of this reply every retained, readable delivery was
+     * still an unsent draft. Never a statement about a particular recipient. */
+    draftsOnly?: true;
+    /** A verbatim quotation shares the original's device and version.
+     * Correcting any copy withdraws this version from reuse and playback. */
+    quotationOf?: string;
+    /** UTF-16 boundary for a passage behind a receipt or an unverified
+     * invitation. An invitation carries no evidence. Never parse labels
+     * or infer delivery state from the wording of either part. */
+    start?: number;
+    /** New mixed answers are inline. A legacy attachment remains separate
+     * from its original transcript and requires explicit playback. */
+    passage?: "inline" | { text: string };
+    /** Earlier releases marked project advice only. Read existing items
+     * without altering the transcript or its stored fingerprint. */
+    advice?: "inline" | { text: string };
+    excluded?: true;
+  };
+  /** A clarification is context only, never a queued operation. Only legacy
+   * prompts have a deadline. Current work is controlled independently. */
+  clarification?: { state: "open" | "resolved" | "dismissed" | "expired"; expiresAt?: number };
+  /** A spoken confirmation prompt follows its card in storage. A screen can
+   * keep the preceding context and show the current card state in its place. */
+  draftNote?: {card: string; promptLength: number};
+  /** Private memory commands and results stay visible in the thread, outside subsequent prompts. */
+  memoryOnly?: boolean;
+  /** Only exact, permission-checked project sources, never model-supplied links. */
+  sources?: BriefSource[];
   id: string;
   ts: number;
   role: "user" | "assistant" | "notice";
@@ -886,11 +1161,118 @@ export interface AssistantItem {
   images?: ArtworkImage[];
   action?: AssistantAction;
   notice?: Notice;
+  /** Session observed at the time of this notice or send. Never inferred from a title. */
+  agentSessionKey?: string;
   error?: boolean;
+}
+
+type AssistantDialogue = NonNullable<AssistantItem["dialogue"]>;
+export function assistantPassageName(d: AssistantDialogue) {
+  return d.quotationOf ? "对话原文" : {
+    company: "对话", creation: "创作", discussion: "讨论", explanation: "解答", advice: "建议",
+  }[d.purpose];
+}
+
+function passageMode(d: AssistantDialogue) {
+  return d.passage ?? (d.purpose === "advice" ? d.advice : undefined);
+}
+
+/** Both rendering and playback use this boundary. A quoted line or a
+ * generated title in a passage can never delimit the trusted portion. */
+export function assistantReplyParts(item: AssistantItem) {
+  const d = item.dialogue;
+  const start = d?.start;
+  if (item.role !== "assistant" || item.action || item.notice || item.error ||
+      !d || !start || !Number.isSafeInteger(start) || start < 2 || start >= item.text.length ||
+      (d.passage !== undefined && d.advice !== undefined) ||
+      item.text[start - 1] !== "\n") return;
+  const mode = passageMode(d);
+  const passage = mode === "inline" || mode === undefined ? item.text.slice(start) : mode?.text;
+  if (typeof passage !== "string" || !passage.trim()) return;
+  return { records: item.text.slice(0, start - 1), passage, ...(mode !== "inline" && { separate: true as const }),
+    ...(item.replyOrigin === "unverified" && { unverified: true as const }) };
+}
+
+export function assistantPassageLabel(dialogue: AssistantDialogue) {
+  return dialogue.excluded ? "已标错 · 不再引用" : assistantPassageName(dialogue) + " · 非回执";
+}
+
+/** Only the relay can identify an answer assembled from business records.
+ * Wording, links and the presence of tool steps cannot confer that label. */
+export function assistantReplyLabel(item: AssistantItem) {
+  if (item.role !== "assistant" || item.action || item.notice || item.error || !item.text.trim()) return;
+  if (item.dialogue?.excluded) return "已标错 · 不再引用";
+  if (item.replyOrigin === "records" && !item.dialogue) return "业务记录";
+  if (item.dialogue?.start !== undefined && !assistantReplyParts(item)) return "来源待核对";
+  if (item.replyOrigin === "unverified") return "未核实";
+  if (item.dialogue?.quotationOf) return assistantReplyParts(item) ? "记录与对话原文" : "对话原文";
+  if (item.dialogue) {
+    const label = assistantPassageName(item.dialogue);
+    if (assistantReplyParts(item)) return "记录与" + label;
+    // Preserve historical scope notes. A new answer can follow tool use,
+    // so its origin alone says nothing about what was or wasn't done.
+    if (item.dialogue.deliveryUnchecked && item.dialogue.draftsOnly) return label + " · 当时可查的代发均未发送";
+    if (item.replyOrigin === "conversation" || item.dialogue.deliveryUnchecked)
+      return (item.dialogue.purpose === "creation" ? "创作或译文" : label) + " · 非回执";
+    return;
+  }
+  if (item.replyOrigin === "conversation") return "对话";
+  if (item.replyOrigin === "quotation") return "对话原文";
+}
+
+export interface AssistantSpeakRequest {
+  itemId: string;
+  /** Optional exact match against the chosen section. Never arbitrary input. */
+  text?: string;
+  /** Historical wire name. An explicit version selects the separate
+   * passage, including advice, discussion or creative material. */
+  adviceVersion?: string;
+}
+
+export function assistantPlaybackText(item: AssistantItem, adviceVersion?: string) {
+  if (item.role === "user" || item.action) return;
+  const parts = assistantReplyParts(item);
+  const dialogue = item.dialogue;
+  if (adviceVersion !== undefined) {
+    if (parts?.separate && adviceVersion && dialogue?.version === adviceVersion && !dialogue.excluded)
+      return parts.passage.trim();
+    return;
+  }
+  if (dialogue?.excluded) return parts?.unverified ? undefined : parts?.records.trim();
+  if (dialogue) {
+    const mode = passageMode(dialogue);
+    if ((dialogue.start !== undefined || mode !== undefined) && !parts) return;
+    // Before the relay marked delivery explicitly, the recorded transcript
+    // included the entire response. Preserve it but replay only the records.
+    if (mode === undefined && (parts || (dialogue.purpose === "advice" && !dialogue.quotationOf)))
+      return parts?.records.trim();
+  }
+  return (item.notice?.body ?? item.text).trim();
+}
+
+/** The relay and phone resolve a draft selection against the same text.
+ * Older mixed replies use original transcript offsets, even when their
+ * replay has since been split. Attachments have independent offsets. */
+export function assistantDraftPassage(item: AssistantItem) {
+  const d = item.dialogue;
+  if (item.role !== "assistant" || item.action || item.notice || item.error || d?.quotationOf || d?.excluded) return;
+  if (d && (d.start !== undefined || passageMode(d) !== undefined)) {
+    const parts = assistantReplyParts(item);
+    if (!parts) return;
+    if (typeof passageMode(d) === "object") return { text: parts.passage, start: 0, section: "passage" as const };
+  }
+  return { text: item.text, start: d?.start ?? 0 };
+}
+
+export interface AssistantReplyDraft {
+  itemId: string;
+  replyId: string;
+  instruction: string;
 }
 
 /** Something the person asked to be reminded of: at a time, or when an agent stops. */
 export interface Reminder {
+  grantVersion?: number;
   id: string;
   text: string;
   createdAt: number;
@@ -901,18 +1283,24 @@ export interface Reminder {
 }
 
 /**
- * Long-running autonomous supervision goal opened when the user tells the
- * assistant to watch/push tasks (e.g. overnight). The LLM decides when to wait,
- * nudge (`send_to_agent`/`press_keys`/`interrupt_agent`/`create_agent`), stop, or escalate.
+ * Background supervision, for example while the owner is asleep. The model
+ * can follow up on stopped tasks in scope and propose other actions for approval.
  */
 export interface Supervision {
+  grantVersion?: number;
   id: string;
-  /** User's goal, acceptance criteria, and supervision instructions. */
+  /** User's goal and supervision instructions. */
   goal: string;
   /** Specific agent key when watching one target; omitted when watching a scope/all. */
   agent?: string;
+  /** Confirmed project handoffs stay with this assignment across restarts. */
+  assignment?: ProjectLink;
   /** Human-readable target label or scope filter (space/device/project keyword). */
   scope?: string;
+  /** Acceptance criteria and the decisions the owner reserved during handoff. */
+  handoff?: { acceptance: string; confirmBefore?: string };
+  /** Optional authority granted by the owner on the handoff card. */
+  grants?: { release?: SupervisionReleaseGrant };
   createdAt: number;
   expiresAt: number;
   /** How often (ms) to wake up for a stall check while a watched target stays `working`. */
@@ -923,7 +1311,120 @@ export interface Supervision {
   lastSummary?: string;
 }
 
+export interface SupervisionReleaseGrant {
+  agent: string;
+  agentName: string;
+  sessionKey?: string;
+  target: string;
+  condition: string;
+  /** Absent on older, text-only authorizations. These cannot dispatch automatically. */
+  verification?: ReleaseVerification;
+  /** Recorded before dispatch. The same grant is never dispatched a second time. */
+  requested?: { at: number; evidence: string[]; runId?: string; artifactSha256?: string };
+}
+
+export interface ReleaseCheckRequirement {
+  id: string;
+  /** If set, this check must report exactly this many tests and all must pass. */
+  testCount?: number;
+}
+
+export interface ReleaseTarget {
+  project: string;
+  version: string;
+  environment: string;
+}
+
+export interface ReleaseVerification extends ReleaseTarget {
+  id: string;
+  preflightChecks: ReleaseCheckRequirement[];
+  acceptanceChecks: ReleaseCheckRequirement[];
+  preflight?: ReleaseReport;
+  acceptance?: ReleaseReport;
+}
+
+/** Sent over the authenticated reporter API by the delivery pipeline. */
+export interface ReleaseReport extends ReleaseTarget {
+  releaseId: string;
+  phase: "preflight" | "acceptance";
+  runId: string;
+  artifactSha256: string;
+  /** Increasing within each release and phase. Retrying the same report is safe. */
+  sequence: number;
+  checks: { id: string; ok: boolean; passedTests?: number; totalTests?: number }[];
+}
+
+/** One visible work item for this paired client. Its lifecycle is separate
+ * from the chat, confirmation cards, saved affairs and delivery receipts.
+ * Completed means the item left the work queue, never proof of delivery. */
+export interface AssistantWork {
+  id: string;
+  version: number;
+  state: "open" | "paused" | "taken" | "cancelled" | "completed";
+  /** An interrupted write may already have taken effect. Require the
+   * owner to check the business record before manually resuming. */
+  verify?: boolean;
+  title: string;
+  details?: string[];
+  updatedAt: number;
+}
+
+/** No client-supplied owner, content or authority. The exact version shown
+ * to the owner must still be current when the relay changes it. */
+export interface AssistantWorkCommand {
+  id: string;
+  version: number;
+  op: "pause" | "resume" | "takeover" | "cancel";
+}
+
+/** A read-only selection from an assistant suggestion. The three identifiers
+ * bind a single pending card. Only the originating viewer may see the source.
+ * Never persist it with the draft, include it in a socket item or send it. */
+export interface AssistantDraftSuggestion {
+  itemId: string;
+  actionId: string;
+  requestId: string;
+  source?: {
+    deviceId: string;
+    replyId: string;
+    version: string;
+    /** UTF-16 offset into the original transcript, or into the separate
+     * passage when the source explicitly identifies that section. */
+    start: number;
+    section?: "passage";
+    text: string;
+    option?: number;
+    grantVersions: { agent: string; version: number }[];
+    expiresAt: number;
+  };
+}
+
 export interface AssistantState {
+  /** Re-read on assistant_reset. Never broadcast as another client's work. */
+  works?: AssistantWork[];
+  /** Authenticated snapshot only. An expired approval can be discarded
+   * by its originating viewer. This never permits a send or an edit. */
+  discardableDrafts?: string[];
+  /** Personal, readable send action IDs within this viewer's current
+   * items page. This is display scope only, never authority to send. */
+  visibleSends?: string[];
+  /** Viewer-specific, transient. A suggestion is never a delivery receipt. */
+  draftSuggestions?: AssistantDraftSuggestion[];
+  /** Interrupt only this paired client's in-flight user question. */
+  activeQuestion?: string;
+  /** Short-lived cues for the paired home screen. No memory text or source identifiers. */
+  welcome?: {
+    tone?: "brief" | "listen";
+    topic?: "walk" | "book" | "music" | "game";
+    expiresAt: number;
+  };
+  projects?: ProjectLink[];
+  grants?: AgentGrant[];
+  briefing?: BriefSchedule;
+  timeZone?: string;
+  affairs?: Affair[];
+  quietUntil?: number;
+  reading?: Record<string, string>;
   items: AssistantItem[];
   /** True while the assistant is working on an answer. */
   busy: boolean;
@@ -1206,12 +1707,22 @@ export type LiveRelayEvent =
 // ---------------------------------------------------------------------------
 //
 // GET    /v1/assistant                        -> AssistantState
+// POST   /v1/assistant/work AssistantWorkCommand -> AssistantState
+// POST   /v1/assistant/exclude-reply AssistantReplyCorrection -> AssistantState
+// POST   /v1/assistant/interrupt {id: string} -> AssistantState (activeQuestion)
+// POST   /v1/assistant/speak AssistantSpeakRequest -> {ok: true, utteranceId: string}
+//        text checks the visible bubble against the stored source. It cannot replace it.
+// POST   /v1/assistant/permissions PermissionCommand -> AssistantState
 // POST   /v1/assistant/messages  {text}       -> { item }   (answer arrives as assistant_item frames)
+// POST   /v1/assistant/reply-drafts AssistantReplyDraft -> { item } (pending; no send)
 // POST   /v1/assistant/actions/:id {decision: "confirm"|"cancel"} -> { item }
 // DELETE /v1/assistant/thread                 -> { ok: true }  (starts a new conversation)
 // DELETE /v1/assistant/reminders/:id          -> { ok: true }
 // GET    /v1/assistant/settings               -> AssistantSettings & { default: AssistantConfirm }
-// POST   /v1/assistant/settings {confirm}     -> AssistantSettings   (phones see assistant_reset)
+// POST   /v1/assistant/settings {replyMode}   -> AssistantSettings   (phones see assistant_reset)
+// GET    /v1/assistant/memories               -> { memories, total, version }
+// DELETE /v1/assistant/memories?previous=<version> -> { ok: true, removed }
+// DELETE /v1/assistant/memories/:id?previous=<updatedAt> -> { ok: true }
 //
 // Logs
 // POST   /v1/logs   (device)        body { entries: ClientLogEntry[] } -> { stored }   (same as the `log` frame)

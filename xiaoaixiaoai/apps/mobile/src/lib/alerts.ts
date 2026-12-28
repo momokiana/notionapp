@@ -10,6 +10,7 @@ import { applog } from "./applog";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
+import { syncCurrentLedger } from "./ledger";
 import { useAssistant } from "./assistant";
 
 export const alertsSupported = !!XiaoaiNative;
@@ -62,12 +63,25 @@ async function sync() {
   if (!XiaoaiNative) return;
   const before = useSettings.getState();
   const real = !!before.server && !isMockServer(before.server);
-  const token = real ? await loadToken().catch(() => null) : null;
+  const token = real ? await loadToken(before.server, before.deviceId).catch(() => null) : null;
   const s = useSettings.getState();
   if (s.server !== before.server || s.deviceId !== before.deviceId) return;
-  const kinds = ["reminder", ...(s.alertBlocked ? ["blocked"] : []), ...(s.alertDone ? ["done"] : []), ...(s.alertProgress ? ["progress"] : [])];
+  const kinds = [
+    "reminder",
+    ...(s.alertFollow ? ["follow"] : []),
+    ...(s.alertBlocked ? ["blocked"] : []),
+    ...(s.alertDone ? ["done"] : []),
+    ...(s.alertProgress ? ["progress"] : []),
+  ];
   try {
-    XiaoaiNative.configureNotifier(real ? s.server : null, token, real && s.alertsOn && !!token, kinds, useAssistant.getState().name);
+    XiaoaiNative.configureNotifier(
+      real ? s.server : null,
+      token,
+      real && s.alertsOn && !!token,
+      kinds,
+      useAssistant.getState().name,
+    );
+    if (real && s.server && token) syncCurrentLedger(s.server, token);
   } catch {
     // Starting a foreground service can be refused while the app is in the background; it is retried on the next change.
   }
@@ -83,12 +97,13 @@ export function useAlertSync() {
   const blocked = useSettings((s) => s.alertBlocked);
   const done = useSettings((s) => s.alertDone);
   const progress = useSettings((s) => s.alertProgress);
+  const follow = useSettings((s) => s.alertFollow);
   const asked = useSettings((s) => s.alertsAsked);
   const name = useAssistant((s) => s.name);
   useEffect(() => {
     if (!hydrated) return;
     void sync();
-  }, [hydrated, server, deviceId, on, blocked, done, progress, name]);
+  }, [hydrated, server, deviceId, on, blocked, done, progress, follow, name]);
   useEffect(() => {
     if (!hydrated) return;
     const sub = AppState.addEventListener("change", (next) => {

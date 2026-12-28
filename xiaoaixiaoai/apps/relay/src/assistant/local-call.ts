@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import type { LiveRelayEvent, Notice } from "@xiaoaixiaoai/protocol";
 import type { Assistant } from "./assistant.ts";
+import type { VoiceSession } from "./voice-turns.ts";
 import { claimCall, releaseCall } from "./calls.ts";
 import {
   clip, extractVoiceMood, inferVoiceMood, normalizeSpokenForTts, streamPrefetchedClauses, type VoiceMood,
@@ -44,32 +45,97 @@ function frameRms(buf: Buffer): number {
   return Math.sqrt(sumSq / samples);
 }
 
-/** Splits an assistant reply into short speakable clauses so TTS streams smoothly sentence-by-sentence. */
+// Bound each synthesis request, not the answer. Use UTF-16 units for both
+// the stored offsets and the spoken expansion (e.g. a run of percentages).
+const CLAUSE_LIMIT = 120;
+const hasWords = /[\p{L}\p{N}_]/u;
+
+function clauseBoundary(text: string, limit: number) {
+  // Leave enough of the tail for a separate utterance. Prefer a pause or
+  // word break near the limit, then a complete character in unspaced text.
+  const end = Math.min(limit, text.length - 6);
+  let fallback = 0;
+  for (let i = end; i >= end / 2; i--) {
+    const left = text[i - 1]!, right = text[i]!;
+    if (/[\uDC00-\uDFFF]/.test(right)) continue;
+    if (/[\p{Ps}\p{Pi}]/u.test(left) || /[\p{Pe}\p{Pf}\p{M}。，、；：！？.,!?:;]/u.test(right)) continue;
+    fallback ||= i;
+    if (/[\s\p{Pe}\p{Pf}，、；：,:;]/u.test(left)) return i;
+  }
+  return fallback || end - Number(/[\uDC00-\uDFFF]/.test(text[end]!));
+}
+
+function boundedClauses(text: string) {
+  const pieces: string[] = [];
+  let limit = CLAUSE_LIMIT;
+  while (text) {
+    const end = text.length <= limit ? text.length : clauseBoundary(text, limit);
+    const piece = text.slice(0, end);
+    if (normalizeSpokenForTts(piece).length > CLAUSE_LIMIT) {
+      limit = Math.floor(end / 2);
+      continue;
+    }
+    pieces.push(piece);
+    text = text.slice(end);
+    limit = CLAUSE_LIMIT;
+  }
+  return pieces;
+}
+
+/** Keep the source slices lossless. Only the synthesizer receives normalized
+ * speech. Captions, option offsets, citations and the final playback receipt
+ * all refer to the exact same published text. */
 export function splitSpeakableSentences(text: string): string[] {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return [];
-  const rawParts = clean.split(/([。！？!?；;\n]+)/);
   const combined: string[] = [];
-  for (let i = 0; i < rawParts.length; i += 2) {
-    const body = rawParts[i]?.trim() ?? "";
-    const delim = rawParts[i + 1]?.trim() ?? "";
-    const piece = `${body}${delim}`.trim();
+  if (!text.trim()) return [];
+  for (const [piece] of text.matchAll(/[^。！？!?；;\n]*(?:[。！？!?；;\n]+[\p{Pe}\p{Pf}"']*|$)/gu)) {
     if (!piece) continue;
-    if (combined.length > 0 && Array.from(combined[combined.length - 1]!).length < 6) {
-      combined[combined.length - 1] = `${combined[combined.length - 1]}${piece}`;
+    // The local worker emits no audio for a punctuation-only request.
+    // Keep consecutive delimiters and stand-alone quote marks with speech.
+    const previous = combined.at(-1);
+    if (previous && (!hasWords.test(piece) || !hasWords.test(previous) || Array.from(previous.trim()).length < 6)) {
+      combined[combined.length - 1] += piece;
     } else {
       combined.push(piece);
     }
   }
-  if (combined.length > 1 && Array.from(combined[combined.length - 1]!).length < 4) {
+  if (combined.length > 1 && Array.from(combined.at(-1)!.trim()).length < 4) {
     const tail = combined.pop()!;
     combined[combined.length - 1] = `${combined[combined.length - 1]}${tail}`;
   }
-  return combined.length ? combined : [clean];
+  return combined.flatMap(boundedClauses);
+}
+
+/** Chunk receipts arrive in playback order on one socket. A duplicate
+ * cannot advance the heard prefix into the next, possibly unrelated clause. */
+class Playback {
+  text = "";
+  sent = 0;
+  played = 0;
+  sentMs = 0;
+  done = false;
+  private clauses: { end: number; chunks: number }[] = [];
+
+  append(sentence: string, chunks: number) {
+    this.text += sentence;
+    this.clauses.push({ end: this.text.length, chunks: this.sent + chunks });
+  }
+
+  prefix() {
+    const heard = this.clauses.findLast(c => c.chunks <= this.played);
+    if (heard) return this.text.slice(0, heard.end).trim();
+    // Barge-in during the first clause has no exact word timing. Keep
+    // the existing short estimate bounded to that clause and mark it partial.
+    const first = this.clauses[0];
+    if (!first) return "";
+    const chars = Array.from(this.text.slice(0, first.end).trim());
+    return chars.slice(0, Math.ceil(chars.length * (this.played ? this.played / first.chunks : 0.25))).join("");
+  }
 }
 
 export class LocalVoiceCall {
-  private readonly id = randomUUID().slice(0, 8);
+  private readonly id = randomUUID();
+  private readonly session: VoiceSession;
   private readonly phone: WebSocket;
   private readonly deviceId: string;
   private readonly cfg: LocalLiveConfig;
@@ -83,6 +149,7 @@ export class LocalVoiceCall {
   private micEnabled = true;
   private turnSeq = 0;
   private turnChain: Promise<void> = Promise.resolve();
+  private listening?: ReturnType<Assistant["beginVoiceInput"]>;
 
   // Streaming VAD state over 40 ms 16 kHz mono frames.
   private residual: Buffer<ArrayBufferLike> = Buffer.alloc(0);
@@ -100,20 +167,16 @@ export class LocalVoiceCall {
   private activeVoiceReqIds = new Set<string>();
   private activeRunId: string | null = null;
   private activeTurnId: string | null = null;
-  private activeText = "";
-  private activeAudible = false;
+  private playback = new Playback();
   private activeVoiceLineTurnId: string | null = null;
   private activeVoiceLineRecorded = false;
-  private activeTotalChunks = 0;
-  private activePlayedChunks = 0;
-  private activeSentMs = 0;
-  private activeStreamingDone = false;
   private playbackTimer: NodeJS.Timeout | null = null;
   private pendingNotices: Array<{ line: string; mood: VoiceMood }> = [];
 
   constructor(phone: WebSocket, deviceId: string, cfg: LocalLiveConfig, assistant: Assistant, log: (m: string) => void) {
     this.phone = phone;
     this.deviceId = deviceId;
+    this.session = { deviceId };
     this.cfg = cfg;
     this.assistant = assistant;
     this.log = log;
@@ -175,18 +238,16 @@ export class LocalVoiceCall {
       this.toPhone({ action: "pong", data: { ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}) } });
       return;
     }
-    if (msg.action === "playback.chunk.completed") {
-      const runId = typeof msg.run_id === "string" ? msg.run_id : "";
-      if (runId && runId === this.activeRunId) {
-        this.activePlayedChunks++;
-      }
-      return;
-    }
-    if (msg.action === "playback.completed" || msg.action === "playback.stopped") {
-      const runId = typeof msg.run_id === "string" ? msg.run_id : "";
-      if (runId && runId === this.activeRunId) {
-        this.finishPlayback(runId, msg.action === "playback.stopped");
-      }
+    if (msg.action === "playback.chunk.completed" || msg.action === "playback.completed" || msg.action === "playback.stopped") {
+      const runId = this.activeRunId;
+      if (!runId || msg.run_id !== runId || msg.turn_id !== this.activeTurnId) return;
+      const audio = this.playback;
+      if (msg.action === "playback.chunk.completed") {
+        if (audio.played < audio.sent && msg.chunk_id === `${runId}-${audio.played}`) audio.played++;
+      } else if (msg.action === "playback.stopped") {
+        this.activeAbort?.abort();
+        this.finishPlayback(runId, true);
+      } else if (audio.done) this.finishPlayback(runId, false);
       return;
     }
     if (msg.action === "mic_state" && typeof msg.enabled === "boolean") {
@@ -251,6 +312,11 @@ export class LocalVoiceCall {
     this.turnSeq++;
 
     this.interruptActiveTurn();
+    this.listening = this.assistant.beginVoiceInput(this.deviceId);
+    if (!this.listening) {
+      this.fail("手机授权已失效。");
+      return;
+    }
     this.log(`local-call: speech start turn=${this.turnSeq} dev=${this.deviceId}`);
     this.toPhone({ action: "input.speech.started", data: { turn: this.turnSeq } });
   }
@@ -266,14 +332,17 @@ export class LocalVoiceCall {
     this.silenceFrames = 0;
     this.toPhone({ action: "input.speech.stopped", data: { turn: turnNum } });
 
-    if (pcm.length < MIN_SPEECH_BYTES) {
+    const input = this.listening;
+    if (!input || input.signal.aborted || pcm.length < MIN_SPEECH_BYTES) {
+      input?.finish();
       this.toPhone({ action: "input.transcript.done", data: { text: "", turn: turnNum } });
       this.drainPendingNotice();
       return;
     }
     const myEpoch = ++this.epoch;
     this.turnChain = this.turnChain
-      .then(() => this.handleUtterance(turnNum, pcm, myEpoch))
+      .then(() => this.handleUtterance(turnNum, pcm, myEpoch, input.signal))
+      .finally(input.finish)
       .catch((e) => {
         if (!this.ended) this.log(`local-call: turn error ${(e as Error).message}`);
       });
@@ -291,39 +360,50 @@ export class LocalVoiceCall {
     const clean = text.trim();
     if (!clean) return;
     this.activeVoiceLineRecorded = true;
-    this.assistant.voiceLine("assistant", interrupted ? `${clean}…` : clean, this.activeVoiceLineTurnId);
+    this.assistant.voiceLine("assistant", interrupted ? `${clean}…` : clean, this.activeVoiceLineTurnId, this.session, interrupted);
   }
 
-  private estimateSpokenPrefix(): string {
-    const full = this.activeText.trim();
-    if (!full) return "";
-    if (this.activeTotalChunks <= 0 || this.activePlayedChunks >= this.activeTotalChunks) return full;
-    if (this.activePlayedChunks <= 0) {
-      // At least a short opening phrase may already be heard while chunk 0 is mid-play.
-      const chars = Array.from(full);
-      return chars.slice(0, Math.max(1, Math.min(chars.length, Math.ceil(chars.length * 0.25)))).join("");
+  private beginPlayback(runId: string, turnId: string, line: string | null) {
+    this.clearPlaybackTimer();
+    this.activeRunId = runId;
+    this.activeTurnId = turnId;
+    this.activeVoiceLineTurnId = line;
+    this.activeVoiceLineRecorded = !line;
+    this.activeVoiceReqIds.clear();
+    this.playback = new Playback();
+    this.activeAbort = new AbortController();
+    return this.activeAbort;
+  }
+
+  private finishStream(runId: string, ac: AbortController) {
+    if (this.activeAbort !== ac) return;
+    this.activeAbort = null;
+    this.activeVoiceReqIds.clear();
+    if (this.activeRunId === runId) {
+      const audio = this.playback;
+      if (!audio.sent || ac.signal.aborted || this.ended) this.finishPlayback(runId, true);
+      else if (!audio.done) this.interruptActiveTurn();
+      else {
+        // The stream finished; the phone may still be playing. A timer
+        // releases a lost receipt, but never vouches for unplayed speech.
+        const waitMs = Math.ceil(audio.sentMs) + 1500;
+        this.playbackTimer = setTimeout(() => this.finishPlayback(runId, audio.played !== audio.sent), waitMs);
+      }
     }
-    const ratio = Math.min(1, this.activePlayedChunks / this.activeTotalChunks);
-    const chars = Array.from(full);
-    return chars.slice(0, Math.max(1, Math.round(chars.length * ratio))).join("");
+    this.drainPendingNotice();
   }
 
   private finishPlayback(runId: string, stopped: boolean): void {
     if (runId !== this.activeRunId) return;
     this.clearPlaybackTimer();
-    if (!stopped && this.activeAudible) {
-      this.recordSpokenLine(this.activeText, false);
+    if (!stopped && this.playback.done && this.playback.sent) {
+      this.recordSpokenLine(this.playback.text, false);
     }
     this.activeRunId = null;
     this.activeTurnId = null;
-    this.activeText = "";
-    this.activeAudible = false;
+    this.playback = new Playback();
     this.activeVoiceLineTurnId = null;
     this.activeVoiceLineRecorded = false;
-    this.activeTotalChunks = 0;
-    this.activePlayedChunks = 0;
-    this.activeSentMs = 0;
-    this.activeStreamingDone = false;
     this.drainPendingNotice();
   }
 
@@ -334,14 +414,14 @@ export class LocalVoiceCall {
     this.turnChain = this.turnChain.then(() => this.speakNotice(nextNotice.line, noticeEpoch, nextNotice.mood)).catch(() => {});
   }
 
-  private interruptActiveTurn(): void {
+  private interruptActiveTurn(withdrawn = false): void {
     this.epoch++;
     if (!this.activeAbort && !this.activeRunId) return;
     const runId = this.activeRunId;
     const turnId = this.activeTurnId ?? String(this.turnSeq);
     const voiceReqIds = [...this.activeVoiceReqIds];
-    const wasAudible = this.activeAudible;
-    const partialText = wasAudible ? this.estimateSpokenPrefix() : "";
+    const wasAudible = this.playback.sent > 0;
+    const partialText = wasAudible && !withdrawn ? this.playback.prefix() : "";
     if (wasAudible && partialText) {
       this.recordSpokenLine(partialText, true);
     }
@@ -351,14 +431,9 @@ export class LocalVoiceCall {
     this.activeRunId = null;
     this.activeTurnId = null;
     this.activeVoiceReqIds.clear();
-    this.activeText = "";
-    this.activeAudible = false;
+    this.playback = new Playback();
     this.activeVoiceLineTurnId = null;
     this.activeVoiceLineRecorded = false;
-    this.activeTotalChunks = 0;
-    this.activePlayedChunks = 0;
-    this.activeSentMs = 0;
-    this.activeStreamingDone = false;
 
     if (runId) {
       this.toPhone({ action: "response.audio.stop", data: { run_id: runId, turn_id: turnId, reason: "interrupted" } });
@@ -373,27 +448,18 @@ export class LocalVoiceCall {
     }
   }
 
-  private async handleUtterance(turnNum: number, pcm: Buffer, myEpoch: number): Promise<void> {
+  private async handleUtterance(turnNum: number, pcm: Buffer, myEpoch: number, incoming: AbortSignal): Promise<void> {
     if (this.ended || !this.hostId || myEpoch !== this.epoch) return;
-    const ac = new AbortController();
+    if (incoming.aborted) {
+      this.toPhone({ action: "input.transcript.done", data: { text: "", turn: turnNum } });
+      return;
+    }
     const runId = randomUUID();
     const turnKey = String(turnNum);
     const voiceLineTurnId = `${this.id}-${turnNum}`;
     const asrReqId = randomUUID().toLowerCase();
-    this.clearPlaybackTimer();
-    this.activeAbort = ac;
-    this.activeRunId = runId;
-    this.activeTurnId = turnKey;
-    this.activeVoiceReqIds.clear();
+    const ac = this.beginPlayback(runId, turnKey, voiceLineTurnId);
     this.activeVoiceReqIds.add(asrReqId);
-    this.activeText = "";
-    this.activeAudible = false;
-    this.activeVoiceLineTurnId = voiceLineTurnId;
-    this.activeVoiceLineRecorded = false;
-    this.activeTotalChunks = 0;
-    this.activePlayedChunks = 0;
-    this.activeSentMs = 0;
-    this.activeStreamingDone = false;
 
     let taskId: string | null = null;
     let lastStep = "";
@@ -410,15 +476,23 @@ export class LocalVoiceCall {
         });
       if (this.ended || ac.signal.aborted || myEpoch !== this.epoch || asr.cancelled) return;
 
-      const userText = asr.text.trim();
+      // A typed request or voice note can supersede this call while ASR
+      // is pending, even when the call's own epoch has not changed.
+      const userText = incoming.aborted ? "" : asr.text.trim();
       this.toPhone({ action: "input.transcript.done", data: { text: userText, turn: turnNum } });
       if (!userText) return;
 
       let replyMood: VoiceMood | undefined;
       const reply = await this.assistant.speakTurn(userText, {
         turnId: voiceLineTurnId,
+        call: this.session,
         signal: ac.signal,
         deferRecord: true,
+        onWithdraw: () => {
+          if (runId !== this.activeRunId) return;
+          this.interruptActiveTurn(true);
+          this.drainPendingNotice();
+        },
         onMood: (m) => {
           replyMood = m;
         },
@@ -436,11 +510,8 @@ export class LocalVoiceCall {
       if (this.ended || ac.signal.aborted || myEpoch !== this.epoch || !reply.trim()) return;
 
       await this.speakReply(reply.trim(), runId, turnKey, ac.signal, myEpoch, replyMood);
-      if (!this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
+      if (this.playback.done && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
         this.toPhone({ action: "response.ended", data: { run_id: runId, turn_id: turnKey, status: "completed" } });
-        if (!this.activeAudible) {
-          this.recordSpokenLine(reply.trim(), false);
-        }
       }
     } catch (e) {
       if (taskId) {
@@ -451,20 +522,7 @@ export class LocalVoiceCall {
         this.toPhone({ action: "error", data: { error: { code: "local_voice_failed" } } });
       }
     } finally {
-      if (this.activeAbort === ac) {
-        this.activeAbort = null;
-        this.activeVoiceReqIds.clear();
-        if (this.activeRunId === runId && this.activeAudible && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
-          // Keep run armed for barge-in until phone sends `playback.completed` (or estimated playback duration + slack).
-          this.activeStreamingDone = true;
-          const waitMs = Math.min(60_000, Math.max(1500, Math.ceil(this.activeSentMs) + 1500));
-          this.clearPlaybackTimer();
-          this.playbackTimer = setTimeout(() => this.finishPlayback(runId, false), waitMs);
-        } else if (this.activeRunId === runId) {
-          this.finishPlayback(runId, ac.signal.aborted);
-        }
-      }
-      this.drainPendingNotice();
+      this.finishStream(runId, ac);
     }
   }
 
@@ -478,15 +536,12 @@ export class LocalVoiceCall {
   ): Promise<void> {
     const hostId = this.hostId;
     if (!hostId) return;
-    const { mood: parsedMood, text: cleanText } = extractVoiceMood(text);
-    const sentences = splitSpeakableSentences(cleanText);
+    const sentences = splitSpeakableSentences(text);
     if (!sentences.length) return;
-    const mood = explicitMood ?? parsedMood ?? inferVoiceMood(cleanText);
+    const mood = explicitMood ?? inferVoiceMood(text);
+    const audio = this.playback;
 
-    let chunkSeq = 0;
-    let audioStarted = false;
-    let spokenSoFar = "";
-    const isAborted = () => this.ended || signal.aborted || myEpoch !== this.epoch;
+    const isAborted = () => this.ended || signal.aborted || myEpoch !== this.epoch || runId !== this.activeRunId;
 
     const completed = await streamPrefetchedClauses({
       clauses: sentences,
@@ -513,72 +568,49 @@ export class LocalVoiceCall {
       },
       onClause: (sentence, res) => {
         if (isAborted()) return false;
-        spokenSoFar = spokenSoFar ? `${spokenSoFar}${sentence}` : sentence;
-        this.activeText = spokenSoFar;
-        if (!audioStarted && res.chunksBase64.length > 0) {
-          audioStarted = true;
-          this.activeAudible = true;
+        if (!res.chunksBase64.length || res.chunksBase64.some(chunk => !chunk))
+          throw new Error("语音合成没有返回完整音频。");
+        audio.append(sentence, res.chunksBase64.length);
+        if (!audio.sent) {
           this.toPhone({ action: "response.audio.started", data: { run_id: runId, turn_id: turnKey } });
         }
-        this.toPhone({ action: "output.transcript.updated", data: { text: spokenSoFar, run_id: runId, turn_id: turnKey } });
+        this.toPhone({ action: "output.transcript.updated", data: { text: audio.text, run_id: runId, turn_id: turnKey } });
 
         const rate = typeof res.sampleRate === "number" && res.sampleRate > 0 ? res.sampleRate : OUTPUT_SAMPLE_RATE;
         for (const b64 of res.chunksBase64) {
           if (isAborted() || this.phone.readyState !== WebSocket.OPEN) return false;
           const pcmBuf = Buffer.from(b64, "base64");
-          this.activeTotalChunks++;
-          this.activeSentMs += (pcmBuf.length / 2 / rate) * 1000;
-          this.toPhone({ action: "response.audio.context", data: { chunk_id: `${runId}-${chunkSeq++}`, run_id: runId, turn_id: turnKey } });
+          audio.sentMs += (pcmBuf.length / 2 / rate) * 1000;
+          this.toPhone({ action: "response.audio.context", data: { chunk_id: `${runId}-${audio.sent++}`, run_id: runId, turn_id: turnKey } });
           this.phone.send(pcmBuf, { binary: true });
         }
         return true;
       },
     });
 
-    if (!completed || isAborted()) return;
-    this.toPhone({ action: "output.transcript.done", data: { text: cleanText, run_id: runId, turn_id: turnKey } });
-    if (audioStarted) {
+    if (isAborted()) return;
+    if (!completed) throw new Error("语音合成未完成。");
+    audio.done = true;
+    this.toPhone({ action: "output.transcript.done", data: { text: audio.text, run_id: runId, turn_id: turnKey,
+      ...(this.activeVoiceLineTurnId ? { itemId: `v-assistant-${this.activeVoiceLineTurnId}` } : {}),
+    } });
+    if (audio.sent) {
       this.toPhone({ action: "response.audio.done", data: { run_id: runId, turn_id: turnKey } });
     }
   }
 
   private async speakNotice(line: string, myEpoch: number, mood?: VoiceMood): Promise<void> {
     if (this.ended || !this.ready || !this.hostId || myEpoch !== this.epoch) return;
-    const ac = new AbortController();
     const runId = randomUUID();
     const turnKey = `n-${++this.turnSeq}`;
-    this.clearPlaybackTimer();
-    this.activeAbort = ac;
-    this.activeRunId = runId;
-    this.activeTurnId = turnKey;
-    this.activeVoiceReqIds.clear();
-    this.activeText = "";
-    this.activeAudible = false;
-    this.activeVoiceLineTurnId = null;
-    this.activeVoiceLineRecorded = true;
-    this.activeTotalChunks = 0;
-    this.activePlayedChunks = 0;
-    this.activeSentMs = 0;
-    this.activeStreamingDone = false;
+    const ac = this.beginPlayback(runId, turnKey, null);
     try {
       await this.speakReply(line, runId, turnKey, ac.signal, myEpoch, mood);
-      if (!this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
+      if (this.playback.done && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
         this.toPhone({ action: "response.ended", data: { run_id: runId, turn_id: turnKey, status: "completed" } });
       }
     } finally {
-      if (this.activeAbort === ac) {
-        this.activeAbort = null;
-        this.activeVoiceReqIds.clear();
-        if (this.activeRunId === runId && this.activeAudible && !this.ended && !ac.signal.aborted && myEpoch === this.epoch) {
-          this.activeStreamingDone = true;
-          const waitMs = Math.min(60_000, Math.max(1500, Math.ceil(this.activeSentMs) + 1500));
-          this.clearPlaybackTimer();
-          this.playbackTimer = setTimeout(() => this.finishPlayback(runId, false), waitMs);
-        } else if (this.activeRunId === runId) {
-          this.finishPlayback(runId, ac.signal.aborted);
-        }
-      }
-      this.drainPendingNotice();
+      this.finishStream(runId, ac);
     }
   }
 
@@ -606,17 +638,19 @@ export class LocalVoiceCall {
   stop(why: string): void {
     if (this.ended) return;
     this.ended = true;
+    this.listening?.finish();
     releaseCall(this);
     this.detach();
     this.epoch++;
     this.clearPlaybackTimer();
-    if (this.activeAudible && !this.activeVoiceLineRecorded) {
-      this.recordSpokenLine(this.estimateSpokenPrefix(), !this.activeStreamingDone);
+    if (this.playback.sent && !this.activeVoiceLineRecorded) {
+      const complete = this.playback.done && this.playback.played === this.playback.sent;
+      this.recordSpokenLine(complete ? this.playback.text : this.playback.prefix(), !complete);
     }
     this.activeAbort?.abort();
     this.activeAbort = null;
     this.activeRunId = null;
-    this.activeAudible = false;
+    this.playback = new Playback();
     this.toPhone({ action: "relay.state", data: { state: "closed", message: why } });
     try {
       this.phone.close(1000, "call ended");

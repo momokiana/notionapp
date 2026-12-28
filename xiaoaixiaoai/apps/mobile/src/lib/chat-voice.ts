@@ -14,10 +14,11 @@ import {
   warmupAssistantVoice,
 } from "./assistant";
 import { isMockServer } from "./mock";
-import { useSettings } from "./store";
+import { useLive, useSettings } from "./store";
 import { useVoice } from "./voice";
+import { voiceNotes, type PttState, type VoiceHold } from "./voice-note";
 
-export type PttState = "idle" | "recording" | "transcribing";
+export type { PttState } from "./voice-note";
 
 interface ChatVoiceStore {
   speakingItemId: string | null;
@@ -35,10 +36,6 @@ export const useChatVoice = create<ChatVoiceStore>()(() => ({
 
 const utteranceToItem = new Map<string, string>();
 const finishedUtterances = new Set<string>();
-let pttSeq = 0;
-let pttStarting = false;
-let pttCancelledSeq = 0;
-let pttFinishRequestedSeq = 0;
 
 function markUtteranceFinished(utteranceId: string): void {
   if (!utteranceId) return;
@@ -78,9 +75,7 @@ function wire(): void {
       if (useChatVoice.getState().speakingItemId || useChatVoice.getState().activeUtteranceId) {
         stopAssistantSpeech();
       }
-      if (useChatVoice.getState().pttState === "recording" || pttStarting) {
-        abortVoiceNote();
-      }
+      abortVoiceNote();
     }
   });
 
@@ -91,13 +86,17 @@ function wire(): void {
       if (useChatVoice.getState().speakingItemId || useChatVoice.getState().activeUtteranceId) {
         stopAssistantSpeech();
       }
-      if (useChatVoice.getState().pttState === "recording" || pttStarting) {
-        abortVoiceNote();
-      }
+      abortVoiceNote();
     }
   });
+
+  useSettings.subscribe((s, prev) => {
+    if (s.server !== prev.server || s.deviceId !== prev.deviceId) abortVoiceNote();
+  });
+  useLive.subscribe((s, prev) => {
+    if (s.link !== prev.link || s.self?.id !== prev.self?.id) abortVoiceNote();
+  });
 }
-wire();
 
 export function onAssistantSpeechFrame(f: ServerFrame): boolean {
   if (f.type !== "assistant_speech") return false;
@@ -158,9 +157,11 @@ export function onAssistantSpeechFrame(f: ServerFrame): boolean {
   return true;
 }
 
-export async function playAssistantItem(itemId: string, text?: string): Promise<string | null> {
+export async function playAssistantItem(itemId: string, text?: string, adviceVersion?: string): Promise<string | null> {
   const server = useSettings.getState().server;
   if (isMockServer(server)) {
+    try { await requestAssistantSpeak(itemId, text, adviceVersion); }
+    catch (e) { return (e as Error).message; }
     stopAssistantSpeech();
     const utt = `demo-${Date.now()}`;
     useChatVoice.setState({ speakingItemId: itemId, activeUtteranceId: utt });
@@ -175,7 +176,7 @@ export async function playAssistantItem(itemId: string, text?: string): Promise<
   if (!XiaoaiNative?.startSpeech) return "这个版本的 App 还不支持聊天语音播报，装一下新版";
   stopAssistantSpeech();
   try {
-    const utteranceId = await requestAssistantSpeak(itemId, text);
+    const utteranceId = await requestAssistantSpeak(itemId, text, adviceVersion);
     if (utteranceId) {
       if (inLiveCall() || AppState.currentState !== "active") {
         markUtteranceFinished(utteranceId);
@@ -200,112 +201,48 @@ export function stopAssistantSpeech(): void {
   void stopAssistantSpeakRemote();
 }
 
-export async function beginVoiceNote(): Promise<string | null> {
-  const server = useSettings.getState().server;
-  if (isMockServer(server)) {
-    const seq = ++pttSeq;
-    pttCancelledSeq = 0;
-    pttFinishRequestedSeq = 0;
-    useChatVoice.setState({ pttState: "recording", pttLevel: 0.35 });
-    void seq;
-    return null;
-  }
-  if (inLiveCall()) return "通话中不能录语音消息";
-  if (!XiaoaiNative?.startVoiceNote || Platform.OS !== "android") {
-    return "这个版本的 App 还不支持按住说话，装一下新版";
-  }
-  if (AppState.currentState !== "active") return null;
-
-  // Check permission BEFORE arming pttStarting so releasing the finger to tap the OS dialog
-  // does not trigger a spurious "说话时间太短啦" toast.
-  const hasMic = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
-  if (!hasMic) {
+const notes = voiceNotes({
+  available() {
+    if (inLiveCall() || AppState.currentState !== "active") return false;
+    const { server, deviceId } = useSettings.getState();
+    const { link, self } = useLive.getState();
+    return isMockServer(server) || (!!server && !!deviceId && link === "online" && self?.id === deviceId);
+  },
+  checkPermission: () => PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),
+  async requestPermission() {
     const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO, {
       title: "用麦克风发送语音消息",
       message: "按住说话时录音并转成文字发给爱弥斯。",
       buttonPositive: "允许",
     });
-    if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
-      return "没有麦克风权限，可以在系统设置里打开";
-    }
-    return "已开启麦克风权限，请重新按住说话";
-  }
-
-  const seq = ++pttSeq;
-  pttStarting = true;
-  pttCancelledSeq = 0;
-  pttFinishRequestedSeq = 0;
-  try {
-    if (seq !== pttSeq || pttCancelledSeq === seq || pttFinishRequestedSeq === seq) {
-      return null;
-    }
+    return granted === PermissionsAndroid.RESULTS.GRANTED
+      ? "已开启麦克风权限，请重新按住说话"
+      : "没有麦克风权限，可以在系统设置里打开";
+  },
+  start() {
     stopAssistantSpeech();
     void warmupAssistantVoice();
-    await XiaoaiNative.startVoiceNote();
-    if (seq !== pttSeq || pttCancelledSeq === seq) {
-      XiaoaiNative.cancelVoiceNote?.();
-      useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-      return null;
-    }
-    if (pttFinishRequestedSeq === seq) {
-      XiaoaiNative.cancelVoiceNote?.();
-      useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-      return "说话时间太短啦";
-    }
-    useChatVoice.setState({ pttState: "recording", pttLevel: 0 });
-    return null;
-  } catch (e) {
-    useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-    return (e as Error).message || "无法启动录音";
-  } finally {
-    if (seq === pttSeq) pttStarting = false;
+    return XiaoaiNative!.startVoiceNote!();
+  },
+  cancel: () => XiaoaiNative?.cancelVoiceNote?.(),
+  stop: () => XiaoaiNative!.stopVoiceNote!(),
+  send: sendVoiceToAssistant,
+  state(pttState) {
+    const demoLevel = pttState === "recording" && isMockServer(useSettings.getState().server);
+    useChatVoice.setState({ pttState, pttLevel: demoLevel ? 0.35 : 0 });
+  },
+});
+
+export async function beginVoiceNote(hold: VoiceHold): Promise<string | null> {
+  if (inLiveCall()) return "通话中不能录语音消息";
+  const demo = isMockServer(useSettings.getState().server);
+  if (!demo && (Platform.OS !== "android" || !XiaoaiNative?.startVoiceNote ||
+      !XiaoaiNative.stopVoiceNote || !XiaoaiNative.cancelVoiceNote)) {
+    return "这个版本的 App 还不支持按住说话，装一下新版";
   }
+  return notes.begin(hold, demo);
 }
 
-export function abortVoiceNote(): void {
-  pttCancelledSeq = pttSeq;
-  XiaoaiNative?.cancelVoiceNote?.();
-  if (useChatVoice.getState().pttState === "recording") {
-    useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-  }
-}
-
-export async function finishVoiceNote(): Promise<string | null> {
-  const server = useSettings.getState().server;
-  if (isMockServer(server)) {
-    useChatVoice.setState({ pttState: "transcribing", pttLevel: 0 });
-    try {
-      await sendVoiceToAssistant("", 16_000);
-      return null;
-    } finally {
-      useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-    }
-  }
-  const seq = pttSeq;
-  if (pttStarting) {
-    pttFinishRequestedSeq = seq;
-    useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-    return "说话时间太短啦";
-  }
-  if (!XiaoaiNative?.stopVoiceNote || useChatVoice.getState().pttState !== "recording") {
-    useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-    return null;
-  }
-  try {
-    const rec = await XiaoaiNative.stopVoiceNote();
-    if (!rec.audioBase64 || rec.durationMs < 350) {
-      useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-      return "说话时间太短啦";
-    }
-    useChatVoice.setState({ pttState: "transcribing", pttLevel: 0 });
-    const text = await sendVoiceToAssistant(rec.audioBase64, rec.sampleRate || 16_000);
-    if (!text.trim()) return "没听清你说什么，再说一遍试试";
-    return null;
-  } catch (e) {
-    return (e as Error).message || "语音发送失败";
-  } finally {
-    if (useChatVoice.getState().pttState !== "recording") {
-      useChatVoice.setState({ pttState: "idle", pttLevel: 0 });
-    }
-  }
-}
+export const abortVoiceNote = notes.abort;
+export const finishVoiceNote = notes.finish;
+wire();

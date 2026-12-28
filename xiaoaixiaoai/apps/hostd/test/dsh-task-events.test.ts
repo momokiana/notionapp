@@ -464,7 +464,7 @@ test("installed Cordis Loader uses scoped receiver and exact positional event ar
   const f = await setup(t, false);
   const manifest = JSON.parse(await readFile(dshPackage!, "utf8")) as { name: string; version: string };
   assert.equal(manifest.name, "@deepseek-ai/dsh");
-  assert.equal(manifest.version, "0.2.1-rc.3");
+  assert.ok(["0.2.1-rc.3", "0.3.0-rc.2"].includes(manifest.version));
   const resolve = createRequire(dshPackage!).resolve;
   const installed = (name: string) => import(pathToFileURL(resolve(name)).href);
   type Context = {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Alert, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
 import { Button, Dialog, Divider, Portal, Snackbar, Switch, Text, TextInput } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -11,6 +11,8 @@ import {
   type MemoryCategory,
   type PersonaPresetSummary,
 } from "@xiaoaixiaoai/protocol";
+import { useSettings } from "../lib/store";
+import { Choices } from "../components/Secretary";
 import { Card, PageBackground, SectionHeader } from "../components/ui";
 import {
   clearAllMemories,
@@ -19,6 +21,7 @@ import {
   exportMemoriesMarkdown,
   loadAssistantProfile,
   loadMemories,
+  setMemoryEditorOpen,
   saveAssistantProfile,
   updateMemory,
   useAssistant,
@@ -36,12 +39,22 @@ function shortDate(ts: number): string {
 }
 
 export default function PersonaMemoryScreen() {
+  const account=useSettings(s=>JSON.stringify([s.server,s.deviceId]));
+  return <MemoryScreen key={account}/>;
+}
+
+function MemoryScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
+  const {height}=useWindowDimensions();
+  const [tab,setTab]=useState("memory");
+  const [extend,setExtend]=useState(false);
+  const [shown,setShown]=useState(24);
   const profile = useAssistant((s) => s.profile);
   const presets = useAssistant((s) => s.presets);
   const memories = useAssistant((s) => s.memories);
   const memoriesTotal = useAssistant((s) => s.memoriesTotal);
+  const memoryVersion = useAssistant((s) => s.memoryVersion);
 
   const [toast, setToast] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -52,7 +65,7 @@ export default function PersonaMemoryScreen() {
   const userCall = draft.userCall ?? profile?.userCall ?? "哥哥";
   const presetId = draft.presetId ?? profile?.presetId ?? "wuthering_aemeath";
   const personaText = draft.personaText ?? profile?.personaText ?? "";
-  const autoMemory = draft.autoMemory ?? profile?.autoMemory ?? true;
+  const autoMemory = profile?.autoMemory ?? true;
 
   // Memory filter & search
   const [selectedCat, setSelectedCat] = useState<MemoryCategory | "all">("all");
@@ -70,22 +83,31 @@ export default function PersonaMemoryScreen() {
   const [savingMem, setSavingMem] = useState(false);
 
   // Clear confirmation dialog
-  const [clearConfirm, setClearConfirm] = useState(false);
+  const [clearConfirm, setClearConfirm] = useState<{version: string; total: number}>();
 
   useEffect(() => {
+    setMemoryEditorOpen(true);
     void loadAssistantProfile().catch((e) => setToast((e as Error).message));
-    void loadMemories({}).catch((e) => setToast((e as Error).message));
+    return () => setMemoryEditorOpen(false);
   }, []);
 
+  const [retry,setRetry] = useState(0);
+  const filter=JSON.stringify([selectedCat,searchQ,retry]);
+  const [result,setResult]=useState<{filter:string;error?:string}>();
+  const fetching = result?.filter !== filter;
   useEffect(() => {
+    let active=true;
     const t = setTimeout(() => {
+      setShown(24);
       void loadMemories({
         category: selectedCat === "all" ? undefined : selectedCat,
         q: searchQ.trim() || undefined,
-      }).catch(() => {});
-    }, 180);
-    return () => clearTimeout(t);
-  }, [selectedCat, searchQ]);
+      }).then(()=>{if (active) setResult({filter});},e=>{
+        if (active) setResult({filter,error:(e as Error).message || "暂时读不到记忆。"});
+      });
+    }, searchQ ? 180 : 0);
+    return () => {active=false; clearTimeout(t);};
+  }, [selectedCat, searchQ, filter]);
 
   const activePreset = useMemo(
     () => presets.find((item) => item.id === presetId),
@@ -121,7 +143,6 @@ export default function PersonaMemoryScreen() {
         userCall: userCall.trim(),
         presetId,
         personaText: personaText.trim(),
-        autoMemory,
       });
       setDraft({});
       setToast("人设已保存到服务器");
@@ -134,6 +155,7 @@ export default function PersonaMemoryScreen() {
 
   function openNewMemory() {
     setEditingMem(null);
+    setExtend(false);
     setMemCat(selectedCat === "all" ? "note" : selectedCat);
     setMemContent("");
     setMemSlot("");
@@ -145,6 +167,7 @@ export default function PersonaMemoryScreen() {
 
   function openEditMemory(m: AssistantMemoryItem) {
     setEditingMem(m);
+    setExtend(false);
     setMemCat(m.category);
     setMemContent(m.content);
     setMemSlot(m.slotKey ?? "");
@@ -157,23 +180,25 @@ export default function PersonaMemoryScreen() {
   async function onSaveMemory() {
     const content = memContent.trim();
     if (!content) return setToast("记忆内容不能为空");
+    const ttl=memTtlDays.trim()?Number(memTtlDays.trim()):undefined;
+    if (ttl !== undefined && (!Number.isInteger(ttl) || ttl<1 || ttl>3650)) {
+      return setToast("有效期请填 1 至 3650 的整数天数。");
+    }
+    if (memSlot.trim() && !/^[a-z0-9_.:-]{1,64}$/i.test(memSlot.trim())) return setToast("标识可用英文、数字、下划线或短横线。");
     setSavingMem(true);
     try {
       if (editingMem) {
         await updateMemory(editingMem.id, {
           category: memCat,
           content,
-          slotKey: memSlot.trim() || undefined,
+          slotKey: memSlot.trim(),
+          previous:editingMem.updatedAt,
+          ...(ttl ? {expiresAt:Date.now()+ttl*86400000}:extend ? {expiresAt:null}:{}),
           importance: memImportance,
           pinned: memPinned,
         });
         setToast("记忆已更新");
       } else {
-        const ttl = memTtlDays.trim() ? Number(memTtlDays.trim()) : undefined;
-        if (ttl !== undefined && (!Number.isFinite(ttl) || ttl <= 0)) {
-          setSavingMem(false);
-          return setToast("有效天数请填正整数，或留空代表长期保存");
-        }
         const res = await createMemory({
           category: memCat,
           content,
@@ -182,7 +207,7 @@ export default function PersonaMemoryScreen() {
           pinned: memPinned,
           ...(ttl ? { ttlDays: ttl } : {}),
         });
-        setToast(res.replaced ? "同槽位旧记忆已自动更新为最新内容" : "已存入服务器记忆库");
+        setToast(res.replaced ? "这条已经记着了" : "已存入服务器记忆库");
       }
       setMemOpen(false);
     } catch (e) {
@@ -194,7 +219,7 @@ export default function PersonaMemoryScreen() {
 
   async function togglePin(m: AssistantMemoryItem) {
     try {
-      await updateMemory(m.id, { pinned: !m.pinned });
+      await updateMemory(m.id, { pinned: !m.pinned,previous:m.updatedAt,...(m.pinned&&m.importance===3?{importance:2}:{}) });
       setToast(!m.pinned ? "已设为置顶核心记忆" : "已取消置顶");
     } catch (e) {
       setToast((e as Error).message);
@@ -203,7 +228,7 @@ export default function PersonaMemoryScreen() {
 
   async function removeMemory(m: AssistantMemoryItem) {
     try {
-      await deleteMemory(m.id);
+      await deleteMemory(m.id,m.updatedAt);
       setToast("已从服务器删除该条记忆");
     } catch (e) {
       setToast((e as Error).message);
@@ -213,7 +238,7 @@ export default function PersonaMemoryScreen() {
   async function onExportMarkdown() {
     try {
       const md = await exportMemoriesMarkdown();
-      await Clipboard.setStringAsync(md);
+      await Clipboard.setStringAsync(md, { android: { isSensitive: true } });
       setToast("人设与记忆库 Markdown 已复制到剪贴板");
     } catch (e) {
       setToast((e as Error).message);
@@ -222,8 +247,9 @@ export default function PersonaMemoryScreen() {
 
   async function onClearAll() {
     try {
-      const n = await clearAllMemories();
-      setClearConfirm(false);
+      if (!clearConfirm) return;
+      setClearConfirm(undefined);
+      const n = await clearAllMemories(clearConfirm.version);
       setToast(`已清空 ${n} 条服务器记忆`);
     } catch (e) {
       setToast((e as Error).message);
@@ -234,16 +260,14 @@ export default function PersonaMemoryScreen() {
 
   return (
     <PageBackground>
-      <ScrollView
+      <View style={{paddingHorizontal:16,paddingTop:6,paddingBottom:8}}>
+        <Choices label="长期记忆或人设" list={[{key:"memory",title:"长期记忆"},{key:"profile",title:"称呼与人设"}]} value={tab} onChange={setTab}/>
+      </View>
+      <ScrollView key={tab}
         contentContainerStyle={{ paddingBottom: insets.bottom + space.xxxl, paddingHorizontal: space.lg, gap: space.md }}
         keyboardShouldPersistTaps="handled"
       >
-        <View style={{ paddingTop: space.sm }}>
-          <Text style={{ color: p.muted, fontSize: 13, lineHeight: 19 }}>
-            人设与长期记忆统一保存在你的中继服务器 SQLite 中，换手机、重装 App 或清理聊天记录都不会丢失，文字和语音通话实时共用。
-          </Text>
-        </View>
-
+        {tab==="profile"?<>
         <SectionHeader title="人设设定" />
         <Card style={{ padding: space.lg, gap: space.md }}>
           {presets.length ? (
@@ -321,28 +345,14 @@ export default function PersonaMemoryScreen() {
                 }))
               }
               placeholder="描述她的性格、背景羁绊和说话风格"
-              style={{ minHeight: 120 }}
+              style={{ minHeight: 120,maxHeight:260 }}
             />
-          </View>
-
-          <Divider />
-
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.md }}>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={{ color: p.ink, fontSize: 15, fontFamily: fonts.bodySemi }}>对话中自动记住生活与习惯</Text>
-              <Text style={{ color: p.muted, fontSize: 12.5, lineHeight: 17 }}>
-                {autoMemory
-                  ? "聊到作息、饮食忌口、重要的人、日程时自动记入记忆库；相同槽位新事实会自动覆盖旧事实"
-                  : "仅在你明确说「记住 / 别忘了」或手动新增时保存"}
-              </Text>
-            </View>
-            <Switch value={autoMemory} onValueChange={(v) => setDraft((prev) => ({ ...prev, autoMemory: v }))} color={p.primary} />
           </View>
 
           <Button
             mode="contained"
             loading={savingProfile}
-            disabled={savingProfile}
+            disabled={savingProfile || !profileDirty}
             onPress={() => void onSaveProfile()}
             buttonColor={profileDirty ? p.primary : p.surface3}
             textColor={profileDirty ? p.onPrimary : p.muted}
@@ -351,11 +361,31 @@ export default function PersonaMemoryScreen() {
           </Button>
         </Card>
 
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: space.xs }}>
-          <SectionHeader title={`服务器长期记忆库（${memoriesTotal}）`} />
+        </>:<>
+        <View style={{flexDirection:"row",alignItems:"center",gap:12,paddingHorizontal:4,paddingVertical:8}}>
+          <View style={{flex:1,gap:6}}>
+            <Text style={{color:p.ink,fontFamily:fonts.bodyBold,fontSize:17}}>{autoMemory?"聊天时使用记忆":"长期记忆已暂停"}</Text>
+            <Text style={{color:p.muted,fontSize:14,lineHeight:20}}>
+              {autoMemory?"记住你愿意分享的偏好。首页偶尔聊起爱好，不展示记忆原文。":"首页、聊天和通话暂停使用记忆。已有记录还在，你可以手动整理。"}
+            </Text>
+          </View>
+          <Switch accessibilityLabel="聊天时使用长期记忆" disabled={!profile || savingProfile} value={autoMemory} color={p.accentText}
+            onValueChange={async value=>{
+              setSavingProfile(true);
+              try {await saveAssistantProfile({autoMemory:value});setToast(value?"已恢复使用长期记忆":"已暂停读写，记录仍保留");}
+              catch(e) {setToast((e as Error).message);}
+              finally{setSavingProfile(false);}
+            }}/>
+        </View>
+        <Text style={{color:p.muted,fontSize:13,lineHeight:19}}>保存在自己的服务器。清空聊天后仍保留，到期自动移除。</Text>
+        <View style={{flexDirection:"row",alignItems:"center",justifyContent:"space-between",marginTop:4,flexWrap:"wrap"}}>
+          <Text accessibilityRole="header" style={{fontSize:15,color:p.ink,fontFamily:fonts.bodyBold}}>
+            {fetching ? "读取中…" : result?.error ? "未同步" : searchQ || selectedCat!=="all" ? `找到 ${memories.length} 条` : `共 ${memoriesTotal} 条`}
+          </Text>
           <View style={{ flexDirection: "row", gap: space.xs }}>
             <Pressable
-              onPress={() => void onExportMarkdown()}
+              accessibilityRole="button" hitSlop={6}
+              onPress={()=>Alert.alert("复制到剪贴板？","导出包含所有分类的记忆和人设。请注意剪贴板隐私。",[{text:"取消",style:"cancel"},{text:"复制",onPress:()=>void onExportMarkdown()}])}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -372,6 +402,7 @@ export default function PersonaMemoryScreen() {
               <Text style={{ color: p.muted, fontSize: 12 }}>导出</Text>
             </Pressable>
             <Pressable
+              accessibilityRole="button" hitSlop={6}
               onPress={openNewMemory}
               style={({ pressed }) => ({
                 flexDirection: "row",
@@ -395,7 +426,7 @@ export default function PersonaMemoryScreen() {
             dense
             value={searchQ}
             onChangeText={setSearchQ}
-            placeholder="搜索记忆关键词或槽位（如 咖啡 / coffee / 过敏）"
+            placeholder="搜索记忆，例如咖啡"
             left={<TextInput.Icon icon="magnify" />}
             right={searchQ ? <TextInput.Icon icon="close" onPress={() => setSearchQ("")} /> : undefined}
           />
@@ -439,19 +470,26 @@ export default function PersonaMemoryScreen() {
             })}
           </ScrollView>
 
-          {memories.length === 0 ? (
+          {fetching ? (
+            <Text accessibilityLiveRegion="polite" style={{color:p.muted,paddingVertical:24,textAlign:"center"}}>正在查找记忆…</Text>
+          ) : result?.error ? (
+            <View style={{gap:8,alignItems:"center"}}>
+              <Text accessibilityRole="alert" style={{color:p.error}}>{result.error}</Text>
+              <Button mode="text" onPress={()=>setRetry(v=>v+1)}>重新读取</Button>
+            </View>
+          ) : memories.length === 0 ? (
             <View style={{ alignItems: "center", paddingVertical: space.xl, gap: space.xs }}>
               <MaterialCommunityIcons name="book-open-outline" size={28} color={p.faint} />
               <Text style={{ color: p.muted, fontSize: 14 }}>
                 {searchQ || selectedCat !== "all" ? "没有符合筛选条件的记忆" : "记忆库还是空的"}
               </Text>
               <Text style={{ color: p.faint, fontSize: 12.5, textAlign: "center", lineHeight: 18 }}>
-                可以直接聊天对爱弥斯说「记住我喝冰美式不加糖」，也可以点右上角“新增记忆”预先帮她记下重要信息。
+                {searchQ || selectedCat!=="all" ? "试试换个词，或者切到全部。" : "可以告诉我「记住我喝冰美式不加糖」，也可以手动新增。"}
               </Text>
             </View>
           ) : (
             <View style={{ gap: space.sm }}>
-              {memories.map((m, idx) => {
+              {memories.slice(0,shown).map((m, idx) => {
                 const meta = categoryMeta(m.category);
                 const core = !!m.pinned || m.importance === 3;
                 return (
@@ -465,40 +503,36 @@ export default function PersonaMemoryScreen() {
                         {core ? (
                           <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.accentContainer }}>
                             <Text style={{ fontSize: 11.5, color: p.accentText, fontFamily: fonts.bodySemi }}>
-                              {m.pinned ? "置顶永驻" : "核心"}
+                              {m.pinned ? "置顶" : "核心"}
                             </Text>
                           </View>
                         ) : null}
-                        {m.slotKey ? (
-                          <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface3 }}>
-                            <Text style={{ fontSize: 11, color: p.muted, fontFamily: fonts.mono }}>{m.slotKey}</Text>
-                          </View>
-                        ) : null}
                         <Text style={{ color: p.faint, fontSize: 11.5, marginLeft: "auto" }}>
-                          {m.source === "assistant" ? "对话捕获" : "手动"} · {shortDate(m.updatedAt)}
+                          {m.source === "assistant" ? "来自对话" : m.source==="seed" ? "预设" : "本人填写"} · {shortDate(m.updatedAt)}{m.expiresAt ? ` · ${shortDate(m.expiresAt)} 到期` : ""}
                         </Text>
                       </View>
 
-                      <Text style={{ color: p.ink, fontSize: 14.5, lineHeight: 21 }}>{m.content}</Text>
+                      <Text selectable style={{ color:p.ink,fontSize:15,lineHeight:22 }}>{m.content}</Text>
+                      {m.category==="work"?<Text style={{fontSize:12,color:p.faint}}>工作备注 · 仅在查询记忆时使用</Text>:null}
 
                       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
                         <Pressable
                           onPress={() => void togglePin(m)}
-                          style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 8 }}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 42, paddingHorizontal: 8 }}
                         >
                           <MaterialCommunityIcons name={m.pinned ? "pin" : "pin-outline"} size={15} color={m.pinned ? p.accentText : p.faint} />
                           <Text style={{ fontSize: 12, color: m.pinned ? p.accentText : p.muted }}>{m.pinned ? "取消置顶" : "置顶"}</Text>
                         </Pressable>
                         <Pressable
                           onPress={() => openEditMemory(m)}
-                          style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 8 }}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 42, paddingHorizontal: 8 }}
                         >
                           <MaterialCommunityIcons name="pencil-outline" size={15} color={p.muted} />
                           <Text style={{ fontSize: 12, color: p.muted }}>编辑</Text>
                         </Pressable>
                         <Pressable
-                          onPress={() => void removeMemory(m)}
-                          style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 8 }}
+                          onPress={()=>Alert.alert("忘掉这条记忆？",m.content+"\n\n只删除长期记忆，保留聊天原文。",[{text:"取消",style:"cancel"},{text:"删除",style:"destructive",onPress:()=>void removeMemory(m)}])}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 42, paddingHorizontal: 8 }}
                         >
                           <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.error} />
                           <Text style={{ fontSize: 12, color: p.error }}>删除</Text>
@@ -511,20 +545,23 @@ export default function PersonaMemoryScreen() {
             </View>
           )}
 
+          {memories.length>shown?<Button onPress={()=>setShown(n=>n+24)}>查看更多</Button>:null}
           {memoriesTotal > 0 ? (
             <>
               <Divider />
-              <Button mode="text" textColor={p.error} onPress={() => setClearConfirm(true)}>
+              <Button mode="text" textColor={p.error} disabled={!memoryVersion} onPress={() => memoryVersion && setClearConfirm({ version: memoryVersion, total: memoriesTotal })}>
                 清空全部记忆（不影响人设）
               </Button>
             </>
           ) : null}
         </Card>
+        </>}
       </ScrollView>
 
       <Portal>
         <Dialog visible={memOpen} onDismiss={() => setMemOpen(false)} style={{ backgroundColor: p.surface }}>
-          <Dialog.Title style={{ fontFamily: fonts.bodyBold }}>{editingMem ? "编辑记忆" : "新增服务器记忆"}</Dialog.Title>
+          <Dialog.Title style={{ fontFamily: fonts.cute }}>{editingMem ? "编辑记忆" : "记一件事"}</Dialog.Title>
+          <ScrollView style={{maxHeight:height*.56}} keyboardShouldPersistTaps="handled">
           <Dialog.Content style={{ gap: space.md }}>
             <View style={{ gap: 6 }}>
               <Text style={{ color: p.muted, fontSize: 12.5 }}>分类</Text>
@@ -565,10 +602,10 @@ export default function PersonaMemoryScreen() {
             <TextInput
               mode="outlined"
               dense
-              label="覆盖槽位（可选，英文/拼音）"
+              label="唯一标识（选填）"
               value={memSlot}
               onChangeText={setMemSlot}
-              placeholder="如 coffee_pref / sleep_time，同槽位会自动新覆盖旧"
+              placeholder="同一分类内不要重名"
               autoCapitalize="none"
             />
 
@@ -603,22 +640,20 @@ export default function PersonaMemoryScreen() {
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-              <Text style={{ color: p.ink, fontSize: 14 }}>置顶永驻（始终带入每次对话和通话）</Text>
+              <Text style={{ color: p.ink, fontSize: 14 }}>置顶这条记忆</Text>
               <Switch value={memPinned} onValueChange={setMemPinned} color={p.primary} />
             </View>
 
-            {!editingMem ? (
-              <TextInput
-                mode="outlined"
-                dense
-                keyboardType="numeric"
-                label="临时有效天数（可选）"
-                value={memTtlDays}
-                onChangeText={setMemTtlDays}
-                placeholder="例如填 7 代表 7 天后自动过期；长期留空"
-              />
-            ) : null}
+            {editingMem?.expiresAt?<View style={{gap:6}}>
+              <Text style={{color:p.muted}}>原定 {shortDate(editingMem.expiresAt)} 到期</Text>
+              <Button onPress={()=>{setExtend(v=>!v);setMemTtlDays("");}}>{extend?"恢复原到期时间":"改为长期保存"}</Button>
+            </View>:null}
+            {!extend?<TextInput mode="outlined" dense keyboardType="numeric"
+              label={editingMem?.expiresAt?"从现在起保留几天":"保留天数（选填）"} value={memTtlDays} onChangeText={setMemTtlDays}
+              placeholder={editingMem?.expiresAt?"留空保持原到期时间":"留空长期保存"}/>:null}
+            {extend?<Text style={{color:p.accentText}}>保存后取消到期时间</Text>:null}
           </Dialog.Content>
+          </ScrollView>
           <Dialog.Actions>
             <Button onPress={() => setMemOpen(false)}>取消</Button>
             <Button loading={savingMem} disabled={savingMem} onPress={() => void onSaveMemory()}>
@@ -627,15 +662,15 @@ export default function PersonaMemoryScreen() {
           </Dialog.Actions>
         </Dialog>
 
-        <Dialog visible={clearConfirm} onDismiss={() => setClearConfirm(false)} style={{ backgroundColor: p.surface }}>
+        <Dialog visible={!!clearConfirm} onDismiss={() => setClearConfirm(undefined)} style={{ backgroundColor: p.surface }}>
           <Dialog.Title style={{ fontFamily: fonts.bodyBold }}>清空全部记忆？</Dialog.Title>
           <Dialog.Content>
             <Text style={{ color: p.muted, lineHeight: 20 }}>
-              会删除服务器上的全部 {memoriesTotal} 条长期记忆（人设名字和「{userCall || "你"}」的称呼会保留）。
+              会删除服务器上的全部 {clearConfirm?.total} 条长期记忆（人设名字和「{userCall || "你"}」的称呼会保留）。
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
-            <Button onPress={() => setClearConfirm(false)}>取消</Button>
+            <Button onPress={() => setClearConfirm(undefined)}>取消</Button>
             <Button textColor={p.error} onPress={() => void onClearAll()}>
               确认清空
             </Button>
