@@ -4,6 +4,7 @@ import type { OwnerPlanning } from "./owner-planning.ts";
 import type { MaterialTopic, ToolMaterials } from "./tool-material.ts";
 import { extractVoiceMood, noEmoji, type VoiceMood } from "./speech.ts";
 import type { ProjectSuggestion } from "./project-consultation.ts";
+import type { PublicationLinks } from "./conversation-timeline.ts";
 
 export type Ending = "chat" | "question" | "records" | "quote";
 type Passage = NonNullable<AssistantItem["dialogue"]>;
@@ -15,6 +16,7 @@ export type Speech = {
   citationCurrent?: () => boolean;
 };
 type Publication = Pick<AssistantItem, "text" | "replyOrigin" | "dialogue"> & {
+  publication?: PublicationLinks;
   mood?: VoiceMood;
   aside?: string; citationCurrent?: () => boolean;
 };
@@ -95,8 +97,15 @@ export function publish(c: Context, kind: Ending, speech?: Speech, input: Record
   if (note && presentation && (more || speech?.text || missing || !owner.endsWithDraft(note.card)))
     delete presentation.draftNote;
   const answer = compose(records, missing, speech, c);
+  const focus = owner.focus(appointments, displayedCards);
+  if (question || records || missing || !answer.dialogue) {
+    answer.publication = {
+      kind: question ? "clarification" : focus.cards.length || focus.appointments.length || receipts.length ? "receipt" : "report",
+      cards: focus.cards, appointments: focus.appointments,
+    };
+  }
   owner.session.record({
-    reads: [...reads], immediate, ...owner.focus(appointments, displayedCards),
+    reads: [...reads], immediate, ...focus,
     outcome: question ? "clarification" : receipts.length || owner.attempted ? "check_records" : "no_commit",
   }, answer.replyOrigin === "conversation" || answer.replyOrigin === "quotation");
   return answer;

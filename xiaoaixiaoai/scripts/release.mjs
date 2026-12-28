@@ -35,6 +35,8 @@ Options:
   --version <X.Y.Z>     Target semver (leading "v" optional; also accepted positionally)
   --tests <scope>       auto | all | mobile | server | none  (default: auto)
   --prebuild            Force expo prebuild --platform android --no-install
+  --ota                 Also sign and publish a compatible Expo update with the APK
+  --ota-only            Sign JS/assets for an existing APK, without git, APK or service changes
   --build-web           Rebuild apps/web/dist before packing the server tarball
   --no-apk              Skip Android APK build and upload
   --no-tarball          Skip server/hostd tarball pack and upload
@@ -170,6 +172,8 @@ export function parseReleaseArgs(argv) {
       check: { type: "boolean", default: false },
       tests: { type: "string", default: "auto" },
       prebuild: { type: "boolean", default: false },
+      ota: { type: "boolean", default: false },
+      "ota-only": { type: "boolean", default: false },
       "build-web": { type: "boolean", default: false },
       "no-apk": { type: "boolean", default: false },
       "no-tarball": { type: "boolean", default: false },
@@ -202,6 +206,13 @@ export function parseReleaseArgs(argv) {
   }
   const semver = parseSemver(rawVersion);
   const refresh = values["refresh-downloads"]?.toLowerCase();
+  const otaOnly = values["ota-only"];
+  const ota = values.ota || otaOnly;
+  if (ota && (refresh !== undefined || !/^\d{1,6}\.\d{1,3}\.\d{1,3}$/.test(semver.version) ||
+    (otaOnly && (values.ota || values.prebuild || values["build-web"])) ||
+    (!otaOnly && values["no-apk"]) || (targetMode === "publish" && values["skip-relay"]))) {
+    throw new Error("OTA requires a stable release and relay. Use --ota with an APK or --ota-only for an existing build.");
+  }
   if (refresh !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(refresh)) throw new Error("--refresh-downloads requires the signed APK SHA-256");
     if (values["no-apk"] || values["no-tarball"] || values.prebuild) {
@@ -220,15 +231,17 @@ export function parseReleaseArgs(argv) {
     targetMode,
     ...semver,
     tests: values.tests,
-    prebuild: values.prebuild,
+    ota,
+    otaOnly,
+    prebuild: values.prebuild || values.ota,
     buildWeb: values["build-web"],
-    buildApk: !values["no-apk"],
-    buildTarball: !values["no-tarball"],
-    skipGit: values["skip-git"],
-    skipGithub: values["skip-github"],
+    buildApk: !otaOnly && !values["no-apk"],
+    buildTarball: !otaOnly && !values["no-tarball"],
+    skipGit: otaOnly || values["skip-git"],
+    skipGithub: otaOnly || values["skip-github"],
     skipRelay: values["skip-relay"],
     refresh,
-    skipLocal: !!refresh || values["skip-local"],
+    skipLocal: otaOnly || !!refresh || values["skip-local"],
     allowDirty: values["allow-dirty"],
     commitMsg: values["commit-msg"],
     notes: values.notes,
@@ -241,6 +254,7 @@ export function parseReleaseArgs(argv) {
 export function validatePlan(opts, env) {
   const effectiveMode = opts.targetMode ?? opts.mode;
   const required = ["XIAOAI_WSL_USER", "XIAOAI_WSL_BUILD_DIR", "XIAOAI_WSL_TMP_DIR", "XIAOAI_WSL_NODE_BIN"];
+  if (opts.ota) required.push("XIAOAI_OTA_ORIGIN");
   if (opts.buildApk) {
     required.push("XIAOAI_WSL_JAVA_HOME", "XIAOAI_WSL_ANDROID_HOME", "XIAOAI_WSL_GRADLE_USER_HOME", "XIAOAI_WSL_SIGNING_JSON");
   }
@@ -412,6 +426,9 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
       "XIAOAI_RELEASE_VERSION_CODE/u",
       "XIAOAI_TEST_SCOPE/u",
       "XIAOAI_BUILD_APK/u",
+      "XIAOAI_BUILD_OTA/u",
+      "XIAOAI_OTA_ORIGIN/u",
+      "XIAOAI_WSL_OTA_KEY/u",
       "XIAOAI_REFRESH_APK_SHA256/u",
       "XIAOAI_BUILD_TARBALL/u",
       "XIAOAI_BUILD_WEB/u",
@@ -440,6 +457,9 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
     XIAOAI_RELEASE_VERSION_CODE: String(effectiveVersionCode),
     XIAOAI_TEST_SCOPE: resolvedTestScope,
     XIAOAI_BUILD_APK: opts.buildApk ? "1" : "0",
+    XIAOAI_BUILD_OTA: opts.ota ? "1" : "0",
+    XIAOAI_OTA_ORIGIN: env.XIAOAI_OTA_ORIGIN ?? "",
+    XIAOAI_WSL_OTA_KEY: env.XIAOAI_WSL_OTA_KEY ?? "",
     XIAOAI_REFRESH_APK_SHA256: opts.refresh ?? "",
     XIAOAI_BUILD_TARBALL: opts.buildTarball ? "1" : "0",
     XIAOAI_BUILD_WEB: opts.buildWeb ? "1" : "0",
@@ -560,7 +580,7 @@ export async function main(argv = process.argv.slice(2)) {
   const validation = validatePlan(opts, env);
   const effectiveVersionCode = readEffectiveVersionCode(opts);
   const gitInfo = readGitRepoInfo();
-  const resolvedTestScope = opts.tests === "auto" ? detectAutoTestScope(gitInfo.changed) : opts.tests;
+  const resolvedTestScope = opts.tests === "auto" ? (opts.ota ? "all" : detectAutoTestScope(gitInfo.changed)) : opts.tests;
 
   console.log(`Release plan: mode=${opts.mode} version=${opts.version} (versionCode=${effectiveVersionCode}) tests=${resolvedTestScope} (requested=${opts.tests})`);
   if (loadedFiles.length > 0) console.log(`Config files: ${loadedFiles.join(", ")}`);
@@ -578,7 +598,8 @@ export async function main(argv = process.argv.slice(2)) {
     console.log("Dry-run checks passed. Planned artifacts:");
     if (opts.buildApk) console.log(`  - ${apkPath}`);
     if (opts.buildTarball) console.log(`  - ${tarPath}`);
-    console.log(`  - ${sumsPath}`);
+    if (!opts.otaOnly) console.log(`  - ${sumsPath}`);
+    if (opts.ota) console.log(`  - signed OTA for Android ${opts.version}`);
     if (gitInfo.ok && gitInfo.changed.length > 0) {
       console.log(`Current dirty paths (${gitInfo.changed.length}): ${gitInfo.changed.slice(0, 10).join(", ")}${gitInfo.changed.length > 10 ? " ..." : ""}`);
     }
@@ -596,7 +617,7 @@ export async function main(argv = process.argv.slice(2)) {
     return result;
   };
 
-  await timed("stamp-version", () => {
+  if (!opts.otaOnly) await timed("stamp-version", () => {
     runSyncChecked(process.execPath, [join(HERE, "set-version.mjs"), opts.version], { cwd: PROJECT_ROOT });
   });
 
@@ -639,7 +660,7 @@ export async function main(argv = process.argv.slice(2)) {
   for (const t of timings) {
     console.log(`  ${t.name.padEnd(18)} ${formatDuration(t.ms)}`);
   }
-  if (existsSync(sumsPath)) {
+  if (!opts.otaOnly && existsSync(sumsPath)) {
     console.log("Checksums:");
     console.log(readFileSync(sumsPath, "utf8").trim());
   }

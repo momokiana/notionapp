@@ -84,7 +84,7 @@ export class Permissions {
       if (matches.length > 1 || (matches[0] && !sameProjectTarget(matches[0], a))) continue;
       const old = this.store.getAgentGrant(a.key, a.sessionKey!);
       // An explicit restriction from a legacy viewer is not a heartbeat.
-      if (old && !old.source && !old.capabilities.length) continue;
+      if (old && !old.source) continue;
       if (old?.source === "pairing" && old.capabilities.length && currentTarget(old.target, a, links)) continue;
       next ??= this.store.nextGrantVersion();
       this.store.writeAgentGrant({
@@ -120,6 +120,23 @@ export class Permissions {
     const g = this.store.getAgentGrant(agent, session);
     return !!g && g.version === version && this.valid(g, this.links()) &&
       g.capabilities.includes("notify") && g.capabilities.includes("follow") && g.capabilities.includes("background");
+  }
+
+  /** Read-only retention check for one synchronous history projection.
+   * No authority to reveal a passage, select a target or call the host. */
+  missingHistorySource() {
+    let absent: Map<number, AgentGrant> | undefined;
+    return (agent: string, version: number, noticeSession?: string) => {
+      if (!absent) {
+        const present = new Set(this.agents().map(a => a.key));
+        const links = this.links();
+        absent = new Map(this.list().filter(g => !present.has(g.target.agent) &&
+          g.capabilities.includes("read") && this.valid(g, links)).map(g => [g.version, g]));
+      }
+      const grant = absent.get(version);
+      return !!grant && grant.target.agent === agent && (noticeSession === undefined ||
+        (grant.target.session === noticeSession && grant.capabilities.includes("notify")));
+    };
   }
 
   snapshot(capability: AgentCapability): Map<string, number> {

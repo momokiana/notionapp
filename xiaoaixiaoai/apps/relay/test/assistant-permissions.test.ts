@@ -55,6 +55,10 @@ test("grants persist, remain independent, expire and cannot survive identity or 
   store.close();
   store = new Store(path);
   p = new Permissions(store, () => agents, () => now);
+  // A host heartbeat after restart cannot turn a limited or time-bound
+  // viewer grant into a permanent background subscription.
+  p.syncPaired(host);
+  assert.deepEqual(p.list(), [first]);
   assert.equal(p.snapshot("read").get(a.key), first.version);
   assert.equal(p.require(a, "read"), first.version);
   assert.throws(() => p.require(a, "read", undefined));

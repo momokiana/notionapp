@@ -24,9 +24,14 @@ export function isCommandToolName(name: string | undefined): boolean {
   );
 }
 
-export function renderEvents(events: ConvEvent[]): string {
+export function renderEvents(events: ConvEvent[], identifyTurns = false): string {
   const out: string[] = [];
+  let turn: string | undefined;
   for (const e of events) {
+    if (identifyTurns && (e.kind === "user_message" || e.kind === "assistant_message") && turn !== e.turnId) {
+      turn = e.turnId;
+      out.push("[轮次 " + (turn ?? "未知") + "]");
+    }
     switch (e.kind) {
       case "user_message":
         if (!e.synthetic) out.push(`[我对它说] ${clip(e.text, EVENT_USER_MAX_CHARS)}`);

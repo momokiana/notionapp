@@ -169,6 +169,14 @@ export class ExecutionFacts {
     return items.flatMap(it => this.recipient(owner, it, versions) ? [it.action!.id] : []);
   }
 
+  /** Same owner, version and displayed card as the phone. No hidden
+   * provisional revision, cached text, read-back or approval token. */
+  timelineCard(owner: string, item: AssistantItem, versions: ReadonlyMap<string, number>) {
+    const shown = this.p.cards.forViewer(item);
+    const agent = this.recipient(owner, shown, versions);
+    if (agent) return deliveryFact(shown, this.p.cards.paused(shown), agent);
+  }
+
   open(owner: string, versions: ReadonlyMap<string, number>, check: () => void) {
     const p = this.p;
     const archives = new Map<string, AssistantItem>();

@@ -97,7 +97,7 @@ export class AssistantThread {
     this.ports.host.toViewers({ type: "assistant_reset" });
   }
   private persist(item: AssistantItem): void {
-    this.ports.store.putAssistantItem(item.id, item.ts, item);
+    this.ports.store.putAssistantItem(item.id, item.order ?? item.ts, item);
   }
 
   exclude(passages: { item: AssistantItem; dialogue: NonNullable<AssistantItem["dialogue"]> }[]) {
@@ -119,15 +119,22 @@ export class AssistantThread {
 
   /** Adds or replaces an item and tells every phone. */
   put(item: AssistantItem, broadcast = true): AssistantItem {
-    this.persist(item);
     const i = this.items.findIndex((x) => x.id === item.id);
+    const prior = this.items[i];
+    const last = this.items.at(-1);
+    const moved = prior && prior.ts !== item.ts;
+    // SQLite, socket and client must agree even when several messages
+    // arrive in one millisecond. Never move a card on a status-only edit.
+    const order = prior && !moved ? prior.order : last ? Math.max(item.ts, (last.order ?? last.ts) + 1) : item.ts;
+    if (order !== undefined && order !== item.ts) item.order = order;
+    else delete item.order;
+    this.persist(item);
     let prune = false;
     if (i >= 0) {
-      const moved = this.items[i]!.ts !== item.ts;
-      this.items[i] = item;
-      // A streamed answer gets a later time with every draft: it belongs after the cards its tools put up meanwhile,
-      // the order the store reloads in (by time).
-      if (moved) this.items.sort((a, b) => a.ts - b.ts);
+      if (moved) {
+        this.items.splice(i, 1);
+        this.items.push(item);
+      } else this.items[i] = item;
     } else {
       this.items.push(item);
       if (this.items.length > MAX_ITEMS) {

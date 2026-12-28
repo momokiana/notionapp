@@ -106,7 +106,13 @@ export class NoticePublisher {
     if (!this.allowed({ ...n, agentSessionKey })) return;
     if (sources?.some((s) => !n.grantVersions?.some((g) => g.agent === s.agent && g.session === s.session))) return;
     if (!this.ports.admit(n, agentSessionKey, sources)) return;
-    const notice: Notice = { ...n, agentSessionKey, id: newId("n"), ts: this.nextNoticeTs() };
+    const agents = this.ports.host.agents();
+    const observations = n.grantVersions?.flatMap(({ agent, session }) => {
+      const live = agents.find(a => a.key === agent && a.sessionKey === session);
+      return live ? [{ agent, session, status: effectiveAgentStatus(live),
+        ...(live.observation && { observation: { ...live.observation } }) }] : [];
+    });
+    const notice: Notice = { ...n, agentSessionKey, id: newId("n"), ts: this.nextNoticeTs(), observations };
     const itemId = `item-${notice.id}`;
     this.ports.put({
       id: itemId,

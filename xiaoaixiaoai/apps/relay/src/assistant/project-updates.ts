@@ -1,4 +1,4 @@
-import { type Affair, type AffairCommand, type AssistantItem, type BriefSource, type Notice } from "@xiaoaixiaoai/protocol";
+import type { Affair, AffairCommand, Agent, AssistantItem, BriefSource, Notice } from "@xiaoaixiaoai/protocol";
 import type { Store } from "../store.ts";
 import { active, answeredInTime, deadline, followsTarget, future, originOf, sameOrigin } from "./affairs.ts";
 import { titleOf } from "./agent-directory.ts";
@@ -17,11 +17,15 @@ type Deferred = Pick<BriefSource, "agent" | "session" | "event" | "at"> & {
   origin?: Affair["origin"];
   assignment?: number | null;
   grantVersion: number;
+  turnId?: string;
+  startedAt?: number;
   completion?: { original?: string; replyAt?: number; goalVersion?: string };
 };
 
 const marker = (agent: string, session: string) => JSON.stringify([agent, session]);
 const goalVersion = (f: StoredAffair) => f.completionGoal?.version;
+const sameTurn = (d: Deferred, a: Agent) => a.observation?.phase !== "unknown" &&
+  d.turnId === a.observation?.turnId && d.startedAt === a.observation?.startedAt;
 
 /** Read receipts and deferred updates refer to an exact message. Neither is
  * an answer to a pending question or authorization to close a follow-up. */
@@ -109,7 +113,7 @@ export class ProjectUpdates {
     if (proof) this.discardCompletion(f.id);
     const a = this.view.agents().find(a => a.key === d.agent);
     if (d.completion.goalVersion !== goalVersion(f) ||
-        !a || !followsTarget(f, a) || a.sessionKey !== d.session || !d.origin || !sameOrigin(d.origin, a) ||
+        !a || !sameTurn(d, a) || !followsTarget(f, a) || a.sessionKey !== d.session || !d.origin || !sameOrigin(d.origin, a) ||
         d.assignment !== (projectFor(this.view.links(), a)?.updatedAt ?? null) ||
         !d.event || !f.observed || f.state !== "replied" ||
         (f.observed === d.event ? f.latestAt !== d.completion.replyAt : !proof) ||
@@ -142,6 +146,7 @@ export class ProjectUpdates {
         at: now,
         affairId: n.affairId,
         origin, assignment,
+        turnId: current.observation?.turnId, startedAt: current.observation?.startedAt,
         grantVersion, completion,
       });
     }
@@ -213,29 +218,37 @@ export class ProjectUpdates {
     const targets: NonNullable<ReturnType<WakeEngine["target"]>>[] = [];
     const sources: BriefSource[] = [];
     const follows: Affair[] = [];
-    const completions: Deferred[] = [];
+    const retained: Deferred[] = [];
     for (const d of this.waiting) {
       if (d.event && this.displayed(d.agent, d.session, d.event)) continue;
       const f = d.affairId ? this.view.affairs().find((f) => f.id === d.affairId) : undefined;
-      if (d.affairId) {
-        if (!f || !active(f) || f.state === "paused" || (d.event && d.event !== f.observed)) continue;
+      const a = this.view.agents().find((a) => a.key === d.agent);
+      if (d.affairId && (!f || !active(f) || f.state === "paused" || (d.event && d.event !== f.observed))) continue;
+      // A gap cannot turn a quiet reply into a report about another turn.
+      // Keep only its reference while the original grant remains current.
+      if (d.turnId && a?.observation?.phase === "unknown") {
+        if (this.wake.available && a.sessionKey === d.session && this.wake.target(a, d.grantVersion, !!f))
+          retained.push(d);
+        continue;
+      }
+      if (f) {
         // Never downgrade a completion watch to the general quiet digest.
         // A disconnected host may return. A disabled model cannot catch up.
         if (d.completion || f.onCompletion) {
           if (d.completion && f.onCompletion && d.completion.goalVersion === goalVersion(f) && this.wake.available &&
               f.grantVersion === d.grantVersion && f.agent === d.agent && f.session === d.session &&
-              (this.wake.mayWaitOffline(d.agent, d.session, d.grantVersion) || this.deferredCompletion(f))) completions.push(d);
+              (this.wake.mayWaitOffline(d.agent, d.session, d.grantVersion) || this.deferredCompletion(f))) retained.push(d);
           continue;
         }
         // A timely reply silently retires “没回再提醒”. That retirement
         // didn't deliver the reply, even when it happened on this same tick.
         if (!answeredInTime(f) && (deadline(f, now) || (f.reportedAt && f.reportedAt >= (d.at ?? 0)))) continue;
       }
-      const a = this.view.agents().find((a) => a.key === d.agent);
       const origin = d.origin ?? f?.origin;
       const link = a && projectFor(this.view.links(), a);
       if (
         !a ||
+        !sameTurn(d, a) ||
         a.sessionKey !== d.session ||
         a.isShell ||
         !origin ||
@@ -252,20 +265,20 @@ export class ProjectUpdates {
     }
     // Consume the original references before waking. A failed request
     // cannot turn into a silent backlog when the service recovers.
-    if (completions.length !== this.waiting.length) this.save(completions);
+    if (retained.length !== this.waiting.length) this.save(retained);
     if (!targets.length) return;
     const current = () => !this.until && follows.every((f) => this.view.affairs().includes(f)) &&
       sources.every((s) => !s.event || !this.displayed(s.agent, s.session, s.event));
     void this.wake.assess({
-      kind: "quiet", targets, current,
+      kind: "quiet", targets, current, heading: { title: "安静时间结束了", stage: "汇总" },
       facts: { updates: sources, task: "安静时间结束。按需查看仍有必要提醒的更新。" },
     }).then((result) => {
       if (!result?.current()) return;
       return publish({
-        kind: "progress", service: "digest", stage: "汇总", title: "安静时间结束了",
+        kind: "progress", service: "digest", stage: result.stage, title: result.title,
         body: result.body, details: result.details, verdict: result.verdict,
         grantVersions: result.grantVersions,
-      }, undefined, result.sources.length ? result.sources : sources);
+      }, undefined, result.reviewed || result.sources.length ? result.sources : sources);
     });
   }
 }

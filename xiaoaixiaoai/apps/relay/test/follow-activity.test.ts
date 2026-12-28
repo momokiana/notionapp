@@ -38,6 +38,7 @@ function scenario(t: TestContext, count = 1) {
   const wake = new WakeEngine({
     permissions, now: () => now, quiet: () => false, closed: () => false, llm: () => undefined,
     run: async () => assert.fail("model unavailable"), event() {},
+    ask: async () => assert.fail("no desktop observation to recheck"),
     agentByKey: (key) => agents.find((a) => a.key === key),
     opts: {}, budget: new WakeBudget({ now: () => now, opts: {} }),
   });

@@ -108,7 +108,7 @@ function ag(
   extra: Partial<Agent> = {},
 ): Agent {
   return {
-    key: agentKey(deviceId, "hc", localId),
+    key: agentKey(deviceId, extra.source ?? "hc", localId),
     deviceId,
     source: "hc",
     localId,
@@ -152,6 +152,9 @@ function makeAgents(): Agent[] {
     }),
     ag(HOST_A, "t52", "codex", "idle", "API 网关用量面板", "api-gateway / 2", "/Users/me/code/api-gateway", 70 * MIN, {
       sessionKey:"codex:demo-stats",model: "gpt-6.2-sol",
+      source: "runtime", canSend: false,
+      observation: { source: "codexDesktop", phase: "completed", turnId: "turn-codex:demo-stats",
+        startedAt: demoEpoch - 71 * MIN, at: demoEpoch - 70 * MIN },
       turn: 1,
       modelQuota: { available: true, primary: { remainingPercent: 21, windowMinutes: 10080, resetsAt: now() + 3 * 3_600_000, label: "7天" }, balance: "25422.92" },
     }),
@@ -173,6 +176,11 @@ function makeAgents(): Agent[] {
 }
 
 const demoEpoch = now();
+const demoDesktop = {
+  id: "codex-demo-session", title: "演示：查看运行状态", state: "running", canSend: false,
+  observation: { source: "codexDesktop", phase: "running", turnId: "demo-check",
+    startedAt: demoEpoch - 90_000, at: demoEpoch - 90_000 },
+} as const;
 function conversation(session: string): ConvEvent[] {
   const t0 = demoEpoch - 12 * MIN;
   let i = 0;
@@ -454,6 +462,7 @@ function endTurn(key: string) {
 function demoSend(key: string, text: string) {
   const a = agents.find((x) => x.key === key);
   if (!a) throw new Error("not_found");
+  if (a.canSend === false) throw new Error("演示会话仅支持查看");
   if (/失败/.test(text) && !failedOnce.has(text)) {
     failedOnce.add(text);
     throw new Error("演示：这条故意没发出去，点重发");
@@ -539,15 +548,27 @@ export function mockLink(): Link {
             runtimes: [{ runtime: "dsh", online: true }, { runtime: "codex", online: true }, { runtime: "antigravity", online: true }],
             projects: [
               { runtime: "dsh", id: "demo-dsh", title: "WSL 演示项目", sessions: [{ id: "dsh-demo-session", title: "演示：检查项目布局", state: "attention", canSend: true }] },
-              { runtime: "codex", id: "demo-codex", title: "Windows 演示项目", sessions: [{ id: "codex-demo-session", title: "演示：查看运行状态", state: "running", canSend: false }] },
+              { runtime: "codex", id: "demo-codex", title: "Windows 演示项目", sessions: [demoDesktop] },
               { runtime: "antigravity", id: "demo-ag", title: "Antigravity 演示工程", sessions: [{ id: "ag-demo-session", title: "演示：查看对话历史", state: "idle", canSend: false }] },
             ],
           };
         case "runtimeSessions.detail": {
           const d = params as { runtime?: "dsh" | "codex" | "antigravity"; projectId?: string; sessionId?: string };
+          if (d.runtime === "codex") {
+            if (d.projectId !== "demo-codex" || d.sessionId !== demoDesktop.id) throw new Error("找不到演示会话");
+            const { turnId, startedAt } = demoDesktop.observation;
+            return {
+              runtime: d.runtime, project: { id: d.projectId, title: "Windows 演示项目" }, session: demoDesktop,
+              messages: [
+                { id: "request", role: "user", turnId, text: "检查构建结果。", ts: startedAt + 1000 },
+                { id: "addition", role: "user", turnId, text: "把警告也列出来。", ts: startedAt + 30_000 },
+              ],
+              pendingQuestions: [],
+            };
+          }
           return {
             runtime: d.runtime ?? "dsh",
-            project: { id: d.projectId ?? "demo-dsh", title: d.runtime === "codex" ? "Windows 演示项目" : d.runtime === "antigravity" ? "Antigravity 演示工程" : "WSL 演示项目" },
+            project: { id: d.projectId ?? "demo-dsh", title: d.runtime === "antigravity" ? "Antigravity 演示工程" : "WSL 演示项目" },
             session: { id: d.sessionId ?? "dsh-demo-session", title: "演示会话详情", state: d.runtime === "dsh" ? "attention" : "idle", canSend: d.runtime === "dsh" },
             messages: [
               { id: "m1", role: "user", text: "检查项目构建并汇报可选项。", ts: now() - 90_000 },
@@ -604,7 +625,8 @@ export function mockLink(): Link {
             return { sessionKey: p.sub, events: p.before ? [] : subConversation(p.sub), more: false };
           }
           if (!a?.sessionKey) return { sessionKey: null, events: [], more: false };
-          return { sessionKey: a.sessionKey, ...page([...baseConversation(a.sessionKey), ...(sent[a.sessionKey] ?? [])], p.limit ?? 120, p.before) };
+          return { sessionKey: a.sessionKey, ...(a.observation ? { observation: a.observation, canSend: a.canSend } : {}),
+            ...page([...baseConversation(a.sessionKey), ...(sent[a.sessionKey] ?? [])], p.limit ?? 120, p.before) };
         }
         case "session.children": {
           const a = agents.find((x) => x.key === p.agent);

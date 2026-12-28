@@ -11,7 +11,7 @@ function tool(name: string, description: string, properties = {}, required: stri
 // interfaces. There is no model tool for arbitrary device/session RPC.
 export const READ_TOOLS = [
   tool("list_agents", "只列本次获准的 Agent、分工和状态，key 供查证用。"),
-  tool("read_agent", "按完整 key 读取该会话。长文按 offset 继续查。", {
+  tool("read_agent", "按完整 key 回查原会话最新运行观测和原话。长文按 offset 继续查。", {
     agent: str, limit: num, offset: num, max_chars: num,
   }, ["agent"]),
 ];

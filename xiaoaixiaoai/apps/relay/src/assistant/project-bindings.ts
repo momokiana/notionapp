@@ -1,5 +1,7 @@
 import {
   sameProjectTarget,
+  sameRuntimeObservation,
+  sanitizeRuntimeObservation,
   type Agent,
   type Affair,
   type AffairCommand,
@@ -58,4 +60,13 @@ export function validPage(a: Agent, current: Agent | undefined, page: Page) {
     page.sessionKey === a.sessionKey &&
     page.events.every((e) => e.session === a.sessionKey)
   );
+}
+
+/** Historical lines remain readable. Only an event from the observed
+ * turn may be linked as its current reply or used in a progress report. */
+export function currentReply(a: Agent, page: Page, turnId?: string) {
+  if (a.observation === undefined && page.observation === undefined) return true;
+  const observation = sanitizeRuntimeObservation(page.observation);
+  return !!observation && observation.phase !== "unknown" && observation.turnId === turnId &&
+    sameRuntimeObservation(observation, a.observation);
 }

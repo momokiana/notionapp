@@ -65,7 +65,59 @@ export interface RuntimeTaskEvent {
  */
 export type AgentStatus = "working" | "blocked" | "done" | "idle" | "unknown";
 
+/** Lifecycle evidence from the original session. Unknown is a gap in
+ * observation. Completion ends a turn, without certifying its result.
+ * Sending always requires the independent window and permission checks. */
+export interface RuntimeObservation {
+  source: "codexDesktop";
+  phase: "running" | "waiting" | "completed" | "interrupted" | "unknown";
+  turnId?: string;
+  /** Epoch milliseconds from the lifecycle events, never a poll or file timestamp. */
+  at?: number;
+  startedAt?: number;
+}
+
+/** Project only the evidence fields, including at the host/relay boundary. */
+export function sanitizeRuntimeObservation(raw: unknown): RuntimeObservation | undefined {
+  if (!raw || typeof raw !== "object") return;
+  const { source, phase, turnId, at, startedAt } = raw as RuntimeObservation;
+  if (source !== "codexDesktop") return;
+  if (phase === "unknown") return { source, phase };
+  if (phase !== "running" && phase !== "waiting" && phase !== "completed" && phase !== "interrupted") return;
+  if (!isRuntimeId(turnId) || !Number.isSafeInteger(at) || !Number.isSafeInteger(startedAt) ||
+      !startedAt || startedAt <= 0 || !at || at < startedAt || at > 8.64e15) return;
+  return { source, phase, turnId, at, startedAt };
+}
+
+export function sameRuntimeObservation(a?: RuntimeObservation, b?: RuntimeObservation) {
+  return a === b || (!!a && !!b && a.source === b.source && a.phase === b.phase &&
+    a.turnId === b.turnId && a.startedAt === b.startedAt && a.at === b.at);
+}
+
+/** Host, original-window preflight and relay use the same ordering. An
+ * earlier turn's late end never supersedes a newer start. A terminal event
+ * is final for its turn, even across a gap in the published snapshots. */
+export function isCurrentObservation(
+  previous: RuntimeObservation | undefined,
+  next: RuntimeObservation,
+): next is Required<RuntimeObservation> {
+  if (!sanitizeRuntimeObservation(next) || next.phase === "unknown") return false;
+  if (!previous || previous.phase === "unknown") return true;
+  if (previous.turnId !== next.turnId)
+    return next.startedAt! > previous.startedAt! && next.startedAt! >= previous.at!;
+  if (next.startedAt !== previous.startedAt || next.at! < previous.at!) return false;
+  return (previous.phase !== "completed" && previous.phase !== "interrupted") ||
+    sameRuntimeObservation(previous, next);
+}
+
+/** Display the observed phase separately from business success or sendability. */
+export function observationLabel(observation: RuntimeObservation) {
+  return { running: "运行中", waiting: "等待输入", completed: "本轮结束",
+    interrupted: "本轮中断", unknown: "运行状态未知" }[observation.phase];
+}
+
 export interface Agent {
+  observation?: RuntimeObservation;
   /** Existing, verified connection only. Absence never permits a background fallback. */
   originalWindow?: true;
   /** Globally unique: `<deviceId>/<source>:<localId>`. */
@@ -129,6 +181,21 @@ export interface Agent {
   /** When the oldest waiting message was typed in (epoch ms). */
   queuedSince?: number;
   updatedAt: number;
+}
+
+/** An explicit desktop snapshot has to agree with its adapter and public
+ * status. No lifecycle event can upgrade the original window's write flag. */
+export function validatedRuntimeSnapshot(agent: Agent): Agent {
+  if (agent.observation === undefined) return agent;
+  const observation = sanitizeRuntimeObservation(agent.observation);
+  const idle = agent.status === "idle" || agent.status === "done";
+  const consistent = observation?.phase === "running" ? agent.status === "working"
+    : observation?.phase === "waiting" ? agent.status === "blocked" : idle;
+  if (agent.source !== "runtime" || agent.harness !== "codex" || !observation ||
+      observation.phase === "unknown" || !consistent)
+    return { ...agent, observation: { source: "codexDesktop", phase: "unknown" }, status: "unknown", canSend: false };
+  return { ...agent, observation, canSend: observation.phase === "completed" &&
+    agent.originalWindow === true && agent.canSend === true && !agent.isShell && !agent.subagentsWorking };
 }
 
 /** A space in the desktop herdr app on one computer. */
@@ -221,6 +288,7 @@ export type HerdrCommand = keyof typeof HERDR_COMMANDS;
 
 /** A recorded agent session on one computer (Uniflo): any program, running or long finished. */
 export interface SessionInfo {
+  observation?: RuntimeObservation;
   /** e.g. claude:<id>. */
   key: string;
   harness: string;
@@ -229,7 +297,7 @@ export interface SessionInfo {
   model?: string;
   /** First prompt it was given. */
   preview?: string;
-  status: "working" | "idle";
+  status: "working" | "idle" | "unknown";
   startedAt?: number;
   updatedAt: number;
   costUsd?: number;
@@ -458,6 +526,7 @@ export interface ModelQuota {
 }
 
 export interface RuntimeSession {
+  observation?: RuntimeObservation;
   id: string;
   title: string;
   state: RuntimeSessionState;
@@ -832,6 +901,8 @@ export interface RpcMethods {
     /** `nextBefore`: pass as `before` to load the previous page (null when none). */
     result: {
       sessionKey: string | null;
+      /** Read together with this page, independent of the last host snapshot. */
+      observation?: RuntimeObservation;
       events: ConvEvent[];
       more: boolean;
       nextBefore?: string | null;
@@ -1057,6 +1128,8 @@ export interface NoticeHighlight {
 
 /** Something worth telling the person without being asked. */
 export interface Notice {
+  /** Evidence at publication, never a substitute for a fresh session read. */
+  observations?: { agent: string; session: string; status: AgentStatus; observation?: RuntimeObservation }[];
   /** Recheck each source before replaying an earlier notification. */
   grantVersions?: { agent: string; session: string; version: number }[];
   /** Requested summaries and results are distinct from noisy per-step progress. */
@@ -1106,6 +1179,9 @@ export interface AssistantReplyCorrection {
 }
 
 export interface AssistantItem {
+  /** Relay publication order on tied or regressing clocks. ts remains
+   * the actual time of the utterance, also used by work and scheduling. */
+  order?: number;
   /** Only the relay can label a records-only status, generated conversation
    * or explicitly unverified result. Never infer it for a legacy bubble. */
   replyOrigin?: "records" | "conversation" | "quotation" | "unverified";

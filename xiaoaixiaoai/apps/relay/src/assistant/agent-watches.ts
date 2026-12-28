@@ -1,11 +1,15 @@
 import { noticeGrant } from "./notice-publisher.ts";
-import { effectiveAgentStatus, type Affair, type Agent, type AgentStatus, type Reminder } from "@xiaoaixiaoai/protocol";
+import {
+  effectiveAgentStatus, observationLabel, sameRuntimeObservation,
+  type Affair, type Agent, type AgentStatus, type Reminder,
+} from "@xiaoaixiaoai/protocol";
 import { active, followsTarget, originOf, sameOrigin } from "./affairs.ts";
 import type { StoredAffair } from "./agenda.ts";
 import type { AssistantOptions, PublishNotice } from "./assistant-ports.ts";
 import { sameConversation } from "./project-bindings.ts";
 import type { Supervisions } from "./supervisions.ts";
 import type { WakeEngine } from "./wake-engine.ts";
+import { corroborates, observeRuntime, type RuntimeWatch } from "./watch-evidence.ts";
 
 interface Ports {
   wake: WakeEngine;
@@ -22,8 +26,7 @@ interface Ports {
   supervisionsFor: Supervisions["supervisionsFor"];
   affairs: () => readonly StoredAffair[];
   opts: Pick<AssistantOptions,
-    "batchSize" | "batchWindowMs" | "blockedDelayMs" | "doneDelayMs" |
-    "noticeGapMs" | "subagentPollMs" | "subagentWaitMs"
+    "batchSize" | "batchWindowMs" | "blockedDelayMs" | "doneDelayMs" | "noticeGapMs"
   >;
 }
 
@@ -35,6 +38,7 @@ type Transition = {
   target?: Target;
   available: boolean;
   completion?: boolean;
+  runtime?: RuntimeWatch;
   summary?: { reason: string; stage: string };
 };
 
@@ -43,9 +47,10 @@ type Transition = {
 export class AgentWatches {
   private readonly ports: Ports;
   private seen = new Map<string, Transition>();
+  private detached = new Map<string, RuntimeWatch>();
   private lastNotice = new Map<string, number>();
   private touched = new Map<string, { at: number; session?: string; origin?: Affair["origin"] }>();
-  private stops = new Set<Transition>();
+  private settling = new Set<Transition>();
 
   constructor(ports: Ports) {
     this.ports = ports;
@@ -77,39 +82,67 @@ export class AgentWatches {
     if (a && !this.ports.closed()) this.touchedAgent(a);
   }
 
+  private detach(edge: Transition) {
+    const key = edge.agent.key;
+    if (this.seen.get(key) !== edge) return;
+    this.seen.delete(key);
+    this.settling.delete(edge);
+    if (!edge.runtime) return;
+    edge.runtime.verify = edge.runtime.pending;
+    this.detached.set(key, edge.runtime);
+    // At most one full host snapshot of disconnected watermarks.
+    if (this.detached.size > 2000) this.detached.delete(this.detached.keys().next().value!);
+  }
+
   onAgents(device: string, agents: Agent[]): void {
     const p = this.ports;
     if (p.closed()) return;
     const snapshot = new Map(agents.filter((a) => a.deviceId === device && !a.isShell).map((a) => [a.key, a]));
     for (const [key, edge] of this.seen) {
-      if (edge.agent.deviceId === device && !snapshot.has(key)) this.seen.delete(key);
+      if (edge.agent.deviceId === device && !snapshot.has(key)) this.detach(edge);
     }
     for (const a of snapshot.values()) {
       const before = this.seen.get(a.key);
       const prev = before && sameConversation(before.agent, a) ? before : undefined;
-      const status = effectiveAgentStatus(a);
+      const target = p.wake.target(a);
+      let status = effectiveAgentStatus(a);
       const completion = p.affairs().some(f => f.onCompletion && active(f) && followsTarget(f, a) &&
         p.wake.follows(a, f.grantVersion));
-      if (prev && prev.agent.turn === a.turn && (prev.status === status || (prev.status === "done" && status === "idle"))) {
+      const runtime = target && observeRuntime(prev?.runtime ?? this.detached.get(a.key), a, target.version, completion);
+      this.detached.delete(a.key);
+      if (runtime && !corroborates(runtime, a, status)) status = "unknown";
+      if (prev && prev.target?.version === target?.version && prev.agent.turn === a.turn &&
+          sameRuntimeObservation(prev.agent.observation, a.observation) &&
+          (prev.status === status || (prev.status === "done" && status === "idle"))) {
         prev.status = status;
         prev.completion ||= completion;
+        if (prev.runtime) prev.runtime.completion ||= completion;
         continue;
       }
-      const target = p.wake.target(a);
+      if (before) this.settling.delete(before);
       const edge = {
-        agent: { ...a }, status, at: p.now(), target, available: p.wake.available,
+        agent: target?.agent ?? { ...a }, status, at: p.now(), target, available: p.wake.available, runtime,
         // A completion watch owns this status transition, even if it ends
-        // between the reply and the delayed generic stop notification.
-        completion: completion || (prev?.completion && prev.status === "working" &&
+        // between the reply and the delayed generic status notification.
+        completion: runtime ? runtime.completion : completion || (prev?.completion && prev.status === "working" &&
           prev.agent.turn === a.turn && prev.target?.version === target?.version),
       };
       this.seen.set(a.key, edge);
-      if (!prev || !edge.target) continue;
-      const newTurn = prev.agent.turn !== undefined && a.turn !== undefined && a.turn > prev.agent.turn;
+      if (!target) continue;
+      if (runtime) {
+        if (!runtime.pending || status === "unknown" || status === "working") continue;
+      } else {
+        // Compatibility for hosts without lifecycle events. A lost observation
+        // or a backwards counter cannot establish a transition to idle.
+        if (!prev || prev.target?.version !== target.version) continue;
+        const delta = prev.agent.turn !== undefined && a.turn !== undefined ? a.turn - prev.agent.turn : 0;
+        if (delta < 0) continue;
+        if (status !== "blocked" && (prev.status === "unknown" || (prev.status !== "working" && !delta))) continue;
+      }
       if (status === "blocked") {
         p.later(p.opts.blockedDelayMs ?? 4_000, () => this.process(edge));
-      } else if ((prev.status === "working" || newTurn) && (status === "done" || status === "idle")) {
-        this.stops.add(edge);
+      } else if (status === "done" || status === "idle") {
+        this.settling.add(edge);
         p.later(p.opts.doneDelayMs ?? 10_000, () => this.process(edge));
       }
     }
@@ -123,7 +156,8 @@ export class AgentWatches {
       !sameConversation(agent, a) || agent.turn !== a.turn ||
       !this.ports.wake.target(a, target.version)) return false;
     const status = effectiveAgentStatus(a);
-    return edge.status === "blocked" ? status === "blocked" : status === "done" || status === "idle";
+    if (edge.runtime) return corroborates(edge.runtime, a, status);
+    return !a.observation && (edge.status === "blocked" ? status === "blocked" : status === "done" || status === "idle");
   }
 
   private watchers(edge: Transition) {
@@ -139,50 +173,70 @@ export class AgentWatches {
   }
 
   private async process(edge: Transition): Promise<void> {
+    if (edge.status !== "blocked" && !this.settling.delete(edge)) return;
+    if (!this.current(edge)) return;
+    const group = [edge];
+    try {
+      await this.notify(edge, group);
+    } finally {
+      // A delivered, skipped or failed judgement is consumed. Only a lost
+      // observation may be re-established by a later snapshot and fresh read.
+      for (const s of group) if (s.runtime && this.current(s)) s.runtime.pending = false;
+    }
+  }
+
+  private async notify(edge: Transition, group: Transition[]): Promise<void> {
     const p = this.ports;
     const blocked = edge.status === "blocked";
-    if (!blocked && !this.stops.delete(edge)) return;
-    if (!this.current(edge)) return;
     const a = p.agentByKey(edge.agent.key)!;
-    if (!blocked && a.subagentsWorking && p.now() - edge.at < (p.opts.subagentWaitMs ?? 30 * 60_000)) {
-      this.stops.add(edge);
-      p.later(p.opts.subagentPollMs ?? 15_000, () => this.process(edge));
-      return;
-    }
+    const onGap = () => {
+      // A combined judgement cannot be split into independent claims.
+      // Re-establish each still-current member separately on fresh facts.
+      for (const s of group) this.detach(s);
+    };
     // A previously scheduled, exact status reminder is deterministic.
     // A touch or a free-form goal never creates one.
     const watchers = this.watchers(edge);
     for (const r of watchers) {
-      if (!this.current(edge) || !p.cancelReminder(r.id)) continue;
+      if (!this.current(edge) || !await p.wake.recheck(edge.target!, onGap) || !this.current(edge) ||
+          !this.watchers(edge).includes(r) || !p.cancelReminder(r.id)) continue;
+      if (edge.runtime && !this.watchers(edge).length) edge.runtime.pending = false;
       await p.emit({
         agent: a.key, kind: "reminder", title: p.handleOf(a),
         grantVersions: noticeGrant(a.key, a.sessionKey, r.grantVersion),
-        body: r.text, stage: blocked ? "等待输入" : "已停止运行",
+        body: r.text, stage: a.observation ? observationLabel(a.observation) : blocked ? "等待输入" : "已空闲",
       }, a.sessionKey);
     }
     if (!edge.available || !p.wake.available || !this.current(edge)) return;
     const sup = p.supervisionsFor(a)[0];
-    if (sup) return p.runSupervision(sup, blocked ? "blocked" : "stopped", a, () => this.current(edge));
-    if (watchers.length || this.tracked(edge)) return;
+    if (!sup && (watchers.length || this.tracked(edge))) return;
+    if (edge.runtime?.verify && !watchers.length &&
+        (!await p.wake.recheck(edge.target!, onGap) || !this.current(edge))) return;
+    if (sup) return p.runSupervision(sup, blocked ? "blocked" : "status_change", a, () => this.current(edge));
     const gapKey = JSON.stringify([a.key, edge.target!.version, blocked]);
     const last = this.lastNotice.get(gapKey);
-    if (last !== undefined && p.now() - last < (p.opts.noticeGapMs ?? 120_000)) return;
-    let group = [edge];
+    if (!edge.runtime && last !== undefined && p.now() - last < (p.opts.noticeGapMs ?? 120_000)) return;
     if (!blocked) {
-      const related = [...this.stops].filter((s) =>
-        s.available && Math.abs(s.at - edge.at) <= (p.opts.batchWindowMs ?? 10_000) &&
-        this.current(s) && !p.agentByKey(s.agent.key)?.subagentsWorking && !this.watchers(s).length &&
+      const related = [...this.settling].filter((s) =>
+        s.available && !!s.runtime === !!edge.runtime && !s.runtime?.verify &&
+        Math.abs(s.at - edge.at) <= (p.opts.batchWindowMs ?? 10_000) &&
+        this.current(s) && !this.watchers(s).length &&
         !this.tracked(s) && !p.supervisionsFor(s.agent).length,
       );
       if (related.length + 1 >= (p.opts.batchSize ?? 4)) {
-        group = [edge, ...related];
-        for (const s of related) this.stops.delete(s);
+        group.push(...related);
+        for (const s of related) this.settling.delete(s);
       }
     }
+    const single = group.length === 1;
+    const subject = single ? p.handleOf(a) : group.length + " 个会话";
     const result = await p.wake.assess({
-      kind: blocked ? "blocked" : "stopped",
+      kind: blocked ? "blocked" : edge.runtime ? "turn_ended" : "status_change",
+      heading: { subject },
       targets: group.map((s) => s.target!),
-      current: () => group.every((s) => this.current(s) && !this.tracked(s) && !p.supervisionsFor(s.agent).length),
+      onGap,
+      current: () => group.every((s) => this.current(s) && !this.tracked(s) && !p.supervisionsFor(s.agent).length) &&
+        (!single || p.handleOf(p.agentByKey(a.key)!) === subject),
       facts: group.map(({ agent, at }) => {
         const touch = this.touched.get(agent.key);
         return {
@@ -192,14 +246,14 @@ export class AgentWatches {
       }),
     });
     if (!result?.current()) return;
-    const single = group.length === 1;
     for (const s of group) {
-      this.lastNotice.set(JSON.stringify([s.agent.key, s.target!.version, blocked]), p.now());
+      if (s.runtime) s.runtime.pending = false;
+      else this.lastNotice.set(JSON.stringify([s.agent.key, s.target!.version, blocked]), p.now());
       if (single) s.summary = { reason: result.body, stage: result.stage };
     }
     await p.emit({
       kind: blocked ? "blocked" : "done", grantVersions: result.grantVersions,
-      title: (single ? p.handleOf(a) : group.length + " 个会话") + " · " + result.title,
+      title: result.title,
       body: result.body, details: result.details, verdict: result.verdict, stage: result.stage,
       agent: single ? a.key : undefined, eventId: single ? result.sources[0]?.event : undefined,
     }, single ? a.sessionKey : undefined, result.sources);

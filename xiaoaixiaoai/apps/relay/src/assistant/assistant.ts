@@ -179,6 +179,9 @@ export class Assistant {
     });
     this.context = new ConversationContext({
       items: () => this.items, store: this.store, scope: (item, deps) => this.capabilities.historyScope(item, deps),
+      session: key => this.agentByKey(key)?.sessionKey,
+      missing: () => this.permissions.missingHistorySource(),
+      card: (owner, item, versions) => this.facts.timelineCard(owner, item, versions),
     });
     this.budget = new WakeBudget({
       now: () => this.now(),
@@ -203,6 +206,7 @@ export class Assistant {
       unsettled: () => this.items,
     });
     const wake = new WakeEngine({
+      ask: this.ask.bind(this),
       permissions: this.permissions,
       now: () => this.now(),
       closed: () => this.closed,
@@ -432,7 +436,6 @@ export class Assistant {
       current: this.capabilities.currentScope.bind(this.capabilities),
       mark: (item, state) => {
         item.clarification = state;
-        this.thread.isolate(item);
         this.put(item);
       },
     });

@@ -1,7 +1,7 @@
-import { latestAgentTurn, type Agent, type AssistantItem, type BriefSource } from "@xiaoaixiaoai/protocol";
+import { latestAgentTurn, sameRuntimeObservation, type Agent, type AssistantItem, type BriefSource } from "@xiaoaixiaoai/protocol";
 import { fmtClock } from "./assistant-format.ts";
 import { draftAnchor } from "./draft-controls.ts";
-import { namedProject, projectFor, projectName, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
+import { currentReply, namedProject, projectFor, projectName, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
 import { clip } from "./speech.ts";
 import { isCredential } from "./memory.ts";
 import { materialQuote, type ToolMaterials } from "./tool-material.ts";
@@ -110,6 +110,7 @@ export class ProjectConsultation {
         const live = agents.find(x => x.key === a.key);
         if (!live || !sameConversation(a, live) || live.updatedAt !== a.updatedAt || live.turn !== a.turn ||
             live.title !== a.title || live.status !== a.status || live.statusSince !== a.statusSince ||
+            !sameRuntimeObservation(a.observation, live.observation) ||
             (at !== undefined && at > now)) target.state = "changed";
       }
     };
@@ -133,7 +134,7 @@ export class ProjectConsultation {
   private evidence(a: Agent, page: Page): Evidence | undefined {
     const turn = latestAgentTurn(page.events);
     const { reply } = turn;
-    if (!reply || !complete(page, reply, this.now())) return;
+    if (!reply || !currentReply(a, page, reply.turnId) || !complete(page, reply, this.now())) return;
     const source = sourceFor(a, this.label(a), reply.id, reply.ts);
     // Preserve spacing, line breaks and literal voice tags in a reply.
     const excerpt = clip(reply.text, 220).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu, "")

@@ -47,22 +47,7 @@ export function statusColors(status: AgentStatus, dark: boolean): { fg: string; 
   return (dark ? nightStatuses : lightStatuses)[status];
 }
 
-export const statusLabel: Record<AgentStatus, string> = {
-  blocked: "需要你",
-  working: "工作中",
-  done: "已完成",
-  idle: "空闲",
-  unknown: "未知",
-};
-
-/** The word on an agent's status chip: an error says so, though its status is `blocked`; active subagents count as working. */
-export function agentStatusLabel(a: { status: AgentStatus; errored?: boolean; subagentsWorking?: number }): string {
-  if (a.errored) return "出错了";
-  if (a.status !== "blocked" && a.status !== "working" && (a.subagentsWorking ?? 0) > 0) {
-    return "子 agent 工作中";
-  }
-  return statusLabel[a.status];
-}
+export { statusLabel, agentStatusLabel } from "./agent-status";
 
 /** Space swatches share the new palette without changing group assignment. */
 export function spaceColors(name: string, dark: boolean, hash: (s: string) => number): { fg: string; bg: string } {

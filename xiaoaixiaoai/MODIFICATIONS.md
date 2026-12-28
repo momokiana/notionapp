@@ -2,6 +2,11 @@
 
 Base: the complete Crosery/herdr-pocket `v0.1.5` source at `3b7d070e37ae6c8dc65547e77f983b95dae957f6`. Original copyright, license and notices remain intact. This is not a new official upstream release.
 
+## v0.3.16
+
+- Ames 2.0 stage ten joins conversation history, current desktop activity and verified follow-up events. Host readers track the original session and distinguish pending delivery, accepted input, progress and a completed answer.
+- Android uses Expo Updates with a public verification certificate and a paired HTTPS relay. The release runner can ship a signed JS and asset update independently of the APK, relay and hosts. See [Android OTA](docs/android-ota.md).
+
 ## v0.3.15
 
 - Includes the Ames 2.0 changes described below. Paired hosts make eligible sessions available to the assistant. An explicit request in the owner's current conversation can send an ordinary message to a verified original session. Drafting and background events do not send messages.

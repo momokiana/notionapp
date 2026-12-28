@@ -52,8 +52,16 @@ export async function queueWith(rpc: Rpc, input: QueueInput, fresh: () => boolea
     const thread = object(info?.thread);
     if (thread?.id !== threadId || thread.name !== name || typeof thread.cwd !== "string" ||
         normalizeCwd(thread.cwd) !== normalizeCwd(cwd)) return "mismatch";
+    // A standalone app-server may not have loaded the thread. Never load it.
+    // A conflicting live observation vetoes even a verified local completion.
+    if (thread.status !== undefined) {
+      const status = object(thread.status);
+      if ((status?.type !== "idle" && status?.type !== "notLoaded") ||
+          (status.activeFlags !== undefined && (!Array.isArray(status.activeFlags) || status.activeFlags.length))) return "mismatch";
+    }
     const page = object(await rpc("thread/queue/list", { threadId, limit: 1 }));
     if (!Array.isArray(page?.data)) return "unavailable";
+    if (page.threadId !== undefined && page.threadId !== threadId) return "mismatch";
     if (page.data.length || page.nextCursor != null) return "busy";
     if (!fresh()) return "mismatch";
     attempted = true;
@@ -62,7 +70,9 @@ export async function queueWith(rpc: Rpc, input: QueueInput, fresh: () => boolea
     }));
     const queued = object(ack?.queuedSubmission);
     const part = Array.isArray(queued?.input) && queued.input.length === 1 ? object(queued.input[0]) : undefined;
-    if (!isRuntimeId(queued?.id) || queued?.clientUserMessageId !== requestId ||
+    if ((ack?.threadId !== undefined && ack.threadId !== threadId) ||
+        (queued?.threadId !== undefined && queued.threadId !== threadId) ||
+        !isRuntimeId(queued?.id) || queued?.clientUserMessageId !== requestId ||
         part?.type !== "text" || part.text !== text) return "unknown";
     return "queued";
   } catch {

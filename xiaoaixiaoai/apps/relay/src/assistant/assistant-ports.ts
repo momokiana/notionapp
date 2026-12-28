@@ -23,6 +23,8 @@ import type { AppointmentScope } from "./appointment-scope.ts";
 import type { AppointmentSlot } from "./personal-schedule.ts";
 import type { SourceChoice } from "./personal-proposal.ts";
 import type { VoiceMood } from "./speech.ts";
+import type { Consultation, PublicationLinks } from "./conversation-timeline.ts";
+import type { NoticeHeading, NoticeReply, ReviewedNotice } from "./notice-evidence.ts";
 
 export interface AssistantHost {
   devices(): Device[];
@@ -75,9 +77,6 @@ export interface AssistantOptions {
   /** This many agents stopping within the window are reported once, together. */
   batchSize?: number;
   batchWindowMs?: number;
-  /** How long a stopped agent waits for its subagents before it is reported anyway. */
-  subagentWaitMs?: number;
-  subagentPollMs?: number;
   wakeTimeoutMs?: number;
   blockedWakeTimeoutMs?: number;
   wakesPerHour?: number;
@@ -127,6 +126,8 @@ export interface Turn {
   projectScope?: ProjectScope;
   /** Clickable references seen in this foreground read. Not send receipts. */
   sources?: BriefSource[];
+  consulted?: Map<string, Consultation>;
+  noticeReplies?: Map<string, NoticeReply>;
   occasion: Occasion;
   actions: Pick<AssistantAction, "kind" | "state">[];
   userText?: string;
@@ -152,7 +153,14 @@ export type RunModel = (
     onDraft?: (text: string, steps: string[]) => void;
     /** Only these tools exist for this run. */
     allow?: Set<string>;
-    proactive?: { targets: { agent: Agent; version: number }[]; current: () => boolean; evidenceOnly?: boolean };
+    proactive?: {
+      targets: { agent: Agent; version: number }[];
+      current: () => boolean;
+      evidenceOnly?: boolean;
+      event: string;
+      heading?: NoticeHeading;
+      reply?: NoticeReply;
+    };
     maxRounds?: number;
     supervision?: Supervision;
   },
@@ -161,7 +169,10 @@ export type RunModel = (
   steps: string[];
   tools: string[];
   sources?: BriefSource[];
+  notice?: ReviewedNotice;
   replyOrigin?: AssistantItem["replyOrigin"];
+  publication?: PublicationLinks;
+  consulted?: Consultation[];
   dialogue?: AssistantItem["dialogue"];
   mood?: VoiceMood;
   /** Recheck the quoted source at deferred voice transcript publication. */

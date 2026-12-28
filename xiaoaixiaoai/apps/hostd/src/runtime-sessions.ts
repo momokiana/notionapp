@@ -49,12 +49,15 @@ export type {
 
 const RUNTIMES: readonly SessionRuntime[] = ["dsh", "codex", "antigravity"];
 
+function sessionPolicy(adapter: RuntimeAdapter) {
+  return { codexDesktop: adapter instanceof CodexDesktopRuntime, allowAntigravitySend: adapter.sendEnabled === true };
+}
+
 export interface UnifiedRuntimeEntry {
   runtime: SessionRuntime;
   projectId: string;
   projectTitle: string;
   session: RuntimeSession;
-  sendConfigured: boolean;
 }
 
 export class RuntimeSessions {
@@ -118,20 +121,11 @@ export class RuntimeSessions {
               if (page.view !== "sessions") break;
               for (const entry of page.entries) {
                 if (entry.archived || entry.project.id === DSH_ARCHIVE) continue;
-                const s = entry.session;
-                const allowRtSend = runtime !== "antigravity" || adapter.sendEnabled === true;
-                const sendConfigured =
-                  allowRtSend &&
-                  (s.canSend ||
-                    ((runtime === "codex" || runtime === "antigravity") &&
-                      adapter.sendEnabled === true &&
-                      (s.state === "running" || s.state === "attention")));
                 collected.push({
                   runtime,
                   projectId: entry.project.id,
                   projectTitle: entry.project.title,
-                  session: s,
-                  sendConfigured,
+                  session: entry.session,
                 });
               }
               if (!page.next) break;
@@ -161,28 +155,19 @@ export class RuntimeSessions {
                     projectId: entry.project.id,
                     projectTitle: entry.project.title,
                     session: entry.session,
-                    sendConfigured: entry.session.canSend,
                   });
                 }
               }
             }
           } else {
-            const allowRtSend = runtime !== "antigravity" || adapter.sendEnabled === true;
-            const list = projects(runtime, await adapter.list(), allowRtSend);
+            const list = projects(runtime, await adapter.list(), sessionPolicy(adapter));
             for (const project of list) {
               for (const s of project.sessions) {
-                const sendConfigured =
-                  allowRtSend &&
-                  (s.canSend ||
-                    ((runtime === "codex" || runtime === "antigravity") &&
-                      adapter.sendEnabled === true &&
-                      (s.state === "running" || s.state === "attention")));
                 collected.push({
                   runtime,
                   projectId: project.id,
                   projectTitle: project.title,
                   session: s,
-                  sendConfigured,
                 });
               }
             }
@@ -206,11 +191,10 @@ export class RuntimeSessions {
       RUNTIMES.flatMap((runtime) => {
         const adapter = this.adapters[runtime];
         if (!adapter) return [];
-        const allowRtSend = runtime !== "antigravity" || adapter.sendEnabled === true;
         return [
           Promise.resolve()
             .then(() => adapter.list())
-            .then((ps) => ({ runtime, online: true, projects: projects(runtime, ps, allowRtSend) }))
+            .then((ps) => ({ runtime, online: true, projects: projects(runtime, ps, sessionPolicy(adapter)) }))
             .catch(() => ({ runtime, online: false, projects: [] as RuntimeProject[] })),
         ];
       }),
@@ -399,7 +383,7 @@ export class RuntimeSessions {
     return sanitizeDetail(
       runtime,
       raw as unknown as Record<string, unknown>,
-      runtime === "antigravity" && adapter.sendEnabled === true,
+      sessionPolicy(adapter),
     );
   }
 

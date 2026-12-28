@@ -4,13 +4,12 @@ import {
   RUNTIME_DETAIL_LIMIT,
   type RuntimePendingQuestion,
   type RuntimeQuestionItem,
-  type RuntimeSession,
   type RuntimeSessionDetail,
   type RuntimeSessionMessage,
   type SessionRuntime,
 } from "@xiaoaixiaoai/protocol";
 import { row, label } from "./runtime-input.ts";
-import { states, sessionTelemetry, subagentCounts } from "./runtime-catalog.ts";
+import { sessionActivity, states, sessionTelemetry, subagentCounts, type SessionPolicy } from "./runtime-catalog.ts";
 
 function clipMessageText(value: unknown, max = 64_000): string {
   if (typeof value !== "string") return "";
@@ -21,7 +20,7 @@ function clipMessageText(value: unknown, max = 64_000): string {
 export function sanitizeDetail(
   runtime: SessionRuntime,
   raw: Record<string, unknown>,
-  allowAntigravitySend = false,
+  policy: SessionPolicy = {},
 ): RuntimeSessionDetail {
   const project = row(raw.project);
   const session = row(raw.session);
@@ -39,7 +38,7 @@ export function sanitizeDetail(
     typeof project.title === "string" && !/[/\\\uD800-\uDFFF]/u.test(project.title)
       ? label(project.title, "未命名项目")
       : "未命名项目";
-  const canSend = (runtime !== "antigravity" || allowAntigravitySend) && session.canSend === true;
+  const activity = sessionActivity(runtime, session, policy);
   const rawMessages = Array.isArray(raw.messages) ? raw.messages.slice(-RUNTIME_DETAIL_LIMIT) : [];
   const messages: RuntimeSessionMessage[] = [];
   for (const item of rawMessages) {
@@ -110,7 +109,7 @@ export function sanitizeDetail(
     if (questions.length) {
       pendingQuestions.push({
         callId: qWrap.callId.slice(0, 128),
-        state: runtime === "antigravity" && !canSend ? "readonly" : qWrap.state,
+        state: runtime === "antigravity" && !activity.canSend ? "readonly" : qWrap.state,
         questions,
       });
     }
@@ -125,8 +124,7 @@ export function sanitizeDetail(
     session: {
       id: session.id,
       title: label(session.title, "未命名会话"),
-      state: session.state as RuntimeSession["state"],
-      canSend,
+      ...activity,
       ...sessionTelemetry(session),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
       ...subagentCounts(session),

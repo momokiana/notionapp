@@ -1,6 +1,5 @@
 import type {
   Agent,
-  AgentStatus,
   ConvEvent,
   RuntimeQuestionAnswerItem,
   RuntimeQuestionItem,
@@ -9,15 +8,7 @@ import type {
 } from "@xiaoaixiaoai/protocol";
 import { encodeRuntimeSessionKey, type UnifiedRuntimeEntry } from "./runtime-sessions.ts";
 
-export interface RuntimeAgentState {
-  status: AgentStatus;
-  since: number;
-  turn: number;
-  seenTurn: number;
-  subagentsWorking?: number;
-  /** First timestamp an active session polled idle, used to debounce transient working -> idle flashes. */
-  idleSince?: number;
-}
+export { nextRuntimeState, type RuntimeAgentState } from "./runtime-state.ts";
 
 /** Tracks monotonic stringified numeric `pos` values and stable timestamps for runtime session messages. */
 export class RuntimeEventSeqTracker {
@@ -99,57 +90,6 @@ export class RuntimeEventSeqTracker {
   clear(): void {
     this.seqBySession.clear();
   }
-}
-
-/** Derive unified `Agent` status + turn counters from a runtime session's state transitions. */
-export function nextRuntimeState(
-  prev: RuntimeAgentState | undefined,
-  state: UnifiedRuntimeEntry["session"]["state"],
-  now: number,
-  updatedAt?: number,
-  subagentsWorking = 0,
-  idleGraceMs = 0,
-): RuntimeAgentState {
-  const mapped: AgentStatus = state === "attention" ? "blocked" : state === "running" ? "working" : "idle";
-  const hasWorkingSubs = subagentsWorking > 0;
-  if (!prev) {
-    return {
-      status: mapped,
-      since: updatedAt ?? now,
-      turn: mapped === "working" || hasWorkingSubs ? 1 : 0,
-      seenTurn: 0,
-      subagentsWorking,
-    };
-  }
-  let turn = prev.turn;
-  const seenTurn = prev.seenTurn;
-  let status: AgentStatus = mapped;
-  const wasBusy = prev.status === "working" || (prev.subagentsWorking ?? 0) > 0;
-  const nowBusy = mapped === "working" || hasWorkingSubs;
-  if (wasBusy && mapped === "idle" && !hasWorkingSubs && idleGraceMs > 0) {
-    const idleSince = prev.idleSince ?? now;
-    if (now - idleSince < idleGraceMs) {
-      return {
-        ...prev,
-        idleSince,
-      };
-    }
-  }
-  if (nowBusy && !wasBusy) {
-    turn++;
-  } else if (mapped === "idle" && (wasBusy || prev.status === "done")) {
-    if (wasBusy && turn === 0) turn = 1;
-    status = seenTurn >= turn ? "idle" : "done";
-  }
-  const prevEff: AgentStatus = prev.status === "blocked" ? "blocked" : (prev.subagentsWorking ?? 0) > 0 ? "working" : prev.status;
-  const nextEff: AgentStatus = status === "blocked" ? "blocked" : hasWorkingSubs ? "working" : status;
-  return {
-    status,
-    since: nextEff === prevEff ? prev.since : now,
-    turn,
-    seenTurn,
-    subagentsWorking,
-  };
 }
 
 /** Format recent messages and pending questions as plain text for `terminal.read` fallback callers. */

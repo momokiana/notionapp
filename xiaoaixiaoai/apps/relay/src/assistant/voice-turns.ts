@@ -48,6 +48,8 @@ export class VoiceTurns {
   // A transcript may be committed only after playback. Link a brief to that
   // exact utterance, never to an interrupted phrase or the next speaker.
   private voiceSource?: Pick<AssistantItem, "sources" | "replyOrigin" | "dialogue"> & {
+    publication?: Awaited<ReturnType<RunModel>>["publication"];
+    consulted?: Awaited<ReturnType<RunModel>>["consulted"];
     aside?: string;
     cueLength: number;
     citationCurrent?: () => boolean;
@@ -78,7 +80,7 @@ export class VoiceTurns {
       this.ports.context.speechCheck(run.dialogue.deviceId, request, run.aside ?? run.text);
     this.voiceSource = { request, signal, turnId, text: say, sources: run.sources, replyOrigin: run.replyOrigin,
       dialogue: run.dialogue, citationCurrent: run.citationCurrent, current, onWithdraw, aside: run.aside,
-      cueLength: cue.length };
+      cueLength: cue.length, publication: run.publication, consulted: run.consulted };
     return { say, keep: run.keep ?? "" };
   }
 

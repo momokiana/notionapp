@@ -1,4 +1,4 @@
-import type { Agent, AssistantItem } from "@xiaoaixiaoai/protocol";
+import { effectiveAgentStatus, type Agent, type AssistantItem } from "@xiaoaixiaoai/protocol";
 import type { Llm } from "./llm.ts";
 import type { RunModel } from "./assistant-ports.ts";
 import type { Permissions } from "./permissions.ts";
@@ -11,6 +11,7 @@ type Admission = {
   owner: string;
   versions: ReadonlyMap<string, number>;
   retired?: Set<string>;
+  restricted?: true;
   model: Llm | undefined;
   memory?: number;
   ledger?: string;
@@ -50,7 +51,8 @@ export class Capabilities {
   historyScope(item: AssistantItem, dependencies?: readonly string[]) {
     const entry = this.admitted.get(item);
     if (!entry || entry.actor !== entry.owner || !this.currentScope(item, dependencies)) return;
-    return { actor: entry.actor, versions: entry.versions, memory: entry.memory !== undefined, ledger: entry.ledger };
+    return { actor: entry.actor, versions: entry.versions, memory: entry.memory !== undefined,
+      ledger: entry.ledger, restricted: entry.restricted };
   }
 
   // A privacy setting can change twice in one await, including off → on
@@ -142,7 +144,10 @@ export class Capabilities {
     const authorize = (name: string, input: unknown): Record<string, unknown> => {
       validate();
       const policy = catalog.get(name);
-      if (question && !policy?.history) p.isolate(question);
+      if (question && entry && !policy?.history) {
+        entry.restricted = true;
+        if (!policy || policy.service === "memory" || policy.service === "ledger") p.isolate(question);
+      }
       const def = policy?.definition;
       if (!def) throw new Error("没有此项授权。请核对本轮可用工具。");
       if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("工具参数应为对象。");
@@ -161,7 +166,8 @@ export class Capabilities {
     };
     const directory = agents.map(a => {
       const link = projectFor(links, a);
-      return { key: a.key, project: link?.project, role: link?.role, title: a.title, status: a.status,
+      return { key: a.key, project: link?.project, role: link?.role, title: a.title, status: effectiveAgentStatus(a),
+        observation: a.observation, canSend: a.canSend,
         follow: !!p.permissions.check(a, "follow", versions.get(a.key)) };
     });
     return {

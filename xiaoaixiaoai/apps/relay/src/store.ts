@@ -381,7 +381,8 @@ export class Store {
   // Assistant thread, reminders and notices: opaque JSON rows owned by assistant/.
 
   putAssistantItem(id: string, ts: number, value: unknown): void {
-    this.db.prepare("INSERT OR REPLACE INTO assistant_items (id, ts, json) VALUES (?, ?, ?)").run(id, ts, JSON.stringify(value));
+    this.db.prepare("INSERT INTO assistant_items (id, ts, json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, json=excluded.json")
+      .run(id, ts, JSON.stringify(value));
   }
 
   /** Replace a set of transcript rows as one edit, including exact
@@ -402,7 +403,7 @@ export class Store {
 
   /** Newest `limit` items, oldest first. */
   listAssistantItems<T>(limit: number): T[] {
-    const rows = this.db.prepare("SELECT json FROM assistant_items ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as Array<{ json: string }>;
+    const rows = this.db.prepare("SELECT json FROM assistant_items ORDER BY ts DESC, rowid DESC LIMIT ?").all(limit) as Array<{ json: string }>;
     return rows.reverse().map((r) => JSON.parse(r.json) as T);
   }
 
@@ -413,7 +414,7 @@ export class Store {
   /** Keeps the newest `keep` items. */
   pruneAssistantItems(keep: number): void {
     this.db
-      .prepare("DELETE FROM assistant_items WHERE id NOT IN (SELECT id FROM assistant_items ORDER BY ts DESC, id DESC LIMIT ?)")
+      .prepare("DELETE FROM assistant_items WHERE id NOT IN (SELECT id FROM assistant_items ORDER BY ts DESC, rowid DESC LIMIT ?)")
       .run(keep);
   }
 

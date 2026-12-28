@@ -8,6 +8,7 @@ import { Button, Dialog, Portal, Text } from "react-native-paper";
 import { router } from "expo-router";
 import { checkForUpdate, currentVersion, downloadUpdate, useNewRelease, useUpdate } from "../lib/update";
 import { useSettings } from "../lib/store";
+import { checkForOta } from "../lib/ota";
 import { Mascot } from "./Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -17,6 +18,13 @@ export function UpdatePrompt() {
   const release = useNewRelease();
   const phase = useUpdate((s) => s.phase);
   const prompted = useSettings((s) => s.updatePrompted);
+  const server = useSettings((s) => s.hydrated && s.deviceId ? s.server : null);
+
+  useEffect(() => {
+    void checkForOta();
+    const sub = AppState.addEventListener("change", (st) => st === "active" && void checkForOta());
+    return () => sub.remove();
+  }, [server]);
 
   useEffect(() => {
     void checkForUpdate();

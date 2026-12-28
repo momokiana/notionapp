@@ -1,6 +1,7 @@
 import { OFFLINE } from "./runtime-errors.ts";
 import {
   isRuntimeId,
+  sanitizeRuntimeObservation,
   type ModelQuota,
   type QuotaWindow,
   type RuntimeProject,
@@ -10,6 +11,31 @@ import {
 import { row, label } from "./runtime-input.ts";
 
 export const states = new Set(["running", "idle", "inactive", "attention", "unknown"]);
+
+export interface SessionPolicy {
+  codexDesktop?: boolean;
+  allowAntigravitySend?: boolean;
+}
+
+/** Catalog and transcript must project the same source evidence. Only the
+ * configured desktop adapter can supply desktop lifecycle events. */
+export function sessionActivity(
+  runtime: SessionRuntime,
+  raw: Record<string, unknown>,
+  policy: SessionPolicy,
+): Pick<RuntimeSession, "state" | "canSend" | "observation"> {
+  const state = raw.state as RuntimeSession["state"];
+  const canSend = (runtime !== "antigravity" || policy.allowAntigravitySend === true) && raw.canSend === true;
+  if (runtime !== "codex" || !policy.codexDesktop) return { state, canSend: canSend && state !== "unknown" };
+  const observation = sanitizeRuntimeObservation(raw.observation) ?? { source: "codexDesktop", phase: "unknown" };
+  const phase = observation.phase;
+  return {
+    observation,
+    state: phase === "running" ? "running" : phase === "waiting" ? "attention" : phase === "unknown" ? "unknown" : "idle",
+    canSend: canSend && state === "idle" && phase === "completed",
+  };
+}
+
 function sanitizeQuotaWindow(raw: unknown): QuotaWindow | undefined {
   const w = row(raw);
   if (!w || typeof w.remainingPercent !== "number" || !Number.isFinite(w.remainingPercent)) return undefined;
@@ -86,7 +112,7 @@ export function subagentCounts(raw: Record<string, unknown>): { subagents?: numb
 }
 
 /** Never accept paths, history, prompts, or executable values returned by a bridge. */
-export function projects(runtime: SessionRuntime, value: unknown, allowAntigravitySend = false): RuntimeProject[] {
+export function projects(runtime: SessionRuntime, value: unknown, policy: SessionPolicy = {}): RuntimeProject[] {
   if (!Array.isArray(value) || value.length > 20) throw OFFLINE();
   const projectIds = new Set<string>();
   let count = 0;
@@ -110,8 +136,7 @@ export function projects(runtime: SessionRuntime, value: unknown, allowAntigravi
       return {
         id: s.id,
         title: label(s.title, "未命名会话"),
-        state: s.state as RuntimeSession["state"],
-        canSend: (runtime !== "antigravity" || allowAntigravitySend) && s.canSend === true,
+        ...sessionActivity(runtime, s, policy),
         ...sessionTelemetry(s),
         ...(typeof s.updatedAt === "number" && Number.isSafeInteger(s.updatedAt) && s.updatedAt > 0
           ? { updatedAt: s.updatedAt }

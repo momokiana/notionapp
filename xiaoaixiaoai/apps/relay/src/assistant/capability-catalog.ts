@@ -108,7 +108,7 @@ export function catalogFor(scope: { active: boolean; supervision: boolean; allow
 // Discovery only controls schema size. It never grants a capability, reads
 // business data or changes a prepared plan. Event scopes have no discovery.
 const initial = new Set(["load_tools", "search_execution", "read_execution", "search_work", "list_reminders",
-  "search_conversation", "review_projects", "search_memories", "remember_fact"]);
+  "search_conversation", "read_agent", "list_agents", "review_projects", "search_memories", "remember_fact"]);
 
 export function toolMenu(catalog: ReturnType<typeof catalogFor>) {
   const visible = new Set(initial);

@@ -48,6 +48,7 @@ interface XiaoaiNativeModule {
   testNotice(title: string, body: string): void;
   /** In-app update (absent in builds before it existed). */
   appVersion?(): string | null;
+  otaServer?(): string | null;
   /** `sha256`: the APK's expected hash, or "" when unknown. */
   downloadUpdate?(url: string, fileName: string, size: number, sha256: string): Promise<string>;
   cancelUpdate?(): void;

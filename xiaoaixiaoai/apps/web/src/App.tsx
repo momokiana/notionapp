@@ -87,8 +87,8 @@ const VERDICT_LABELS: Record<string, string> = {
 
 function noticeVerdictMeta(n?: AssistantItem["notice"]): { key: string; label: string; subject: string } {
   if (!n) return { key: "reminder", label: "进展汇报", subject: "进度通知" };
-  const key = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "done" ? "ok" : n.kind === "progress" ? "working" : "reminder");
-  const label = n.stage?.trim() || VERDICT_LABELS[key] || "进展汇报";
+  const key = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "progress" ? "working" : "reminder");
+  const label = n.stage?.trim() || (!n.verdict && n.kind === "done" ? "本轮结束" : VERDICT_LABELS[key]) || "进展汇报";
   const parts = n.title.split(" · ");
   const subject = parts.length > 1 ? parts[0]! : n.title || "进展汇报";
   return { key, label, subject };

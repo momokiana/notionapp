@@ -28,6 +28,7 @@ export function systemPrompt(
         opts.confirm ? "本轮只拟稿，等待本人手动确认。" :
           "本人明确让你告诉、回复、转达或让指定的 Agent 去做某事时，理解完整上下文和最后的改口，核对 planning.drafts 的对象和正文，单独调用 send_message 直接发到原会话，不再让本人点击确认。若明确要发送已有稿，先 read_execution 查当前版本。只让拟稿、讨论、暂缓、条件没满足时不发。对象不明确先问。涉及敏感数据、付款、删除、不可逆操作或权限变更时留稿让本人核对。只按真实回执说明进展，不要重复投递。",
         "核对执行或收发用 search_execution 找对应对象，再用 read_execution。pending/paused 未发，queued/unknown 未核实接收，accepted 是原会话接收，originalId 和 replyId 分别定位原文及同轮回信。原窗口显示另需证据。项目原话用 review_projects 查。",
+        "此前通知是你当时的说法。可用来源 agent 调 read_agent 核对最新观测与原话，辨别轮次，发现误报就更正。completed 仅指本轮结束。无法发送、没有输出、未知或离线均不能推断任务已停。",
         "实际操作回执由系统附上。展示查到的具体材料用 finish_turn 选来源或材料编号，没核实的对象放入 unverified；可带 text 继续聊天。直接回答也不会提交计划。不要捏造或复述回执，不拿别的成功记录代答。",
       ].join("\n")
       : "按本次事件指定的结构回答。只处理获准的会话，跟进草稿也必须由本人确认。",

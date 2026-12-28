@@ -15,6 +15,7 @@ const hooks = registerHooks({
   },
 });
 const { mockAssistant: demo, mockLink } = await import("../src/lib/mock.ts");
+const { agentStatusLabel } = await import("../src/theme/agent-status.ts");
 hooks.deregister();
 
 test("the offline demo controls only the selected work version and never replays it on resume", () => {
@@ -58,6 +59,42 @@ function fixture(t) {
   };
   return { say, latest, call };
 }
+
+test("the status chip reports the turn evidence without converting it into task success", () => {
+  const observation = { source: "codexDesktop", turnId: "one", startedAt: 10, at: 20 };
+  const label = (status, phase, subagentsWorking = 0) =>
+    agentStatusLabel({ status, observation: { ...observation, phase }, subagentsWorking });
+  assert.equal(label("working", "running"), "运行中");
+  assert.equal(label("blocked", "waiting", 1), "等待输入");
+  assert.equal(label("done", "completed"), "本轮结束");
+  assert.equal(label("done", "interrupted"), "本轮中断");
+  assert.equal(label("idle", "interrupted"), "本轮中断");
+  assert.equal(label("unknown", "unknown"), "运行状态未知");
+  assert.equal(label("done", "completed", 1), "子 agent 工作中");
+  assert.equal(label("working", "interrupted", 1), "子 agent 工作中");
+  assert.equal(agentStatusLabel({ status: "blocked", errored: true }), "出错了");
+  assert.equal(agentStatusLabel({ status: "done" }), "本轮结束");
+});
+
+test("mock desktop observations agree with the original turn and do not enable dispatch", async t => {
+  const { call } = fixture(t);
+  const { agents } = await call("agents.list");
+  const agent = agents.find(a => a.observation?.source === "codexDesktop");
+  const page = await call("session.events", { agent: agent.key }, agent.deviceId);
+  assert.deepEqual(page.observation, agent.observation);
+  assert.equal(page.events.at(-1).turnId, agent.observation.turnId);
+  assert.equal(page.canSend, false);
+  await assert.rejects(call("terminal.send", { agent: agent.key, text: "测试" }, agent.deviceId), /仅支持查看/);
+  const list = await call("runtimeSessions.list", {}, agent.deviceId);
+  const { id, sessions: [session] } = list.projects.find(p => p.runtime === "codex");
+  const detail = await call("runtimeSessions.detail", {
+    runtime: "codex", projectId: id, sessionId: session.id,
+  }, agent.deviceId);
+  assert.deepEqual(detail.session, session);
+  assert.equal(detail.session.observation.phase, "running");
+  assert.deepEqual(detail.messages.map(m => [m.role, m.turnId]), Array(2).fill(["user", session.observation.turnId]));
+  assert.equal(detail.session.canSend, false);
+});
 
 test("demo speech cannot use an invented section or a different body", t => {
   const { say } = fixture(t);

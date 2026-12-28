@@ -10,6 +10,8 @@ import { Capabilities, CHANGED, UNAVAILABLE } from "./capabilities.ts";
 import { styleMaterial, systemPrompt } from "./prompts.ts";
 import { clip, splitScript } from "./speech.ts";
 import { auditReply } from "./reply-audit.ts";
+import { noticeEvidence, type NoticeReply } from "./notice-evidence.ts";
+import { VERDICT_META } from "./notice-highlights.ts";
 import { isSourceChoice } from "./work-sources.ts";
 import { ChoiceRequired } from "./tool-choice.ts";
 
@@ -46,10 +48,15 @@ export class ModelTurn {
     try {
       const { capabilities, profile, replyMode } = this.ports;
       const access = capabilities.open(opts, signal);
+      const proactive = opts.proactive;
+      const replies = new Map<string, NoticeReply>();
+      if (proactive?.reply) replies.set(proactive.reply.source.agent, proactive.reply);
       const turn: Turn = {
         question: opts.question, userText: opts.userText, signal, occasion: opts.occasion,
         actions, supervision: opts.supervision, versions: access.versions,
         recipients: access.recipients, projectScope: access.scope, sources,
+        consulted: opts.question ? new Map() : undefined,
+        noticeReplies: proactive ? replies : undefined,
       };
       owner = opts.question && this.ports.open(opts.userText!, opts.question, opts.owner!,
         opts.presentation, signal, access.versions, access.check);
@@ -60,17 +67,24 @@ export class ModelTurn {
       const history = [...messages];
       const notice = async (text: string) => {
         const data: unknown = JSON.parse(text);
-        if (!data || typeof data !== "object" || !("verdict" in data) || data.verdict === "skip")
+        if (!proactive || !data || typeof data !== "object" || !("verdict" in data) ||
+            typeof data.verdict !== "string" || !Object.hasOwn(VERDICT_META, data.verdict))
           return result('{"verdict":"skip"}');
-        if (opts.proactive?.evidenceOnly) return result(JSON.stringify({ verdict: data.verdict }));
-        observations.push({ name: "event", result: JSON.stringify(messages) });
+        if (proactive.evidenceOnly) return result(JSON.stringify({ verdict: data.verdict }));
+        const agents = proactive.targets.map(t => t.agent);
+        const statusEvent = ["blocked", "turn_ended", "status_change"].includes(proactive.event);
+        const evidence = agents.some(a => a.observation) || (statusEvent && !replies.size)
+          ? noticeEvidence(agents, replies, proactive.heading) : undefined;
+        const event = { name: "event", result: evidence ? proactive.event : JSON.stringify(messages) };
         const vote = await auditReply(access.llm, signal, {
-          channel: "notice", directory: access.directory, observations,
+          channel: "notice", directory: access.directory, publication: evidence?.review,
+          observations: evidence ? [event] : [...observations, event],
           style: styleMaterial(prof.personaText.trim(), prof.userCall.trim()),
         });
         access.check();
-        return result(vote.kind === "conversation" ?
-          JSON.stringify({ verdict: data.verdict, say: vote.speech, details: vote.details }) : '{"verdict":"skip"}');
+        if (vote.kind !== "conversation") return result('{"verdict":"skip"}');
+        if (evidence) return { ...result(""), notice: evidence.publish(vote) };
+        return result(JSON.stringify({ verdict: data.verdict, say: vote.speech, details: vote.details }));
       };
       const finish = (kind: Ending, speech?: Speech, input?: Record<string, unknown>) => {
         access.check();
@@ -79,7 +93,8 @@ export class ModelTurn {
           owner, deviceId: opts.owner, sources, materials, reads, immediate,
           presentation: opts.presentation,
         }, kind, speech, input);
-        return { ...result(answer.text, answer.replyOrigin), ...answer };
+        const consulted = turn.consulted?.size ? [...turn.consulted.values()] : undefined;
+        return { ...result(answer.text, answer.replyOrigin), ...answer, consulted };
       };
 
       const rounds = opts.maxRounds ?? 16;

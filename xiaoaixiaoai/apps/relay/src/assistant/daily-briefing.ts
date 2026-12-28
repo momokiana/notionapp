@@ -91,13 +91,13 @@ export class DailyBriefing {
       return target ? [target] : [];
     });
     const result = await wake.assess({
-      kind: "daily", targets,
+      kind: "daily", targets, heading: { title: "每日项目简报", stage: "简报" },
       facts: { day, zone: schedule.zone, task: "生成每日项目简报，按需查原文，区分已核实结果和待核实内容。" },
       current: () => this.schedule === schedule && available() && localDate(now(), schedule.zone).date === day,
     });
     if (!result?.current()) return;
     await emit({
-      kind: "progress", service: "daily", stage: "简报", title: "每日项目简报",
+      kind: "progress", service: "daily", stage: result.stage, title: result.title,
       body: result.body, details: result.details, verdict: result.verdict,
       grantVersions: result.grantVersions,
     }, undefined, result.sources);

@@ -3,7 +3,20 @@
     "name": "小爱小爱",
     "slug": "xiaoaixiaoai",
     "scheme": "xiaoaixiaoai",
-    "version": "0.3.15",
+    "version": "0.3.16",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://updates.invalid/v1/ota/manifest",
+      "checkAutomatically": "NEVER",
+      "fallbackToCacheTimeout": 0,
+      "codeSigningCertificate": "./assets/ota.pem",
+      "codeSigningMetadata": {
+        "keyid": "main",
+        "alg": "rsa-v1_5-sha256"
+      }
+    },
     "orientation": "portrait",
     "icon": "./assets/brand/starlight-launcher.png",
     "userInterfaceStyle": "automatic",
@@ -76,6 +89,7 @@
       "./plugins/withLegalNotices",
       "./plugins/withCleartext",
       "./plugins/withAndroidBuild",
+      "./plugins/withPairedUpdates",
       "./plugins/withOwnSigning"
     ],
     "experiments": {

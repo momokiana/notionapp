@@ -100,6 +100,28 @@ function setupAntigravityFixture(t: TestContext) {
   return { brainDir };
 }
 
+test("a quiet Antigravity transcript without a final reply cannot turn into idle or unlock sending", async t => {
+  const { brainDir } = setupAntigravityFixture(t);
+  const id = "ag-session-run-3";
+  const file = join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
+  rmSync(join(brainDir, id, ".lock"));
+  utimesSync(file, 1, 1);
+  const rt = new AntigravityRuntime({ brainDir });
+  t.after(() => rt.close());
+  const project = (await rt.list()).find(p => p.sessions.some(s => s.id === id))!;
+  assert.equal(project.sessions[0]!.state, "unknown");
+  const page = await rt.detail(project.id, id);
+  assert.equal(page.session.state, "unknown");
+  assert.equal(page.session.canSend, false);
+
+  const idle = "ag-session-idle-2";
+  const oldFile = join(brainDir, idle, ".system_generated", "logs", "transcript.jsonl");
+  writeFileSync(oldFile, "{", { flag: "a" });
+  const oldProject = (await rt.list()).find(p => p.sessions.some(s => s.id === idle))!;
+  assert.equal(oldProject.sessions.find(s => s.id === idle)!.state, "unknown");
+  assert.equal((await rt.detail(oldProject.id, idle)).session.state, "unknown");
+});
+
 test("AntigravityRuntime discovers workspaces, classifies attention/idle/running states, and exposes read-only detail", async (t) => {
   const { brainDir } = setupAntigravityFixture(t);
   const rt = new AntigravityRuntime({ brainDir });
@@ -391,6 +413,7 @@ test("AntigravityRuntime supports knownFolders, create (session/new), and interr
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
+let promptId;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -403,8 +426,10 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "ag-created-" + next } }) + "\\n");
   } else if (msg.method === "session/close") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
   } else if (msg.method === "session/cancel") {
-    // Wait briefly then acknowledge prompt cancellation cleanly.
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } }) + "\\n");
   }
 });
 `);
@@ -526,9 +551,11 @@ rl.on("line", (line) => {
     await new Promise((r) => setTimeout(r, 25));
   }
   const kinds = rt.taskEvents().filter((e) => e.requestId === reqId).map((e) => e.kind);
-  assert.deepEqual(kinds, ["attention", "stopped"]);
+  assert.deepEqual(kinds, ["attention"]);
 
   const detail = await rt.detail(proj!.id, "ag-perm-1", 20);
+  assert.equal(detail.session.state, "unknown");
+  assert.equal(detail.session.canSend, false);
   assert.equal(detail.session.model, "Gemini 4 Neon (High)");
   assert.equal(detail.session.modelQuota?.available, false);
   assert.equal(detail.session.modelQuota?.plan, "Google AI Ultra");

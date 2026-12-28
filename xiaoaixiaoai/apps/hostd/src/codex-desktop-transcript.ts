@@ -1,0 +1,238 @@
+import { createHash } from "node:crypto";
+import {
+  isRuntimeId, type RuntimeObservation, type RuntimeSessionMessage,
+} from "@xiaoaixiaoai/protocol";
+import { row } from "./runtime-input.ts";
+
+export interface Transcript {
+  messages: RuntimeSessionMessage[];
+  observation: RuntimeObservation;
+  ready: boolean;
+  running: boolean;
+  /** Includes the latest scoped input, which does not change the lifecycle. */
+  through: number;
+}
+
+export function unknownTranscript(): Transcript {
+  return {
+    observation: { source: "codexDesktop", phase: "unknown" },
+    messages: [], ready: false, running: false, through: 0,
+  };
+}
+
+export interface LogPosition { offset: number; length: number; digest: string }
+export interface DesktopRecord extends LogPosition {
+  id: string;
+  role: "user" | "assistant";
+  turnId: string;
+  ts: number;
+  clientId?: string;
+  partial?: boolean;
+  truncated?: boolean;
+}
+
+interface Input {
+  text: string;
+  partial?: boolean;
+  clientId?: string;
+  itemId?: string;
+}
+
+// Whitelist public chat content only. Never project arbitrary tool output,
+// reasoning or the internal metadata around a delegation.
+function userInput(p: Record<string, unknown>, thread: string, turn: string): Input | undefined {
+  if (p.type === "user_message") {
+    if (typeof p.message !== "string" || !p.message.trim()) return { text: "（非文字消息）", partial: true };
+    return { text: p.message, partial: [p.images, p.local_images].some(v => Array.isArray(v) && v.length > 0) };
+  }
+  if (p.type !== "item_completed") return;
+  const item = row(p.item);
+  if (item?.type === "UserMessage") {
+    if (p.thread_id !== thread || p.turn_id !== turn || !Array.isArray(item.content)) {
+      throw new Error("Unverified desktop input");
+    }
+    const parts: string[] = [];
+    for (const entry of item.content) {
+      const part = row(entry);
+      if (part?.type === "text" && typeof part.text === "string") parts.push(part.text);
+    }
+    const text = parts.join("");
+    return {
+      text: text.trim() ? text : "（非文字消息）",
+      partial: !text.trim() || parts.length !== 1 || item.content.length !== 1,
+      clientId: isRuntimeId(item.client_id) ? item.client_id : undefined,
+      itemId: isRuntimeId(item.id) ? item.id : undefined,
+    };
+  }
+  if (p.thread_id === thread && p.turn_id === turn &&
+      item?.type === "FunctionCallOutput" && item.namespace === "codex_app" && item.kind === "delegation" &&
+      (item.name === "create_thread" || item.name === "send_message_to_thread") && typeof item.output === "string") {
+    const delegated = /<input>([\s\S]*)<\/input>\s*<\/codex_delegation>\s*$/.exec(item.output);
+    if (delegated) return { text: delegated[1]! };
+  }
+}
+
+export function recordText(thread: string, ref: DesktopRecord, event: unknown) {
+  const p = row(row(event)?.payload);
+  if (!p) return;
+  if (ref.role === "user") return userInput(p, thread, ref.turnId)?.text;
+  if (p.type === "task_complete" && p.turn_id === ref.turnId && typeof p.last_agent_message === "string") {
+    return p.last_agent_message;
+  }
+}
+
+interface InputProof {
+  count: number;
+  native: boolean;
+  ordered: boolean;
+}
+
+/** Pure, ordered projection shared by in-memory replay and the append-only
+ * reader. The display tail has a size limit. Receipt evidence does not. */
+export class DesktopProjection {
+  private readonly thread: string;
+  private readonly limit: number;
+  private readonly segment?: string;
+  private readonly messages: RuntimeSessionMessage[] = [];
+  readonly records: DesktopRecord[] = [];
+  private readonly proofs = new Map<string, InputProof>();
+  private readonly ids = new Map<string, string>();
+  private readonly occurrences = new Map<string, number>();
+  private turn?: Required<RuntimeObservation>;
+  private latest = 0;
+  start?: LogPosition;
+
+  constructor(thread: string, limit = Infinity, segment?: string) {
+    this.thread = thread;
+    this.limit = limit;
+    this.segment = segment;
+  }
+
+  /** A complete single legacy input is still supported. Multiple inputs
+   * require distinct, scoped native items and client IDs in physical order. */
+  verifiable(turnId: string): boolean {
+    const proof = this.proofs.get(turnId);
+    return !!proof && proof.ordered && (proof.count === 1 || (proof.count > 1 && proof.native));
+  }
+
+  private conflict(turnId: string) {
+    const proof = this.proofs.get(turnId);
+    if (proof) proof.ordered = false;
+  }
+
+  private claim(key: string, turnId: string) {
+    const prior = this.ids.get(key);
+    if (prior) {
+      this.conflict(prior);
+      this.conflict(turnId);
+    } else this.ids.set(key, turnId);
+  }
+
+  // A new start can re-establish observation after a gap. Old message anchors
+  // and requests cannot cross it, and previous turn IDs cannot be reopened.
+  gap() {
+    for (const proof of this.proofs.values()) proof.ordered = false;
+    this.messages.length = this.records.length = 0;
+    this.start = this.turn = undefined;
+    this.ids.clear();
+  }
+
+  private add(ref: LogPosition, turnId: string, role: "user" | "assistant", input: Input, ts: number) {
+    const { text, partial, clientId } = input;
+    const key = this.segment ? [this.thread, this.segment, turnId, role, text] : [this.thread, turnId, role, text];
+    const original = createHash("sha256").update(JSON.stringify(key)).digest("hex");
+    const count = this.occurrences.get(original) ?? 0;
+    this.occurrences.set(original, count + 1);
+    const id = count ? createHash("sha256").update(original + ":" + count).digest("hex") : original;
+    const meta = {
+      id, role, turnId, ts, ...(clientId ? { clientId } : {}), ...(partial ? { partial: true } : {}),
+      ...(text.length > 64_000 ? { truncated: true } : {}),
+    };
+    this.records.push({ ...ref, ...meta });
+    this.messages.push({ ...meta, text: text.slice(0, 64_000) });
+    if (this.messages.length > this.limit) this.messages.shift();
+  }
+
+  append(raw: unknown, ref: LogPosition) {
+    const event = row(raw);
+    if (!event) return this.gap();
+    if (event.type !== "event_msg") return;
+    const p = row(event.payload);
+    if (!p) return this.gap();
+    if (p.thread_id !== undefined && p.thread_id !== this.thread) throw new Error("Unverified desktop thread");
+    if (p.type === "thread_rolled_back") return this.gap();
+    const ts = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : NaN;
+    if (p.type === "task_started") {
+      if (!isRuntimeId(p.turn_id) || !(ts > 0)) return this.gap();
+      if (this.proofs.has(p.turn_id) || ts < this.latest) {
+        this.conflict(p.turn_id);
+        if (this.turn) this.conflict(this.turn.turnId);
+        return;
+      }
+      this.proofs.set(p.turn_id, {count: 0, native: true, ordered: true});
+      this.turn = {source:"codexDesktop", phase:"running", turnId:p.turn_id, startedAt:ts, at:ts};
+      this.latest = ts;
+      this.start = ref;
+      this.occurrences.clear();
+      return;
+    }
+    const turn = this.turn;
+    if (!turn) return;
+    const terminal = p.type === "task_complete" || p.type === "turn_aborted";
+    if (p.turn_id !== undefined && p.turn_id !== turn.turnId) {
+      // A known older turn's late end cannot close a newer turn. A terminal
+      // with no corresponding start cannot reassert the prior idle window.
+      if (!this.proofs.has(String(p.turn_id))) {
+        this.conflict(turn.turnId);
+        if (terminal && turn.phase !== "running") this.gap();
+      }
+      return;
+    }
+    if (terminal) {
+      if (p.turn_id !== turn.turnId || !(ts >= this.latest)) return this.gap();
+      const phase = p.type === "task_complete" ? "completed" : "interrupted";
+      if (turn.phase !== "running") {
+        if (turn.phase !== phase) this.gap();
+        this.conflict(turn.turnId);
+        return;
+      }
+      this.turn = { ...turn, phase, at: ts };
+      this.latest = ts;
+      if (phase === "completed" && typeof p.last_agent_message === "string" && p.last_agent_message.trim()) {
+        this.add(ref, turn.turnId, "assistant", { text: p.last_agent_message }, ts);
+      }
+      return;
+    }
+    const input = userInput(p, this.thread, turn.turnId);
+    if (!input) return;
+    if (turn.phase !== "running" || !(ts >= turn.startedAt)) return this.gap();
+    const proof = this.proofs.get(turn.turnId)!;
+    proof.count++;
+    if (!input.itemId || !input.clientId) proof.native = false;
+    if (input.itemId) this.claim("item:" + input.itemId, turn.turnId);
+    if (input.clientId) this.claim("client:" + input.clientId, turn.turnId);
+    if (input.partial || !input.text.trim() || input.text.length > 64_000 || ts < this.latest) proof.ordered = false;
+    this.latest = Math.max(this.latest, ts);
+    if (input.text.trim()) this.add(ref, turn.turnId, "user", input, ts);
+  }
+
+  snapshot(): Transcript {
+    const turn = this.turn;
+    if (!turn) return unknownTranscript();
+    const last = this.messages.at(-1);
+    const ready = this.verifiable(turn.turnId) && turn.phase === "completed" &&
+      last?.turnId === turn.turnId && last.role === "assistant" && !last.truncated;
+    return { messages: this.messages.map(m => ({...m})), ready, running: turn.phase === "running",
+      observation: { ...turn }, through: this.latest };
+  }
+}
+
+export function desktopTranscript(thread: string, lines: string[]): Transcript {
+  const projection = new DesktopProjection(thread);
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); } catch { event = undefined; }
+    projection.append(event, { offset: 0, length: 0, digest: "" });
+  }
+  return projection.snapshot();
+}

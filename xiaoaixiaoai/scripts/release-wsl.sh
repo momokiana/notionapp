@@ -334,6 +334,20 @@ cmd_build() {
     sum_files+=("xiaoaixiaoai-$version-android-arm64.apk")
   fi
 
+  if [ "${XIAOAI_BUILD_OTA:-0}" = "1" ]; then
+    require_env XIAOAI_OTA_ORIGIN
+    local ota_key="${XIAOAI_WSL_OTA_KEY:-$HOME/.config/xiaoaixiaoai/ota/private.pem}"
+    local ota_out="$src/dist/ota" ota_id
+    echo "==> Exporting production Android update"
+    (cd "$dst/apps/mobile" && CI=1 EXPO_OFFLINE=1 ./node_modules/.bin/expo export \
+      --platform android --max-workers 3 --output-dir "$RUN_TMP/export")
+    ota_id=$(node "$dst/scripts/ota.mjs" "$src/apps/mobile" "$RUN_TMP/export" "$ota_out" "$version" "$ota_key")
+    [[ "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
+    (cd "$ota_out/$ota_id" && sha256sum packet.json native.sha256 assets/* > SHA256SUMS)
+    printf '%s\n' "$ota_id" > "$ota_out/$version.latest"
+    echo "==> Signed Android OTA $ota_id"
+  fi
+
   if [ "$do_tarball" = "1" ]; then
     echo "==> Packing server & host bundle v$version"
     mkdir -p "$src/dist"
@@ -380,6 +394,50 @@ cmd_deploy_relay() {
   local ssh_cmd
   printf -v ssh_cmd '%q ' ssh "${ssh_args[@]}"
   local remote_stage="/root/rel-$version"
+
+  publish_ota() {
+    local ota_id
+    ota_id=$(cat "$dist/ota/$version.latest")
+    [[ "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
+    echo "==> Uploading signed OTA $ota_id"
+    rsync -a -e "$ssh_cmd" "$dist/ota/$ota_id/" "$XIAOAI_RELAY_SSH_TARGET:/root/ota-$ota_id/"
+    ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
+      "$ota_id" "$version" "$XIAOAI_RELAY_STORAGE_DIR" "${XIAOAI_BUILD_APK:-0}" <<'ENDOTA'
+set -euo pipefail
+id="$1"
+version="$2"
+storage="$3"
+root="$storage/ota"
+cd "/root/ota-$id"
+sha256sum -c --quiet SHA256SUMS
+test -f "$storage/xiaoaixiaoai-$version-android-arm64.apk"
+install -d -m 755 "$root" "$root/assets"
+exec 9>"$root/.publish"
+flock -x 9
+if [ "$4" != "1" ] || [ -f "$root/$version.native" ]; then
+  cmp -s native.sha256 "$root/$version.native" || { echo "Native inputs changed. Release a new APK." >&2; exit 1; }
+else
+  install -m 644 native.sha256 "$root/$version.native"
+fi
+# Every asset is immutable. Swap only the complete signed envelope, last.
+for asset in assets/*; do
+  [[ "$asset" =~ ^assets/[0-9a-f]{64}$ ]]
+  if ! cmp -s "$asset" "$root/$asset"; then
+    install -m 644 "$asset" "$root/$asset.$id"
+    mv -f "$root/$asset.$id" "$root/$asset"
+  fi
+done
+install -m 644 packet.json "$root/$id.tmp"
+mv -f "$root/$id.tmp" "$root/$version.json"
+echo "OTA_ACTIVE=$id"
+cd /root
+rm -rf -- "/root/ota-$id"
+ENDOTA
+  }
+  if [ "${XIAOAI_BUILD_OTA:-0}" = "1" ] && [ "${XIAOAI_BUILD_APK:-1}" = "0" ]; then
+    publish_ota
+    return
+  fi
 
   echo "==> Checking rsync and seeding delta APK base on relay"
   ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
@@ -525,6 +583,9 @@ rm -rf "$stage"
 base_url="${health_url%/v1/health}"
 curl -fsS "$base_url/v1/releases/SHA256SUMS"
 ENDDEPLOY
+  if [ "${XIAOAI_BUILD_OTA:-0}" = "1" ]; then
+    publish_ota
+  fi
 }
 
 cmd_deploy_wsl_hostd() {

@@ -3,6 +3,10 @@ import { sameOrigin } from "./original-author.ts";
 
 type Live = { items: AssistantItem[]; busy: boolean; busyLabel: string | null };
 
+export function byPublication(a: AssistantItem, b: AssistantItem) {
+  return (a.order ?? a.ts) - (b.order ?? b.ts);
+}
+
 /** A final cancellation cannot be undone. A held draft, in contrast, can
  * still be resumed. An expired card may be renewed under a new action id. */
 export function finalDraftCancellation(item: AssistantItem) {
@@ -36,7 +40,7 @@ export function reconcileAssistantRead(before: Live, current: Live, state: Assis
       items.set(item.id, item);
   }
   const busy = current.busy !== before.busy || current.busyLabel !== before.busyLabel ? current.busy : state.busy;
-  return { ...state, busy, items: [...items.values()].sort((a, b) => a.ts - b.ts).slice(-200) };
+  return { ...state, busy, items: [...items.values()].sort(byPublication).slice(-200) };
 }
 
 export function correctionTarget(items: readonly AssistantItem[], command: AssistantReplyCorrection) {

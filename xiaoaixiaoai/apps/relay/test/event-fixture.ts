@@ -65,7 +65,9 @@ export function workspace(t: TestContext, script?: Llm) {
           if (method === "session.events") {
             const key = (params as RpcParams<"session.events">).agent;
             reads.push(key);
-            const page = { sessionKey: agents.find((x) => x.key === key)!.sessionKey!, events: structuredClone(pages.get(key)!), more: false };
+            const agent = agents.find((x) => x.key === key)!;
+            const page = { sessionKey: agent.sessionKey!, events: structuredClone(pages.get(key)!), more: false,
+              observation: structuredClone(agent.observation) };
             await hooks.onRead(page);
             return page as RpcResult<M>;
           }

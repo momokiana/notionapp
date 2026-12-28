@@ -53,6 +53,7 @@ import {
   type RuntimeAgentState,
 } from "./runtime-bridge.ts";
 import { RuntimeTaskReporter } from "./runtime-task-reporter.ts";
+import { runtimeSummary } from "./runtime-state.ts";
 import { VERSION } from "@xiaoaixiaoai/update";
 
 /** The repository version (root package.json), shared with the relay and the app. */
@@ -268,7 +269,9 @@ export class Host {
           seen.add(localId);
           const subagentsWorking = entry.session.subagentsWorking ?? 0;
           const prevState = this.runtimeState.get(localId);
-          const state = nextRuntimeState(prevState, entry.session.state, now, entry.session.updatedAt, subagentsWorking, 8_000);
+          const state = nextRuntimeState(
+            prevState, entry.session.state, now, entry.session.updatedAt, subagentsWorking, 8_000, entry.session.observation,
+          );
           this.runtimeState.set(localId, state);
           const key = agentKey(this.deviceId, "runtime", localId);
           if (
@@ -283,11 +286,12 @@ export class Host {
               subagentsWorking,
             });
           }
-          const originalWindow = this.opts.runtimeSessions?.originalWindow(entry.runtime, entry.projectId, entry.session.id);
+          const originalWindow = view.originalWindow(entry.runtime, entry.projectId, entry.session.id);
           const configured = entry.runtime === "antigravity"
-            ? this.opts.runtimeSessions?.antigravityDesktopReady(entry.projectId,entry.session.id,entry.session.title)
-            : entry.sendConfigured;
-          const canSend = !this.opts.readOnly && !!configured && !!originalWindow && entry.session.state === "idle" && !subagentsWorking;
+            ? view.antigravityDesktopReady(entry.projectId, entry.session.id, entry.session.title)
+            : entry.session.canSend;
+          const canSend = !this.opts.readOnly && configured && originalWindow && entry.session.state === "idle" &&
+            (state.status === "idle" || state.status === "done") && !subagentsWorking;
           const readOnlyReason = this.opts.readOnly
             ? "这台电脑当前为只读模式。"
             : !canSend
@@ -305,6 +309,7 @@ export class Host {
             where: entry.projectTitle,
             status: state.status,
             statusSince: state.since,
+            ...(state.observation ? { observation: state.observation } : {}),
             ...(state.turn > 0 ? { turn: state.turn } : {}),
             ...(entry.session.subagents !== undefined ? { subagents: entry.session.subagents } : {}),
             ...(entry.session.subagentsWorking !== undefined ? { subagentsWorking: entry.session.subagentsWorking } : {}),
@@ -326,7 +331,10 @@ export class Host {
         this.runtimeAgents = next;
         this.publish();
       } catch {
-        /* keep last published snapshot while one runtime poll is busy */
+        // A failed refresh cannot keep advertising a writable window or a
+        // stale terminal event. Disappearance is not a completion.
+        this.runtimeAgents = [];
+        this.publish();
       } finally {
         this.runtimeRefreshLock = null;
       }
@@ -1186,6 +1194,7 @@ export class Host {
           more: false,
           nextBefore: null,
           pendingQuestions: res.detail.pendingQuestions,
+          ...(res.detail.session.observation ? { observation: res.detail.session.observation } : {}),
           canSend: res.canSend,
           ...(res.readOnlyReason ? { readOnlyReason: res.readOnlyReason } : {}),
         };
@@ -1466,7 +1475,7 @@ export class Host {
             harness: entry.runtime,
             title: entry.session.title,
             cwd: entry.projectTitle,
-            status: (entry.session.state === "running" || entry.session.state === "attention" || (entry.session.subagentsWorking ?? 0) > 0) ? "working" : "idle",
+            ...runtimeSummary(entry.session),
             updatedAt: entry.session.updatedAt ?? Date.now(),
             ...(live.has(key) ? { agent: live.get(key) } : {}),
           };
@@ -1524,7 +1533,7 @@ export class Host {
           harness: target.runtime,
           title: s.title,
           cwd: res.detail.project.title,
-          status: (s.state === "running" || s.state === "attention" || (s.subagentsWorking ?? 0) > 0) ? "working" : "idle",
+          ...runtimeSummary(s),
           updatedAt: s.updatedAt ?? Date.now(),
           agent: this.agents.find((a) => a.sessionKey === res.sessionKey)?.key,
         };

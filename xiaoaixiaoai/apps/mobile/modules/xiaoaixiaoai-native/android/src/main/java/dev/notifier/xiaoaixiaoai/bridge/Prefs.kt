@@ -12,6 +12,8 @@ class Prefs(ctx: Context) {
   private val p: SharedPreferences = ctx.applicationContext.getSharedPreferences("pocket_native", Context.MODE_PRIVATE)
 
   companion object {
+    var otaServer: String? = null
+      private set
     // A previous socket must never advance the new pairing's replay cursor.
     private val lock = Any()
   }
@@ -25,6 +27,16 @@ class Prefs(ctx: Context) {
     }
   }
   private val server: String? get() = p.getString("server", null)
+  /** Called once at process start. Never pass account credentials to the update client. */
+  fun otaEndpoint(): android.net.Uri? {
+    val base = server?.trim()?.trimEnd('/') ?: return null
+    if (token.isNullOrBlank()) return null
+    val uri = android.net.Uri.parse(base)
+    if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null ||
+        uri.query != null || uri.fragment != null) return null
+    otaServer = base
+    return android.net.Uri.parse("$base/v1/ota/manifest")
+  }
   val token: String? get() = p.getString("token", null)
   val notify: Boolean get() = p.getBoolean("notify", false)
   val kinds: Set<String> get() = p.getStringSet("kinds", setOf("blocked", "done", "reminder")) ?: emptySet()

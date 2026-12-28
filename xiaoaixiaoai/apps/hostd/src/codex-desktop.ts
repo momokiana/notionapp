@@ -1,15 +1,15 @@
-import { createHash } from "node:crypto";
-import { statSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, join, relative, toNamespacedPath } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isRuntimeId, isRuntimeRequestId, type RuntimeProject, type RuntimeSessionDetail, type RuntimeSessionMessage } from "@xiaoaixiaoai/protocol";
-import { normalizeCwd, projectForCwd, readTailLines } from "./codex-local-runtime.ts";
+import { isRuntimeId, isRuntimeRequestId, type RuntimeProject, type RuntimeSessionDetail } from "@xiaoaixiaoai/protocol";
+import { DesktopLog, type DesktopPage } from "./codex-desktop-log.ts";
+import { desktopSource, type DesktopThread } from "./codex-desktop-source.ts";
+import { projectForCwd } from "./codex-local-runtime.ts";
 import { CodexRuntimeError } from "./codex-runtime.ts";
 import { enqueueDesktop, type QueueResult } from "./codex-queue.ts";
 import type { RuntimeSessionSend, RuntimeSessionReceipt } from "@xiaoaixiaoai/protocol";
 
-export interface DesktopThread { id: string; cwd: string; name: string; canSend: boolean }
+export type { DesktopThread };
 const invalid = () => new CodexRuntimeError("thread_state_unverified");
 export class DesktopRefusal extends Error {
   constructor(reason: QueueResult) {
@@ -19,82 +19,32 @@ export class DesktopRefusal extends Error {
   }
 }
 
-// Only turn-scoped public chat events. Never project injected instructions, reasoning,
-// tool results, or text that appeared before the first complete turn boundary in the tail.
-export function desktopTranscript(thread: string, lines: string[]) {
-  const messages: RuntimeSessionMessage[] = [];
-  let turn: string | undefined;
-  let done = false;
-  let seenUser = false;
-  let invalidTurn = false;
-  const add = (role: "user"|"assistant", text: string, ts: number, partial = false, clientId?: string) => {
-    if (!turn || !text.trim()) return;
-    const id = createHash("sha256").update(JSON.stringify([thread, turn, role, text])).digest("hex");
-    messages.push({ id, role, turnId: turn, ...(clientId ? {clientId} : {}), text: text.slice(0,64000), ...(text.length > 64000 ? {truncated:true} : {}),
-      ...(partial ? {partial:true} : {}), ...(Number.isFinite(ts) ? {ts} : {}) });
-  };
-  for (const line of lines) {
-    let event;
-    try { event = JSON.parse(line); } catch { throw invalid(); }
-    const p = event?.payload;
-    if (event?.type !== "event_msg" || !p) continue;
-    if (p.thread_id && p.thread_id !== thread) throw invalid();
-    if (p.type === "thread_rolled_back") { messages.length = 0; turn = undefined; done = false; continue; }
-    const ts = Date.parse(event.timestamp);
-    if (p.type === "task_started") {
-      if (!isRuntimeId(p.turn_id)) throw invalid();
-      turn = p.turn_id;
-      done = seenUser = invalidTurn = false;
-      continue;
-    }
-    if (!turn || (p.turn_id && p.turn_id !== turn)) continue;
-    if (p.type === "turn_aborted") { invalidTurn = true; continue; }
-    if (p.type === "user_message" && typeof p.message === "string") {
-      if (seenUser || done) invalidTurn = true;
-      seenUser = true;
-      add("user",p.message,ts,!!p.images?.length || !!p.local_images?.length);
-    }
-    if (p.type === "item_completed" && p.item?.type === "UserMessage") {
-      if (p.thread_id !== thread || p.turn_id !== turn || !Array.isArray(p.item.content)) throw invalid();
-      const parts: string[] = [];
-      let partial = false;
-      for (const part of p.item.content) {
-        if (part?.type === "text" && typeof part.text === "string") parts.push(part.text);
-        else partial = true;
-      }
-      const text = parts.join("");
-      if (done || seenUser || !text.trim()) invalidTurn = true;
-      seenUser = true;
-      add("user", text || "（非文字消息）", ts, partial || parts.length !== 1,
-        isRuntimeRequestId(p.item.client_id) ? p.item.client_id : undefined);
-    }
-    if (p.type === "item_completed" && p.item?.type === "FunctionCallOutput" &&
-        p.item.namespace === "codex_app" && p.item.kind === "delegation" &&
-        ["create_thread","send_message_to_thread"].includes(p.item.name) && typeof p.item.output === "string") {
-      const delegated = /<input>([\s\S]*)<\/input>\s*<\/codex_delegation>\s*$/.exec(p.item.output);
-      if (delegated && !seenUser) { add("user",delegated[1]!,ts); seenUser = true; }
-    }
-    if (p.type === "task_complete" && p.turn_id === turn && !done) {
-      done = true;
-      if (typeof p.last_agent_message === "string") add("assistant",p.last_agent_message,ts);
-    }
-  }
-  const last = messages.at(-1);
-  const ready = !!turn && done && !invalidTurn && last?.turnId === turn && last.role === "assistant" && !last.truncated;
-  return { messages, ready, running: !!turn && !done && !invalidTurn };
+export { desktopTranscript } from "./codex-desktop-transcript.ts";
+
+type WindowPage = DesktopPage & { segment: string };
+type Pending = { requestId: string; after: string; segment: string; offset: number; digest: string };
+
+function confirmedAnchor(page: WindowPage, after: string, pending?: Pending) {
+  const anchor = page.locate(after);
+  if (!anchor || anchor.role !== "assistant" || anchor.partial || anchor.truncated || !page.verifiable(anchor.turnId)) return;
+  if (pending && (pending.after !== after || pending.segment !== page.segment ||
+      pending.offset !== anchor.offset || pending.digest !== anchor.digest)) return;
+  return anchor;
 }
 
 export class CodexDesktopRuntime {
   private readonly home: string;
   private readonly allowed = new Map<string, DesktopThread>();
+  private readonly log = new DesktopLog();
+  private readonly cursors = new Map<string, { segment: string; ordinal: number; size: number }>();
   private readonly writing = new Set<string>();
   private closed = false;
-  private readonly uncertain = new Map<string, string>();
+  private readonly uncertain = new Map<string, Pending>();
   private readonly invoke: typeof enqueueDesktop;
 
   constructor(home: string, threads: DesktopThread[], invoke = enqueueDesktop) {
     if (!isAbsolute(home) || !threads.length || threads.length > 32) throw invalid();
-    this.home = realpathSync(home);
+    this.home = realpathSync.native(home);
     this.invoke = invoke;
     for (const t of threads) {
       if (!isRuntimeId(t.id) || this.allowed.has(t.id) || !isAbsolute(t.cwd) || !t.name.trim() ||
@@ -109,25 +59,27 @@ export class CodexDesktopRuntime {
     return t;
   }
 
-  private read(t: DesktopThread) {
-    const db = new DatabaseSync(join(this.home,"state_5.sqlite"),{readOnly:true});
-    try {
-      const row = db.prepare("SELECT rollout_path,cwd,name,title,archived,thread_source FROM threads WHERE id=?").get(t.id);
-      if (!row || row.archived || typeof row.cwd !== "string" || normalizeCwd(row.cwd) !== normalizeCwd(t.cwd) ||
-          typeof row.rollout_path !== "string" || (row.name || row.title) !== t.name ||
-          (row.thread_source && !["user","agent_created_thread"].includes(String(row.thread_source)))) throw invalid();
-      const duplicate = db.prepare("SELECT 1 FROM threads WHERE id<>? AND (name=? OR title=?) LIMIT 1").get(t.id,t.name,t.name);
-      if (duplicate) throw invalid();
-      const file = realpathSync(row.rollout_path);
-      // Desktop can index both Win32 and extended-length paths in the same
-      // profile. Compare both canonical paths in the same Windows namespace.
-      const path = relative(toNamespacedPath(join(this.home, "sessions")), toNamespacedPath(file));
-      if (isAbsolute(path) || path.startsWith("..") || !basename(file).endsWith("-"+t.id+".jsonl")) throw invalid();
-      const info = statSync(file);
-      const transcript = desktopTranscript(t.id,readTailLines(file,2*1024*1024));
-      if (info.size !== statSync(file).size) throw invalid();
-      return {...transcript,file,length:info.size,updatedAt:Math.trunc(info.mtimeMs)};
-    } finally { db.close(); }
+  private source(t: DesktopThread) {
+    if (this.closed) throw invalid();
+    const source = desktopSource(this.home, t);
+    const prior = this.cursors.get(t.id);
+    if (prior && prior.segment !== source.segment &&
+        (source.firstOrdinal === undefined || source.firstOrdinal < prior.ordinal ||
+          source.priorBytes === undefined || (source.firstOrdinal === prior.ordinal && source.priorBytes !== prior.size)))
+      throw invalid();
+    return source;
+  }
+
+  private read(t: DesktopThread, expected?: string) {
+    // The index can advance while an asynchronous cold read yields.
+    // Re-resolve it here and at the native queue's final write boundary.
+    const source = this.source(t);
+    if (expected && source.segment !== expected) throw invalid();
+    const page = this.log.read(t.id, source.file, source.firstOrdinal, source.anchorScope);
+    if (page.dev !== source.dev || page.ino !== source.ino) throw invalid();
+    if (page.nextOrdinal !== undefined && page.observation.phase !== "unknown")
+      this.cursors.set(t.id, { segment: source.segment, ordinal: page.nextOrdinal, size: page.size });
+    return { ...page, segment: source.segment };
   }
 
   originalWindow(projectId: string, id: string) {
@@ -136,8 +88,12 @@ export class CodexDesktopRuntime {
 
   async detail(projectId: string, id: string, limit=60): Promise<RuntimeSessionDetail> {
     const t = this.target(projectId,id);
-    const page = this.read(t);
-    const canSend = t.canSend && page.ready && !this.writing.has(id) && !this.uncertain.has(id);
+    const source = this.source(t);
+    await this.log.prepare(t.id, source.file, source.firstOrdinal, source.anchorScope);
+    const page = this.read(t, source.segment);
+    const { observation } = page;
+    const state = observation.phase === "unknown" ? "unknown" : page.running ? "running" : "idle";
+    const canSend = t.canSend && this.available(id, page);
     // Keep a contiguous tail within the relay frame budget, including escaped text.
     const messages = page.messages.slice(-Math.max(1,Math.min(limit,100)));
     let bytes = 0;
@@ -146,7 +102,7 @@ export class CodexDesktopRuntime {
       if (bytes > 900 * 1024) { messages.splice(0,i+1); break; }
     }
     return { runtime:"codex",project:projectForCwd(t.cwd),
-      session:{id,title:t.name,state:page.ready ? "idle" : page.running ? "running" : "unknown",canSend,updatedAt:page.updatedAt},
+      session:{id,title:t.name,state,observation,canSend,updatedAt:page.updatedAt},
       pendingQuestions:[], messages };
   }
 
@@ -168,15 +124,33 @@ export class CodexDesktopRuntime {
     throw new CodexRuntimeError("read_only");
   }
 
+  private available(id: string, page: WindowPage, requestId?: string) {
+    if (!page.ready || (!requestId && this.writing.has(id))) return false;
+    // The durable ledger fences retries of the original request. Its uncertain
+    // outcome also fences this position, until a verified newer reply appears.
+    const pending = this.uncertain.get(id);
+    if (!pending) return true;
+    if (pending.requestId === requestId) return false;
+    const prior = confirmedAnchor(page, pending.after, pending);
+    const latest = page.records.at(-1);
+    return !!prior && !!latest && latest.turnId !== prior.turnId && latest.offset > prior.offset;
+  }
+
   recoverTurn(projectId: string, id: string, requestId: string, text: string, after: string | null) {
-    const page = this.read(this.target(projectId, id));
-    const anchor = page.messages.findIndex(m => m.id === after && m.role === "assistant");
-    const matches = page.messages.filter(m => m.role === "user" && m.clientId === requestId);
-    const q = matches[0];
-    if (anchor < 0 || matches.length !== 1 || !q?.turnId || q.text !== text || q.partial || q.truncated ||
-        page.messages.indexOf(q) <= anchor || q.turnId === page.messages[anchor]!.turnId ||
-        page.messages.some(m => m !== q && m.turnId === q.turnId && m.role === "user")) return;
-    if (this.uncertain.get(id) === requestId) this.uncertain.delete(id);
+    const t = this.target(projectId, id);
+    if (!t.canSend || !after || !isRuntimeRequestId(requestId)) return;
+    const page = this.read(t);
+    const pending = this.uncertain.get(id);
+    const own = pending?.requestId === requestId ? pending : undefined;
+    const anchor = confirmedAnchor(page, after, own);
+    if (!anchor) return;
+    const matches = page.records.filter(m => m.role === "user" && m.clientId === requestId);
+    if (matches.length !== 1) return;
+    // This is proof of one exact input, not proof of a reply or of task success.
+    const q = page.locate(matches[0]!.id);
+    if (!q || q.text !== text || q.partial || q.truncated || !page.verifiable(q.turnId) ||
+        q.offset <= anchor.offset || q.ts < anchor.ts || q.turnId === anchor.turnId) return;
+    if (own) this.uncertain.delete(id);
     return q.turnId;
   }
 
@@ -185,21 +159,25 @@ export class CodexDesktopRuntime {
     const { requestId, text } = input;
     if (!after || !t.canSend || input.runtime !== "codex" || !isRuntimeRequestId(requestId) || !text.trim() ||
         text.trimStart().startsWith("/") || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw invalid();
-    if (this.writing.has(t.id) || this.uncertain.has(t.id)) throw new CodexRuntimeError("thread_busy");
-    const fresh = () => {
-      if (this.closed) return false;
+    if (this.writing.has(t.id)) throw new CodexRuntimeError("thread_busy");
+    const preflight = (expected?: Pending): Pending | undefined => {
       try {
-        const page = this.read(t);
-        return page.ready && page.messages.at(-1)?.id === after && !page.messages.some(m => m.clientId === requestId);
-      } catch { return false; }
+        const page = this.read(t, expected?.segment);
+        if (!this.available(t.id, page, requestId) || page.messages.at(-1)?.id !== after ||
+            page.records.some(m => m.clientId === requestId)) return;
+        const anchor = confirmedAnchor(page, after, expected);
+        if (anchor) return { requestId, after, segment: page.segment, offset: anchor.offset, digest: anchor.digest };
+      } catch { return; }
     };
-    if (!fresh()) throw invalid();
+    const position = preflight();
+    if (!position) throw invalid();
+    const fresh = () => !!preflight(position);
     this.writing.add(t.id);
     try {
       const result = await this.invoke({ home: this.home, threadId: t.id, name: t.name, cwd: t.cwd, text, requestId }, fresh)
         .catch(() => "unknown" as const);
       if (result !== "unknown" && result !== "queued") throw new DesktopRefusal(result);
-      this.uncertain.set(t.id, requestId);
+      this.uncertain.set(t.id, position);
       // Usually Desktop consumes the queue within a second. After dispatch a
       // transient read error can never be reported as a definitive rejection.
       for (const wait of [0, 300, 500, 900]) {
@@ -214,5 +192,5 @@ export class CodexDesktopRuntime {
       throw new CodexRuntimeError("turn_acceptance_unknown");
     } finally { this.writing.delete(t.id); }
   }
-  close() { this.closed=true; }
+  close() { this.closed = true; this.log.clear(); this.cursors.clear(); }
 }

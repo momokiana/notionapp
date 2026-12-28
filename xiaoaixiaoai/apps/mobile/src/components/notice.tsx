@@ -33,7 +33,7 @@ export interface NoticeLook {
 
 /** Icon, colours, and category label for what the assistant found; older notices only carry their kind. */
 export function noticeLook(n: Pick<Notice, "kind" | "verdict" | "stage">, p: Palette): NoticeLook {
-  const verdict = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "done" ? "ok" : n.kind === "progress" ? "working" : undefined);
+  const verdict = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "progress" ? "working" : undefined);
   let look: NoticeLook;
   switch (verdict) {
     case "ok": {
@@ -91,7 +91,8 @@ export function noticeLook(n: Pick<Notice, "kind" | "verdict" | "stage">, p: Pal
       break;
     }
     default:
-      look = { icon: "bell", fg: p.dusk, bg: p.duskContainer, accent: p.lavender, label: "提醒" };
+      look = { icon: "bell", fg: p.dusk, bg: p.duskContainer, accent: p.lavender,
+        label: n.kind === "done" ? "本轮结束" : "提醒" };
       break;
   }
   return n.stage?.trim() ? { ...look, label: n.stage.trim() } : look;

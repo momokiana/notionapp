@@ -1,6 +1,7 @@
 import { renderEvents, paginateText, READ_PAGE_DEFAULT_CHARS } from "./session-transcript.ts";
-import { effectiveAgentStatus, latestAgentTurn, type Agent } from "@xiaoaixiaoai/protocol";
-import { projectFor, projectName, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
+import { effectiveAgentStatus, latestAgentTurn, observationLabel, sameRuntimeObservation,
+  isCurrentObservation, sanitizeRuntimeObservation, type Agent } from "@xiaoaixiaoai/protocol";
+import { currentReply, projectFor, projectName, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
 import type { AssistantHost, Turn } from "./assistant-ports.ts";
 import { fmtClock, STATUS_ZH } from "./assistant-format.ts";
 import { isCredential } from "./memory.ts";
@@ -38,13 +39,16 @@ export class AgentTools {
           const link = projectFor(scope.links, a);
           const label = link ? projectName(link) : a.title || "未命名会话";
           const status = effectiveAgentStatus(a);
-          list.push({ key: a.key, title: a.title, status, project: link?.project, role: link?.role });
-          const description = status === "blocked" && a.errored ? "遇到错误" : STATUS_ZH[status] ?? "未知";
+          list.push({ key: a.key, title: a.title, status, observation: a.observation, canSend: a.canSend,
+            project: link?.project, role: link?.role });
+          const description = a.observation && !a.subagentsWorking ? observationLabel(a.observation) :
+            status === "blocked" && a.errored ? "遇到错误" : STATUS_ZH[status] ?? "未知";
           rows.push({
             text: "会话目录中，" + materialQuote(label, 120) + "的会话状态为“" + description + "”。",
             current: () => {
               const live = this.snapshot(a, turn);
-              return live.title === a.title && effectiveAgentStatus(live) === status && live.errored === a.errored;
+              return live.title === a.title && effectiveAgentStatus(live) === status && live.errored === a.errored &&
+                sameRuntimeObservation(a.observation, live.observation);
             },
           });
         }
@@ -56,9 +60,14 @@ export class AgentTools {
         const limit = Math.min(Math.max(Number(input.limit ?? 40) || 40, 4), 80);
         const r = await this.ports.ask(a.deviceId, "session.events", { agent: a.key, limit }, 15_000);
         turn.signal?.throwIfAborted();
-        turn.recipients?.get(a.key)?.();
-        const verified = validPage(a, this.ports.agentByKey(a.key), r);
-        if (!verified) throw new Error("原会话已变化，请重新核对。");
+        const live = this.snapshot(a, turn);
+        if (!validPage(a, live, r) || !sameRuntimeObservation(live.observation, a.observation))
+          throw new Error("原会话已变化，请重新核对。");
+        const observation = sanitizeRuntimeObservation(r.observation);
+        const observed: Agent["observation"] = a.observation || r.observation
+          ? observation && isCurrentObservation(a.observation, observation)
+            ? observation : { source: "codexDesktop", phase: "unknown" }
+          : undefined;
         const extra: string[] = [];
         if (r.pendingQuestions?.length) {
           extra.push("[待回答问题]");
@@ -71,10 +80,14 @@ export class AgentTools {
             }
           }
         }
-        if (r.canSend === false || a.canSend === false) {
+        const canSend = observed && observed.phase !== "completed" || a.canSend === false || live.canSend === false
+          ? false : r.canSend ?? live.canSend;
+        if (canSend === false) {
           extra.push(`[说明] ${r.readOnlyReason ?? a.readOnlyReason ?? "当前会话仅支持查看，不能直接发消息。"}`);
         }
-        const page = paginateText(renderEvents(r.events), {
+        const transcript = renderEvents(r.events, !!observed);
+        if (isCredential(transcript) || extra.some(isCredential)) throw new Error("原会话包含敏感信息，未读取内容。");
+        const page = paginateText(transcript, {
           offset: input.offset,
           maxChars: input.max_chars,
           defaultPageSize:
@@ -83,10 +96,21 @@ export class AgentTools {
         const link = projectFor(turn.projectScope!.links, a);
         const label = link ? projectName(link) : a.title || "未命名会话";
         const rows = [];
+        if (observed && turn.question) {
+          const source = sourceFor(a, label, undefined, observed.at);
+          rows.push({
+            text: materialQuote(label, 120) + "的原会话观测为“" + observationLabel(observed) + "”。",
+            source, current: () => {
+              const current = this.snapshot(a, turn);
+              return current.title === a.title && (sameRuntimeObservation(current.observation, observed) ||
+                sameRuntimeObservation(current.observation, a.observation));
+            },
+          });
+        }
         if (turn.sources && turn.recipients?.has(a.key)) {
           const { reply } = latestAgentTurn(r.events);
           if (
-            reply?.id?.trim() && reply.id.length <= 256 &&
+            reply?.id?.trim() && reply.id.length <= 256 && currentReply(a, r, reply.turnId) &&
             !reply.partial &&
             !reply.truncated &&
             Number.isSafeInteger(reply.ts) && reply.ts > 0 &&
@@ -102,16 +126,22 @@ export class AgentTools {
               rows.push({ text, source, current: () => {
                 const live = this.snapshot(a, turn);
                 return live.updatedAt === a.updatedAt && live.turn === a.turn && live.title === a.title &&
-                  live.status === a.status && live.statusSince === a.statusSince;
+                  live.status === a.status && live.statusSince === a.statusSince &&
+                  sameRuntimeObservation(live.observation, a.observation);
               } });
-            } else if (!turn.sources.some(s => s.agent === a.key && s.event === reply.id)) {
+            } else {
               // A background follow-up checks this same event before preparing a draft.
-              turn.sources.push(source);
+              if (!turn.sources.some(s => s.agent === a.key && s.event === reply.id)) turn.sources.push(source);
+              turn.noticeReplies?.set(a.key, { source, text: reply.text });
             }
           }
         }
+        turn.consulted?.set(a.key, { agent: a.key, session: a.sessionKey!,
+          ...(observed ? { observedThen: observed } : { statusThen: effectiveAgentStatus(live) }) });
         return {
-          out: `${label}\n最近的对话${page.note ? ` ${page.note}` : ""}：\n${page.body}${extra.length ? `\n${extra.join("\n")}` : ""}`,
+          out: "[原会话本次读取] " + JSON.stringify({ agent: a.key, observation: observed,
+            status: observed ? undefined : effectiveAgentStatus(live), canSend }) +
+            `\n${label}\n最近的对话${page.note ? ` ${page.note}` : ""}：\n${page.body}${extra.length ? `\n${extra.join("\n")}` : ""}`,
           step: "读了" + materialQuote(label, 120) + "的对话",
           material: { rows, replaces: "read_agent:" + a.key },
         };

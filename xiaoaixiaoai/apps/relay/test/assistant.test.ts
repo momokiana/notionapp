@@ -66,7 +66,7 @@ before(async () => {
     // These tests cover the "ask first" flow; acting at once is covered in assistant-actions.test.ts.
     assistantConfirm: "always",
     live: { url: `ws://127.0.0.1:${mossPort}/v1/realtime`, apiKey: "moss-test-key", model: "moss-live-1.0", refreshGapMs: 0 },
-    assistantTiming: { blockedDelayMs: 30, doneDelayMs: 30, noticeGapMs: 0, reminderTickMs: 20, batchWindowMs: 300, subagentPollMs: 40, wakeTimeoutMs: 400, blockedWakeTimeoutMs: 400, promptEpoch: 0 },
+    assistantTiming: { blockedDelayMs: 30, doneDelayMs: 30, noticeGapMs: 0, reminderTickMs: 20, batchWindowMs: 300, wakeTimeoutMs: 400, blockedWakeTimeoutMs: 400, promptEpoch: 0 },
   });
   const port = await relay.listen(0, "127.0.0.1");
   base = `http://127.0.0.1:${port}`;

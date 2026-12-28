@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -162,7 +162,21 @@ rl.on("line", (line) => {
   }
   if (msg.method === "turn/start") {
     appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(msg.params) + "\\n");
+    if (mode === "immediate") {
+      process.stdout.write([
+        { id: msg.id, result: { turn: { id: "instant" } } },
+        { method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "instant", status: "completed" } } },
+      ].map(v => JSON.stringify(v)).join("\\n") + "\\n");
+      return;
+    }
     process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-codex-1" } } }) + "\\n");
+    if (mode === "disconnect") {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ method: "item/completed", params: { threadId: msg.params.threadId, turnId: "obsolete" } }) + "\\n");
+        process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: "obsolete", status: "interrupted" } } }) + "\\n", () => process.exit(1));
+      }, 20);
+      return;
+    }
     if (mode === "slow-turn") return;
     if (mode === "attention-after-start") {
       setTimeout(() => {
@@ -268,6 +282,50 @@ test("CodexLocalRuntime dispatches turn via app-server and records background co
   assert.equal(logged.input[0].text, "继续完成发布检查");
 });
 
+test("CodexLocalRuntime keeps quiet turns active and fails closed for missing, clipped or inconsistent evidence", async t => {
+  const fx = setupCodexFixture(t);
+  const rt = new CodexLocalRuntime({ codexHome: fx.codexHome, codexBin: fx.fakeCodex, enableSend: true });
+  t.after(() => rt.close());
+  const file = join(fx.codexHome, "rollout-running.jsonl");
+  const row = (type: string, turn_id: string) => JSON.stringify({ type: "event_msg", payload: { type, turn_id } });
+  writeFileSync(file, [row("task_started", "old"), row("task_started", "current"), row("task_complete", "old")].join("\n"));
+  utimesSync(file, 1, 1);
+  const [project] = await rt.list();
+  const sessionId = "thread-codex-run-2";
+  const read = async () => (await rt.detail(project!.id, sessionId)).session;
+  assert.equal((await read()).state, "running");
+  for (const clipped of [row("task_complete", "old"), row("task_complete", "old") + "\n{", undefined]) {
+    if (clipped) writeFileSync(file, clipped);
+    else rmSync(file);
+    const session = await read();
+    assert.equal(session.state, "unknown");
+    assert.equal(session.canSend, false);
+    await assert.rejects(rt.send({ runtime: "codex", projectId: project!.id, sessionId, requestId: randomUUID(), text: "测试" }), RuntimeError);
+  }
+});
+
+for (const mode of ["disconnect", "immediate"] as const) {
+  test("CodexLocalRuntime associates only confirmed RPC events with the dispatched turn: " + mode, async t => {
+    const fx = setupCodexFixture(t);
+    fx.setMode(mode);
+    const rt = new CodexLocalRuntime({ codexHome: fx.codexHome, codexBin: fx.fakeCodex, enableSend: true });
+    t.after(() => rt.close());
+    const [project] = await rt.list();
+    const input = { runtime: "codex" as const, projectId: project!.id, sessionId: "thread-codex-idle-1", requestId: randomUUID(), text: "测试" };
+    await rt.send(input);
+    for (let i = 0; i < 50 && rt["activeTurns"].size; i++) await delay(10);
+    const detail = await rt.detail(input.projectId, input.sessionId);
+    if (mode === "disconnect") {
+      assert.deepEqual(rt.taskEvents(), []);
+      assert.equal(detail.session.state, "unknown");
+      assert.equal(detail.session.canSend, false);
+      await assert.rejects(rt.send({ ...input, requestId: randomUUID() }), RuntimeError);
+    } else {
+      assert.deepEqual(rt.taskEvents().map(e => e.kind), ["completed"]);
+    }
+  });
+}
+
 test("CodexLocalRuntime enforces send authorization, cwd verification, and interactive attention handling", async (t) => {
   const fx = setupCodexFixture(t);
   const ro = new CodexLocalRuntime({ codexHome: fx.codexHome, codexBin: fx.fakeCodex, enableSend: false });
@@ -286,11 +344,12 @@ test("CodexLocalRuntime enforces send authorization, cwd verification, and inter
   const reqId = randomUUID();
   await rt.send({ runtime: "codex", projectId: project!.id, sessionId: "thread-codex-idle-1", requestId: reqId, text: "trigger attention" });
   for (let i = 0; i < 20; i++) {
-    if (rt.taskEvents().some((e) => e.requestId === reqId && e.kind === "stopped")) break;
+    if (rt.taskEvents().some((e) => e.requestId === reqId && e.kind === "attention")) break;
     await delay(20);
   }
   const kinds = rt.taskEvents().filter((e) => e.requestId === reqId).map((e) => e.kind);
-  assert.deepEqual(kinds, ["attention", "stopped"]);
+  assert.deepEqual(kinds, ["attention"]);
+  assert.equal((await rt.detail(project!.id, "thread-codex-idle-1")).session.state, "unknown");
 });
 
 test("CodexLocalRuntime accepts verbatim \\\\?\\ cwd on thread/resume and caps >20 projects for RuntimeSessions", async (t) => {

@@ -233,9 +233,9 @@ test("runtime bridge helpers encode targets, convert events cleanly, and parse a
 
   const q = parseRuntimeSearchQuery("反重力 samplegame");
   assert.deepEqual(q.terms, ["antigravity", "samplegame"]);
-  const hit = extractSearchHit({ runtime: "antigravity", projectId: "ag-1", projectTitle: "samplegame", session: { id: "c1", title: "计划", state: "idle", canSend: false, updatedAt: 9000 }, sendConfigured: false }, undefined, q);
+  const hit = extractSearchHit({ runtime: "antigravity", projectId: "ag-1", projectTitle: "samplegame", session: { id: "c1", title: "计划", state: "idle", canSend: false, updatedAt: 9000 } }, undefined, q);
   assert.ok(hit);
-  assert.equal(extractSearchHit({ runtime: "codex", projectId: "cx-1", projectTitle: "samplegame", session: { id: "c2", title: "计划", state: "idle", canSend: true, updatedAt: 9000 }, sendConfigured: true }, undefined, q), null);
+  assert.equal(extractSearchHit({ runtime: "codex", projectId: "cx-1", projectTitle: "samplegame", session: { id: "c2", title: "计划", state: "idle", canSend: true, updatedAt: 9000 } }, undefined, q), null);
 
   const cfgPath = join(dir, "runtime.json");
   const mockAgy = join(dir, "agy.mjs");

@@ -25,7 +25,7 @@ import {
   type Supervision,
 } from "@xiaoaixiaoai/protocol";
 import {
-  canDiscardDraft, correctionTarget, discardReceipt, finalDraftCancellation, hasDraftRecipient,
+  byPublication, canDiscardDraft, correctionTarget, discardReceipt, finalDraftCancellation, hasDraftRecipient,
   pendingActionIsCurrent, reconcileAssistantRead,
 } from "./assistant-sync";
 import { currentWorkCommand } from "./assistant-work.ts";
@@ -113,7 +113,7 @@ mockAssistant.bind({
 
 /** Time order, stable: an answer streamed around a tool's card ends up after the card. */
 function byTime(items: AssistantItem[]): AssistantItem[] {
-  return items.slice().sort((a, b) => a.ts - b.ts);
+  return items.slice().sort(byPublication);
 }
 
 export function applyAssistantState(s: AssistantState): void {
@@ -202,7 +202,7 @@ export function upsertItem(item: AssistantItem): void {
     const i = s.items.findIndex((x) => x.id === item.id);
     if (i >= 0) {
       const items = s.items.slice();
-      const moved = items[i]!.ts !== item.ts;
+      const moved = byPublication(items[i]!, item) !== 0;
       items[i] = item;
       // Each draft of a streamed answer is newer: it moves past the cards put up while it was being written.
       return {
@@ -211,7 +211,7 @@ export function upsertItem(item: AssistantItem): void {
       };
     }
     // Keep time order: voice lines and notices can arrive slightly out of order.
-    const items = [...s.items, item].sort((a, b) => a.ts - b.ts);
+    const items = [...s.items, item].sort(byPublication);
     return { items: items.slice(-200), unread: item.role === "notice" && !watching ? s.unread + 1 : s.unread };
   });
   if (recheck) void loadAssistant();

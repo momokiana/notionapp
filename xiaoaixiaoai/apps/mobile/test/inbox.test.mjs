@@ -198,6 +198,15 @@ test("agenda groups local dates and rejects invalid, past, missing and ambiguous
   }
 });
 
+test("a notification and an immediate follow-up keep relay order across a slow refresh and clock skew", async () => {
+  const { reconcileAssistantRead } = await import("../src/lib/assistant-sync.ts");
+  const notice = { id: "notice", ts: 5, role: "notice" };
+  const follow = { id: "question", ts: 4, order: 6, role: "user" };
+  const before = { items: [], busy: false };
+  const result = reconcileAssistantRead(before, { ...before, items: [follow] }, { items: [notice] });
+  assert.deepEqual(result.items, [notice, follow]);
+});
+
 test("a slow REST refresh keeps new socket replies and never resurrects untouched cleared history", async () => {
   const { reconcileAssistantRead } = await import("../src/lib/assistant-sync.ts");
   const old = { id: "old", ts: 1 };

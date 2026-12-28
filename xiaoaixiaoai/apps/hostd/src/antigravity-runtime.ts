@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, resolve } from "node:path";
@@ -9,7 +9,6 @@ import {
   DSH_DIRECTORY_PAGE_SIZE,
   DSH_DIRECTORY_SEARCH_LIMIT,
   RUNTIME_DETAIL_LIMIT,
-  RUNTIME_TASK_EVENTS_LIMIT,
   isRuntimeId,
   type DshDirectoryEntry,
   type DshDirectoryProject,
@@ -26,13 +25,13 @@ import {
   type RuntimeSessionReceipt,
   type RuntimeSessionSend,
   type RuntimeSessionState,
-  type RuntimeTaskEvent,
   type SubSession,
 } from "@xiaoaixiaoai/protocol";
 import { localAppData, onPath } from "./platform.ts";
 import { RuntimeError } from "./runtime-errors.ts";
 import { AntigravityDesktop, type DesktopOptions } from "./antigravity-desktop.ts";
 import { lineSplitter } from "./util.ts";
+import { LocalTaskEvents, type LocalTask } from "./local-task-events.ts";
 
 const SCAN_SESSION_LIMIT = 60;
 const HEAD_BYTES = 128 * 1024;
@@ -48,7 +47,6 @@ const BACKGROUND_TURN_IDLE_TIMEOUT_MS = 20 * 60_000;
 const BACKGROUND_TURN_MAX_MS = 60 * 60_000;
 const RECENT_CREATED_TTL_MS = 10 * 60_000;
 const TASK_EVENT_TTL_MS = 10 * 60_000;
-const TASK_EVENT_LIMIT = RUNTIME_TASK_EVENTS_LIMIT;
 const READ_ONLY_REASON = "Antigravity 桌面会话暂不支持外部注入消息，可在手机端实时查看对话消息与待选问题。";
 const RUNNING_REASON = "该 Antigravity 会话正在运行中，请等待当前轮结束后再发送。";
 const MISSING_CWD_REASON = "该 Antigravity 会话关联的工作目录在当前电脑不存在，暂不支持继续发送。";
@@ -64,11 +62,10 @@ export interface AntigravityRuntimeOptions {
 interface ActiveTurn {
   child: ChildProcessByStdio<Writable, Readable, Readable>;
   projectId: string;
-  attention: boolean;
   timer: NodeJS.Timeout;
   maxTimer?: NodeJS.Timeout;
   notify: (method: string, params: unknown) => void;
-  emitTerminal: (kind: "completed" | "stopped") => void;
+  task: LocalTask;
 }
 
 interface SummaryRow {
@@ -176,6 +173,12 @@ function parseStep(line: string): ParsedStep | null {
     const o = JSON.parse(line);
     return o && typeof o === "object" && !Array.isArray(o) ? o as ParsedStep : null;
   } catch { return null; }
+}
+
+function readTailSteps(file: string, limit: number) {
+  const steps = readWindowLines(file, 0, limit, false).map(parseStep);
+  // Skipping a new, half-written input could expose an older idle window.
+  return steps.every(step => step !== null) ? steps : [];
 }
 
 function hydrateTruncatedSteps(transcriptPath: string, steps: ParsedStep[]): void {
@@ -583,8 +586,7 @@ function parseAskQuestionTool(calls: ParsedStep["tool_calls"], prefixId: string)
   return undefined;
 }
 
-function hasOpenBackgroundTask(steps: ParsedStep[], mtimeMs: number): boolean {
-  if (Date.now() - mtimeMs > BACKGROUND_TURN_IDLE_TIMEOUT_MS) return false;
+function hasOpenBackgroundTask(steps: ParsedStep[]): boolean {
   const completed = collectBackgroundTaskCompletions(steps);
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i]!;
@@ -600,30 +602,16 @@ function hasOpenBackgroundTask(steps: ParsedStep[], mtimeMs: number): boolean {
   return false;
 }
 
-function summarizeTail(steps: ParsedStep[], hasLock: boolean, mtimeMs: number): { state: RuntimeSessionState; pendingQuestions: RuntimePendingQuestion[]; hasOpenBgTask: boolean } {
-  const pendingQuestions: RuntimePendingQuestion[] = [];
-  const openBg = hasOpenBackgroundTask(steps, mtimeMs);
-  let sawPostAskUserInput = false;
-  let lastMeaningful: ParsedStep | undefined;
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const s = steps[i]!;
-    if (!lastMeaningful && (s.type === "USER_INPUT" || s.type === "PLANNER_RESPONSE")) lastMeaningful = s;
-    if (s.type === "USER_INPUT") {
-      sawPostAskUserInput = true;
-      break;
-    }
-    if (s.type === "PLANNER_RESPONSE") {
-      const ask = parseAskQuestionTool(s.tool_calls, `ag-${i}`);
-      if (ask && !sawPostAskUserInput) {
-        pendingQuestions.push(ask);
-        return { state: "attention", pendingQuestions, hasOpenBgTask: openBg };
-      }
-      break;
-    }
-  }
-  const activeWrite = hasLock || openBg || (Date.now() - mtimeMs <= RECENT_RUNNING_WINDOW_MS &&
-    lastMeaningful !== undefined && (lastMeaningful.status !== "DONE" || (Array.isArray(lastMeaningful.tool_calls) && lastMeaningful.tool_calls.length > 0)));
-  return { state: activeWrite ? "running" : "idle", pendingQuestions: [], hasOpenBgTask: openBg };
+function summarizeTail(steps: ParsedStep[], hasLock: boolean, mtimeMs: number) {
+  const last = steps.findLast(s => s.type === "USER_INPUT" || s.type === "PLANNER_RESPONSE");
+  const ask = last?.type === "PLANNER_RESPONSE" ? parseAskQuestionTool(last.tool_calls, `ag-${steps.lastIndexOf(last)}`) : undefined;
+  const background = hasOpenBackgroundTask(steps);
+  const pending = last?.type === "USER_INPUT" || (last && (last.status !== "DONE" || !!last.tool_calls?.length));
+  const age = Date.now() - mtimeMs;
+  const busy = (background && age <= BACKGROUND_TURN_IDLE_TIMEOUT_MS) || (pending && age <= RECENT_RUNNING_WINDOW_MS);
+  const state: RuntimeSessionState = ask ? "attention" : hasLock || busy ? "running"
+    : pending || background || !last ? "unknown" : "idle";
+  return { state, pendingQuestions: ask ? [ask] : [], at: last?.created_at ? Date.parse(last.created_at) : undefined };
 }
 
 function pageAfter<T extends { id: string }>(items: T[], after?: string): { page: T[]; next?: string } {
@@ -643,7 +631,7 @@ export class AntigravityRuntime {
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly recentCreated = new Map<string, { meta: BrainMeta; firstMessage?: string; expiresAt: number }>();
   private readonly sessionModels = new Map<string, string>();
-  private readonly events: Array<{ event: RuntimeTaskEvent; expiresAt: number }> = [];
+  private readonly events = new LocalTaskEvents(TASK_EVENT_TTL_MS);
   private accountTier?: string;
   private closed = false;
 
@@ -666,20 +654,15 @@ export class AntigravityRuntime {
   }
 
   private resolveState(
-    tailState: RuntimeSessionState,
-    hasPendingQuestion: boolean,
-    hasLock: boolean,
-    dbStatus?: string,
-    sessionId?: string,
-    notFullyIdle = false,
-    hasOpenBgTask = false,
+    tail: ReturnType<typeof summarizeTail>,
+    meta: Pick<BrainMeta, "sessionId" | "hasLock" | "dbStatus" | "notFullyIdle">,
   ): RuntimeSessionState {
-    const active = sessionId ? this.activeTurns.get(sessionId) : undefined;
-    if (active) return active.attention ? "attention" : "running";
-    if (hasPendingQuestion) return "attention";
-    if (dbStatus === "CASCADE_RUN_STATUS_RUNNING" || hasLock || notFullyIdle || hasOpenBgTask) return "running";
-    if (dbStatus === "CASCADE_RUN_STATUS_IDLE") return "idle";
-    return tailState;
+    if (this.activeTurns.has(meta.sessionId)) return "running";
+    if (this.events.missing(meta.sessionId, tail.at)) return "unknown";
+    if (tail.pendingQuestions.length) return "attention";
+    if (meta.dbStatus === "CASCADE_RUN_STATUS_RUNNING" || meta.hasLock || meta.notFullyIdle) return "running";
+    if (this.recentCreated.has(meta.sessionId) && tail.state === "unknown") return "idle";
+    return tail.state;
   }
 
   private canSendMeta(meta: BrainMeta, state: RuntimeSessionState): boolean {
@@ -842,7 +825,8 @@ export class AntigravityRuntime {
               transcriptTitle = extractUserRequest(step.content);
             }
           }
-          const tailSteps = readWindowLines(item.transcriptPath, 0, SUMMARY_TAIL_BYTES, false).map(parseStep).filter((s): s is ParsedStep => s !== null);
+          const tailSteps = readTailSteps(item.transcriptPath, SUMMARY_TAIL_BYTES);
+          this.recentCreated.delete(item.sessionId);
           if (!transcriptTitle) {
             const fallbackUser = tailSteps.find((s) => s.type === "USER_INPUT");
             transcriptTitle = fallbackUser ? extractUserRequest(fallbackUser.content) : "";
@@ -856,7 +840,7 @@ export class AntigravityRuntime {
           // When subagentsWorking > 0, Antigravity sets not_fully_idle=1 for the child subagents;
           // keep parent state as idle so UI/effectiveAgentStatus distinguishes "子 agent 工作中".
           const notFullyIdle = Number(item.summary?.not_fully_idle) === 1 && !((counts?.[1] ?? 0) > 0);
-          const state = this.resolveState(tail.state, tail.pendingQuestions.length > 0, item.hasLock, item.summary?.status, item.sessionId, notFullyIdle, tail.hasOpenBgTask);
+          const state = this.resolveState(tail, { ...item, dbStatus: item.summary?.status, notFullyIdle });
           out.push({
             sessionId: item.sessionId,
             transcriptPath: item.transcriptPath,
@@ -882,7 +866,7 @@ export class AntigravityRuntime {
           const counts = countsByParent.get(id);
           out.unshift({
             ...entry.meta,
-            state: this.resolveState("idle", false, false, undefined, id),
+            state: this.resolveState(summarizeTail([], false, entry.meta.mtimeMs), entry.meta),
             ...(counts?.[0] ? { subagents: counts[0], subagentsWorking: counts[1] } : {}),
           });
         }
@@ -1078,7 +1062,7 @@ export class AntigravityRuntime {
     if (!meta || meta.project.id !== projectId) throw new RuntimeError("not_found", "未找到对应的 Antigravity 会话。");
     const boundedLimit = Math.min(Math.max(Math.trunc(limit) || 60, 1), RUNTIME_DETAIL_LIMIT);
     const steps = meta.transcriptPath && existsSync(meta.transcriptPath)
-      ? readWindowLines(meta.transcriptPath, 0, DETAIL_TAIL_BYTES, false).map(parseStep).filter((s): s is ParsedStep => s !== null)
+      ? readTailSteps(meta.transcriptPath, DETAIL_TAIL_BYTES)
       : [];
     if (meta.transcriptPath && steps.length > 0) hydrateTruncatedSteps(meta.transcriptPath, steps);
     const messages: RuntimeSessionMessage[] = [];
@@ -1145,7 +1129,7 @@ export class AntigravityRuntime {
       messages.push({ id: `ag-init-${sessionId}`, role: "user", text: cleanText(createdFirst, MAX_MESSAGE_TEXT) || createdFirst });
     }
     const tailSummary = summarizeTail(steps, meta.hasLock, meta.mtimeMs);
-    const state = this.resolveState(tailSummary.state, tailSummary.pendingQuestions.length > 0, meta.hasLock, meta.dbStatus, meta.sessionId, Boolean(meta.notFullyIdle), tailSummary.hasOpenBgTask);
+    const state = this.resolveState(tailSummary, meta);
     const canSend = !isChild && this.canSendMeta(meta, state);
     const pendingQuestions = tailSummary.pendingQuestions.map((pq) => ({
       ...pq,
@@ -1175,22 +1159,8 @@ export class AntigravityRuntime {
     return reply;
   }
 
-  private pushTaskEvent(requestId: string, kind: RuntimeTaskEvent["kind"]): void {
-    if (this.closed) return;
-    const now = Date.now();
-    for (let i = this.events.length - 1; i >= 0; i--) {
-      if (this.events[i]!.expiresAt <= now) this.events.splice(i, 1);
-    }
-    this.events.push({ event: { eventId: randomUUID(), requestId, kind }, expiresAt: now + TASK_EVENT_TTL_MS });
-    if (this.events.length > TASK_EVENT_LIMIT) this.events.shift();
-  }
-
-  taskEvents(): RuntimeTaskEvent[] {
-    const now = Date.now();
-    for (let i = this.events.length - 1; i >= 0; i--) {
-      if (this.events[i]!.expiresAt <= now) this.events.splice(i, 1);
-    }
-    return this.events.map(({ event }) => event);
+  taskEvents() {
+    return this.events.list();
   }
 
   private async openAcpServer(cwd: string) {
@@ -1211,22 +1181,17 @@ export class AntigravityRuntime {
     child.stdin.on("error", () => {});
 
     let nextRpcId = 1;
-    let handoffDone = false;
-    let emittedProgress = false;
-    let emittedTerminal = false;
     let promptRpcId = -1;
-    let boundProjectId = "";
-    let boundSessionId = "";
-    let boundRequestId: string | undefined;
+    let task: LocalTask | undefined;
     const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
     const cleanupChild = () => {
-      if (boundSessionId) {
-        const tracked = this.activeTurns.get(boundSessionId);
+      if (task) {
+        const tracked = this.activeTurns.get(task.sessionId);
         if (tracked?.child === child) {
           clearTimeout(tracked.timer);
           if (tracked.maxTimer) clearTimeout(tracked.maxTimer);
-          this.activeTurns.delete(boundSessionId);
+          this.activeTurns.delete(task.sessionId);
         }
       }
       try { child.stdin.end(); } catch {}
@@ -1234,11 +1199,11 @@ export class AntigravityRuntime {
     };
 
     const touchActiveTurn = () => {
-      if (!boundSessionId || emittedTerminal) return;
-      const tracked = this.activeTurns.get(boundSessionId);
+      if (!task || task.closed) return;
+      const tracked = this.activeTurns.get(task.sessionId);
       if (!tracked || tracked.child !== child) return;
       clearTimeout(tracked.timer);
-      tracked.timer = setTimeout(() => emitTerminal("stopped"), BACKGROUND_TURN_IDLE_TIMEOUT_MS);
+      tracked.timer = setTimeout(task.close, BACKGROUND_TURN_IDLE_TIMEOUT_MS);
       tracked.timer.unref();
     };
 
@@ -1250,19 +1215,12 @@ export class AntigravityRuntime {
       }
     };
 
-    const emitTerminal = (kind: "completed" | "stopped") => {
-      if (!handoffDone || emittedTerminal) return;
-      emittedTerminal = true;
-      if (boundRequestId) this.pushTaskEvent(boundRequestId, kind);
-      cleanupChild();
-    };
-
     const writePacket = (payload: Record<string, unknown>) => {
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
     };
 
     child.stdout.on("data", lineSplitter((line) => {
-      if (emittedTerminal) return;
+      if (task?.closed) return;
       let packet: Record<string, unknown>;
       try { packet = JSON.parse(line) as Record<string, unknown>; } catch { return; }
       const id = packet.id;
@@ -1275,39 +1233,34 @@ export class AntigravityRuntime {
               writePacket({ id, result: { outcome: { outcome: "cancelled" } } });
             } catch {}
           }
-          const tracked = boundSessionId ? this.activeTurns.get(boundSessionId) : undefined;
-          if (tracked) tracked.attention = true;
-          if (handoffDone && !emittedTerminal) {
+          if (task) {
             try {
-              writePacket({ id: nextRpcId++, method: "session/close", params: { sessionId: boundSessionId } });
+              writePacket({ id: nextRpcId++, method: "session/close", params: { sessionId: task.sessionId } });
             } catch {}
-            if (boundRequestId) this.pushTaskEvent(boundRequestId, "attention");
-            emitTerminal("stopped");
+            task.close("attention");
           } else {
             failPendingRpc(new RuntimeError("not_found", "Antigravity 请求人工交互确认，请在桌面窗口查看。"));
             cleanupChild();
           }
           return;
         }
-        if (handoffDone && method === "session/update") {
+        if (task && method === "session/update") {
+          const p = packet.params as Record<string, unknown> | undefined;
+          if (p?.sessionId !== task.sessionId) return;
           touchActiveTurn();
-          if (!emittedProgress && boundRequestId) {
-            const p = packet.params && typeof packet.params === "object" ? packet.params as Record<string, unknown> : undefined;
-            const update = p?.update && typeof p.update === "object" ? p.update as Record<string, unknown> : undefined;
-            const kind = update?.sessionUpdate;
-            if (kind === "agent_message_chunk" || kind === "tool_call" || kind === "tool_call_update") {
-              emittedProgress = true;
-              this.pushTaskEvent(boundRequestId, "progress");
-            }
-          }
+          const kind = (p.update as Record<string, unknown> | undefined)?.sessionUpdate;
+          if (kind === "agent_message_chunk" || kind === "tool_call" || kind === "tool_call_update") task.progress();
         }
         return;
       }
-      if (typeof id === "number" && id === promptRpcId && handoffDone) {
+      if (typeof id === "number" && id === promptRpcId && task) {
         try {
-          writePacket({ id: nextRpcId++, method: "session/close", params: { sessionId: boundSessionId } });
+          writePacket({ id: nextRpcId++, method: "session/close", params: { sessionId: task.sessionId } });
         } catch {}
-        emitTerminal(packet.error !== undefined ? "stopped" : "completed");
+        const reason = (packet.result as Record<string, unknown> | undefined)?.stopReason;
+        if (reason === "cancelled") task.close("stopped");
+        else if (reason === "end_turn" || reason === "max_tokens" || reason === "max_turn_requests" || reason === "refusal") task.close("completed");
+        else task.close();
         return;
       }
       if (typeof id === "number" && pendingRpc.has(id)) {
@@ -1322,12 +1275,12 @@ export class AntigravityRuntime {
     child.stderr.on("data", () => {});
     child.on("error", (err) => {
       failPendingRpc(err);
-      if (handoffDone && !emittedTerminal) emitTerminal("stopped");
+      if (task) task.close();
       else cleanupChild();
     });
-    child.on("exit", () => {
+    child.on("close", () => {
       failPendingRpc(new Error("agy acp exited"));
-      if (handoffDone && !emittedTerminal) emitTerminal("stopped");
+      if (task) task.close();
       else cleanupChild();
     });
 
@@ -1363,22 +1316,18 @@ export class AntigravityRuntime {
         });
       },
       bindTurn: (projectId: string, sessionId: string, requestId?: string) => {
-        boundProjectId = projectId;
-        boundSessionId = sessionId;
-        boundRequestId = requestId;
-        handoffDone = true;
-        const timer = setTimeout(() => emitTerminal("stopped"), BACKGROUND_TURN_IDLE_TIMEOUT_MS);
+        task = this.events.observe(sessionId, requestId, cleanupChild);
+        const timer = setTimeout(task.close, BACKGROUND_TURN_IDLE_TIMEOUT_MS);
         timer.unref();
-        const maxTimer = setTimeout(() => emitTerminal("stopped"), BACKGROUND_TURN_MAX_MS);
+        const maxTimer = setTimeout(task.close, BACKGROUND_TURN_MAX_MS);
         maxTimer.unref();
         this.activeTurns.set(sessionId, {
           child,
-          projectId: boundProjectId,
-          attention: false,
+          projectId,
           timer,
           maxTimer,
           notify: (method, params) => writePacket({ method, params }),
-          emitTerminal,
+          task,
         });
       },
       abort: () => {
@@ -1421,7 +1370,8 @@ export class AntigravityRuntime {
     const meta = this.scanBrains().find((m) => m.sessionId === sessionId);
     if (!meta || meta.project.id !== projectId) throw new RuntimeError("not_found", "未找到对应的 Antigravity 会话。");
     if (meta.cwd !== undefined && !existsSync(meta.cwd)) throw new RuntimeError("not_found", MISSING_CWD_REASON);
-    if (this.activeTurns.has(sessionId) || meta.hasLock || meta.state === "running") {
+    if (meta.state === "unknown") throw new RuntimeError("not_found", "尚未确认该会话可接收消息，未发送。");
+    if (this.activeTurns.has(sessionId) || meta.hasLock || (meta.state !== "idle" && meta.state !== "attention")) {
       throw new RuntimeError("not_found", RUNNING_REASON);
     }
     if (this.activeTurns.size >= MAX_CONCURRENT_TURNS) {
@@ -1524,13 +1474,14 @@ export class AntigravityRuntime {
     if (tracked && tracked.projectId === projectId) {
       try {
         tracked.notify("session/cancel", { sessionId });
-      } catch {}
-      await new Promise((r) => setTimeout(r, 150));
-      tracked.emitTerminal("stopped");
-      return { interrupted: true };
+        const interrupted = await tracked.task.interrupted();
+        if (interrupted !== undefined) return { interrupted };
+      } catch { /* A lost acknowledgment gives no terminal evidence. */ }
+      throw new RuntimeError("outcome_unknown", "尚未确认本轮是否中断，请在原会话核对。");
     }
     const meta = this.scanBrains().find((m) => m.sessionId === sessionId);
     if (!meta || meta.project.id !== projectId) throw new RuntimeError("not_found", "未找到对应的 Antigravity 会话。");
+    if (meta.state === "unknown") throw new RuntimeError("outcome_unknown", "尚未确认该会话是否运行，请在原会话核对。");
     if (meta.hasLock || meta.state === "running") {
       throw new RuntimeError("unsupported", "该会话正在 Antigravity 桌面端运行，请在桌面端停止。");
     }
@@ -1575,6 +1526,6 @@ export class AntigravityRuntime {
       this.activeTurns.delete(id);
     }
     this.recentCreated.clear();
-    this.events.length = 0;
+    this.events.close();
   }
 }

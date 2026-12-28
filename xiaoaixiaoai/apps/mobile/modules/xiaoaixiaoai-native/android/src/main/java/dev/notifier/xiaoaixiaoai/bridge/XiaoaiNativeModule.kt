@@ -97,6 +97,8 @@ class XiaoaiNativeModule : Module() {
       XiaoaiService.sync(context)
     }
 
+    Function("otaServer") { Prefs.otaServer }
+
     Function("notifierState") {
       val p = Prefs(context)
       mapOf(

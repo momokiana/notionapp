@@ -4,6 +4,7 @@ import {
   deliveryText,
   effectiveAgentStatus,
   reconcileDelivery,
+  sameRuntimeObservation,
   type Affair,
   type Agent,
   type AssistantItem,
@@ -13,6 +14,7 @@ import {
 } from "@xiaoaixiaoai/protocol";
 import { active, answeredInTime, deadline, followHistory, followsTarget, observe } from "./affairs.ts";
 import { sameConversation, sourceFor, validPage } from "./projects.ts";
+import { currentReply } from "./project-bindings.ts";
 import type { WakeEngine } from "./wake-engine.ts";
 import { clip } from "./speech.ts";
 import { isCredential } from "./memory.ts";
@@ -45,6 +47,7 @@ function signature(agent: Agent) {
   return JSON.stringify([
     effectiveAgentStatus(agent),
     agent.turn,
+    agent.observation,
     agent.source === "runtime" ? agent.updatedAt : undefined,
   ]);
 }
@@ -184,8 +187,8 @@ export class FollowMonitor {
         grantVersions: noticeGrant(a.agent, a.session, a.grantVersion),
         affairId: a.id,
         agent: a.agent,
-        verdict: a.state === "decision" ? "decide" : undefined,
-        eventId: a.observed,
+        verdict: !a.problem && a.state === "decision" ? "decide" : undefined,
+        eventId: a.problem ? undefined : a.observed,
         body,
       },
       a.session,
@@ -240,10 +243,14 @@ export class FollowMonitor {
       });
       if (stale()) return;
       if (!permitted()) throw new Error("changed");
-      if (!sameConversation(agent, this.ports.agentByKey(agent.key))) throw new Error("changed");
+      const current = this.ports.agentByKey(agent.key);
+      if (!sameConversation(agent, current)) throw new Error("changed");
       // A newer snapshot already scheduled a trailing read. Publishing this
       // page would both race takeover and consume the only fresh observation.
-      if (a.onCompletion && hint?.dirty) return;
+      if (hint?.dirty) return;
+      if (agent.observation?.phase === "unknown" ||
+          !sameRuntimeObservation(agent.observation, current?.observation) ||
+          !sameRuntimeObservation(agent.observation, page.observation)) throw new Error("changed");
       const it = a.actionId ? this.ports.items().find((i) => i.action?.id === a.actionId) : undefined;
       if (it?.action?.delivery && validPage(agent, this.ports.agentByKey(agent.key), page)) {
         const act = it.action;
@@ -254,10 +261,12 @@ export class FollowMonitor {
       }
       const now = this.ports.now();
       const next: StoredAffair = observe(a, agent, page, now);
+      const reply = next.state === "replied" && page.events.find(e => e.id === next.observed);
+      if (next.state === "replied" && !next.problem &&
+          !currentReply(agent, page, reply ? reply.turnId : undefined)) throw new Error("changed");
       if (next.observed !== a.observed) {
-        const event = next.state === "replied" && page.events.find(e => e.id === next.observed);
-        next.replyFingerprint = event && event.kind === "assistant_message" && event.text.length > 2000
-          ? fingerprint(event) : undefined;
+        next.replyFingerprint = reply && reply.kind === "assistant_message" && reply.text.length > 2000
+          ? fingerprint(reply) : undefined;
       }
       if (a.onCompletion && a.state === "replied" && next.state === "replied" && next.observed !== a.observed &&
           !advancesReply(a, next, page)) {
@@ -281,7 +290,7 @@ export class FollowMonitor {
       const notify = next.onCompletion
         ? configured && !next.problem &&
           (this.ports.deferredCompletion?.(next, proof?.sources ?? []) ?? next.observed !== a.observed)
-        : changed;
+        : changed && (next.observed !== a.observed || next.state !== a.state || !!next.problem);
       // A slow model must never occupy a sync slot or stall a due reminder.
       if (notify) void this.onUpdate(next, agent, proof, hint).catch(() => {
         // Publishing errors cannot roll back the saved reply or replay it.
@@ -325,6 +334,8 @@ export class FollowMonitor {
     }
     const result = await this.ports.wake.assess({
       kind: "reply", targets: [target], current, evidence: next.onCompletion ? proof : undefined,
+      heading: { subject: affairSubject(next) },
+      reply: proof ? { source: proof.sources.at(-1)!, text: proof.reply } : undefined,
       facts: {
         state: next.state, problem: next.problem, event: next.observed,
         instruction: next.onCompletion ?
@@ -337,10 +348,11 @@ export class FollowMonitor {
     });
     if (!result?.current()) return;
     await this.ports.emit({
-      kind: "progress", service: "reply", agent: next.agent, affairId: next.id, eventId: next.observed,
-      title: affairSubject(next) + " · " + result.title, body: result.body, details: result.details,
+      kind: "progress", service: "reply", agent: next.agent, affairId: next.id,
+      eventId: result.reviewed ? result.sources[0]?.event : next.observed,
+      title: result.title, body: result.body, details: result.details,
       stage: result.stage, verdict: result.verdict, grantVersions: result.grantVersions,
-    }, next.session, proof?.sources ?? result.sources);
+    }, next.session, result.reviewed ? result.sources : proof?.sources ?? result.sources);
     if (next.onCompletion && result.verdict !== "decide" && result.current() &&
         this.ports.items().some(i => i.notice?.affairId === next.id && i.notice.eventId === next.observed &&
           i.notice.verdict === result.verdict)) {

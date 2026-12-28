@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -23,13 +23,13 @@ import {
   type RuntimeSessionReceipt,
   type RuntimeSessionSend,
   type RuntimeSessionState,
-  type RuntimeTaskEvent,
   type SubSession,
 } from "@xiaoaixiaoai/protocol";
 import { VERSION } from "@xiaoaixiaoai/update";
 import { localAppData, onPath } from "./platform.ts";
 import { RuntimeError } from "./runtime-errors.ts";
 import { lineSplitter } from "./util.ts";
+import { LocalTaskEvents, type LocalTask } from "./local-task-events.ts";
 
 const THREAD_LIST_LIMIT = 80;
 const STATUS_TAIL_BYTES = 512 * 1024;
@@ -37,11 +37,9 @@ const DETAIL_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGE_TEXT = 64_000;
 const MAX_DETAIL_BYTES = 900 * 1024;
 const MAX_CMD_OUTPUT_CHARS = 3_600;
-const RECENT_ACTIVE_WINDOW_MS = 15 * 60_000;
 const MAX_CONCURRENT_TURNS = 2;
 const BACKGROUND_TURN_TIMEOUT_MS = 30 * 60_000;
 const RECENT_CREATED_TTL_MS = 10 * 60_000;
-const TASK_EVENT_LIMIT = 128;
 const TASK_EVENT_TTL_MS = 15 * 60_000;
 const ACCOUNT_QUOTA_TTL_MS = 60_000;
 const ACCOUNT_QUOTA_ERROR_TTL_MS = 20_000;
@@ -83,10 +81,9 @@ interface ActiveTurn {
   child: ChildProcessByStdio<Writable, Readable, Readable>;
   projectId: string;
   turnId: string;
-  attention: boolean;
   timer: NodeJS.Timeout;
   rpc: (method: string, params: unknown, timeoutMs: number) => Promise<Record<string, unknown> | undefined>;
-  emitTerminal: (kind: "completed" | "stopped") => void;
+  task: LocalTask;
 }
 
 const INJECTED_USER_PREFIXES = [
@@ -371,27 +368,34 @@ function parseTimestamp(value: unknown): number | undefined {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 }
 
-function probeState(row: ThreadRow, active?: ActiveTurn): RuntimeSessionState {
-  if (active) return active.attention ? "attention" : "running";
-  if (row.archived) return "inactive";
+function rolloutState(row: ThreadRow, events: LocalTaskEvents): RuntimeSessionState {
   try {
-    if (row.rollout_path && existsSync(row.rollout_path)) {
-      const st = statSync(row.rollout_path);
-      if (Date.now() - st.mtimeMs <= RECENT_ACTIVE_WINDOW_MS) {
-        const lines = readTailLines(row.rollout_path, STATUS_TAIL_BYTES);
-        for (let i = lines.length - 1; i >= 0; i--) {
-          let parsed: Record<string, unknown>;
-          try { parsed = JSON.parse(lines[i]!) as Record<string, unknown>; } catch { continue; }
-          if (parsed.type === "event_msg" && parsed.payload && typeof parsed.payload === "object") {
-            const kind = (parsed.payload as Record<string, unknown>).type;
-            if (kind === "task_started") return "running";
-            if (kind === "task_complete" || kind === "turn_aborted") return "idle";
-          }
-        }
+    let state: RuntimeSessionState = "unknown";
+    let turnId: string | undefined;
+    let at: number | undefined;
+    for (const line of readTailLines(row.rollout_path, STATUS_TAIL_BYTES)) {
+      const event = JSON.parse(line);
+      if (event?.type !== "event_msg") continue;
+      const p = event.payload;
+      if (!p || (p.thread_id && p.thread_id !== row.id)) return "unknown";
+      const ts = parseTimestamp(event.timestamp);
+      if (ts && at && ts < at) continue;
+      if (p.type === "task_started" || p.type === "thread_rolled_back") {
+        state = p.type === "task_started" ? "running" : "unknown";
+        turnId = isRuntimeId(p.turn_id) ? p.turn_id : undefined;
+        at = ts;
+      } else if (p.type === "task_complete" || p.type === "turn_aborted") {
+        // Legacy rollouts may have no turn ids at all. A scoped end must
+        // match the start that is still visible in this bounded read.
+        if (p.turn_id !== turnId) continue;
+        state = "idle";
+        at = ts;
       }
     }
-  } catch { /* fallback to idle if file cannot be probed */ }
-  return "idle";
+    return state !== "unknown" && !events.missing(row.id, at, state === "idle" ? turnId : undefined) ? state : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 function headTailText(text: string, head: number, tail: number): string {
@@ -599,7 +603,7 @@ export class CodexLocalRuntime {
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly recentCreated = new Map<string, { row: ThreadRow; expiresAt: number }>();
   private readonly rolloutCache = new Map<string, { mtimeMs: number; size: number; meta: RolloutMeta }>();
-  private readonly events: Array<{ event: RuntimeTaskEvent; expiresAt: number }> = [];
+  private readonly events = new LocalTaskEvents(TASK_EVENT_TTL_MS);
   private accountQuota?: ModelQuota;
   private accountQuotaFetchedAt = 0;
   private accountQuotaCheckedAt = 0;
@@ -653,6 +657,14 @@ export class CodexLocalRuntime {
     return this.recentCreated.get(sessionId)?.row;
   }
 
+  private probeState(row: ThreadRow): RuntimeSessionState {
+    const active = this.activeTurns.get(row.id);
+    if (active) return "running";
+    if (row.archived) return "inactive";
+    if (!row.rollout_path && this.recentCreated.has(row.id) && !this.events.missing(row.id)) return "idle";
+    return rolloutState(row, this.events);
+  }
+
   private subagentIndex() {
     const dbPath = findDbPath(this.codexHome);
     const rows = dbPath ? querySubagentRows(dbPath).filter((r) => isRuntimeId(r.id)) : [];
@@ -666,7 +678,7 @@ export class CodexLocalRuntime {
     for (const r of rows) {
       const pid = parentOf.get(r.id);
       if (!pid) continue;
-      const working = probeState(r, this.activeTurns.get(r.id)) === "running";
+      const working = this.probeState(r) === "running";
       const list = childrenByParent.get(pid) ?? [];
       list.push({ row: r, working });
       childrenByParent.set(pid, list);
@@ -779,7 +791,7 @@ export class CodexLocalRuntime {
   private toEntry(row: ThreadRow, counts?: [number, number], readOnlyChild = false, accountQuota?: ModelQuota): { project: DshDirectoryProject; session: RuntimeSession; archived: boolean } {
     const project = projectForCwd(row.cwd);
     const archived = row.archived === 1;
-    const state = probeState(row, this.activeTurns.get(row.id));
+    const state = this.probeState(row);
     const updatedAt = typeof row.updated_at_ms === "number" && row.updated_at_ms > 0
       ? row.updated_at_ms
       : typeof row.updated_at === "number" && row.updated_at > 0
@@ -801,7 +813,7 @@ export class CodexLocalRuntime {
         id: row.id,
         title: rawTitle,
         state,
-        canSend: !readOnlyChild && this.enableSend && !archived && state !== "running" && state !== "attention" && !!row.cwd && existsSync(row.cwd),
+        canSend: !readOnlyChild && this.enableSend && state === "idle" && !!row.cwd && existsSync(row.cwd),
         ...(model ? { model } : {}),
         ...(meta.contextTokens !== undefined ? { contextTokens: meta.contextTokens } : {}),
         ...(meta.contextLimit !== undefined ? { contextLimit: meta.contextLimit } : {}),
@@ -946,22 +958,8 @@ export class CodexLocalRuntime {
     return reply;
   }
 
-  private pushTaskEvent(requestId: string, kind: RuntimeTaskEvent["kind"]): void {
-    if (this.closed) return;
-    const now = Date.now();
-    for (let i = this.events.length - 1; i >= 0; i--) {
-      if (this.events[i]!.expiresAt <= now) this.events.splice(i, 1);
-    }
-    this.events.push({ event: { eventId: randomUUID(), requestId, kind }, expiresAt: now + TASK_EVENT_TTL_MS });
-    if (this.events.length > TASK_EVENT_LIMIT) this.events.shift();
-  }
-
-  taskEvents(): RuntimeTaskEvent[] {
-    const now = Date.now();
-    for (let i = this.events.length - 1; i >= 0; i--) {
-      if (this.events[i]!.expiresAt <= now) this.events.splice(i, 1);
-    }
-    return this.events.map(({ event }) => event);
+  taskEvents() {
+    return this.events.list();
   }
 
   private async openAppServer(cwd: string) {
@@ -970,21 +968,15 @@ export class CodexLocalRuntime {
     const child = spawnCodexAppServer(exe, cwd, this.codexHome);
 
     let nextRpcId = 1;
-    let handoffDone = false;
-    let emittedProgress = false;
-    let emittedTerminal = false;
-    let boundProjectId = "";
-    let boundSessionId = "";
-    let boundTurnId = "";
-    let boundRequestId: string | undefined;
+    let task: LocalTask | undefined;
     const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
     const cleanupChild = () => {
-      if (boundSessionId) {
-        const tracked = this.activeTurns.get(boundSessionId);
+      if (task) {
+        const tracked = this.activeTurns.get(task.sessionId);
         if (tracked?.child === child) {
           clearTimeout(tracked.timer);
-          this.activeTurns.delete(boundSessionId);
+          this.activeTurns.delete(task.sessionId);
         }
       }
       try { child.stdin.end(); } catch {}
@@ -999,52 +991,54 @@ export class CodexLocalRuntime {
       }
     };
 
-    const emitTerminal = (kind: "completed" | "stopped") => {
-      if (!handoffDone || emittedTerminal) return;
-      emittedTerminal = true;
-      if (boundRequestId) this.pushTaskEvent(boundRequestId, kind);
-      cleanupChild();
+    const notify = (packet: Record<string, unknown>) => {
+      if (task?.closed) return;
+      const { id, method } = packet;
+      // Server-initiated interactive approval / user input request cannot complete unattended.
+      if (typeof id === "number" || typeof id === "string") {
+        if (task) {
+          task.close("attention");
+        } else {
+          failPendingRpc(new RuntimeError("not_found", "Codex 请求人工交互确认，请在桌面窗口查看。"));
+          cleanupChild();
+        }
+        return;
+      }
+      if (method === "account/rateLimits/updated") {
+        const now = Date.now();
+        const parsed = parseAccountRateLimits(packet.params, now);
+        if (parsed) {
+          this.accountQuota = parsed;
+          this.accountQuotaCheckedAt = now;
+          if (parsed.available) this.accountQuotaFetchedAt = now;
+        }
+        return;
+      }
+      if (task && (method === "item/completed" || method === "turn/completed")) {
+        const p = packet.params as Record<string, unknown> | undefined;
+        if (p?.threadId !== task.sessionId) return;
+        if (method === "item/completed") {
+          if (p.turnId === task.turnId) task.progress();
+        } else {
+          const turn = p.turn as Record<string, unknown> | undefined;
+          if (turn && turn.id === task.turnId) {
+            if (turn.status === "completed") task.close("completed");
+            else if (turn.status === "interrupted" || turn.status === "failed") task.close("stopped");
+            else task.close();
+          }
+        }
+      }
     };
 
     child.stdout.on("data", lineSplitter((line) => {
       let packet: Record<string, unknown>;
       try { packet = JSON.parse(line) as Record<string, unknown>; } catch { return; }
-      const id = packet.id;
-      const method = packet.method;
+      const { id, method } = packet;
       if (typeof method === "string") {
-        // Server-initiated interactive approval / user input request cannot complete unattended.
-        if (typeof id === "number" || typeof id === "string") {
-          const tracked = boundSessionId ? this.activeTurns.get(boundSessionId) : undefined;
-          if (tracked) tracked.attention = true;
-          if (handoffDone && !emittedTerminal) {
-            if (boundRequestId) this.pushTaskEvent(boundRequestId, "attention");
-            emitTerminal("stopped");
-          } else {
-            failPendingRpc(new RuntimeError("not_found", "Codex 请求人工交互确认，请在桌面窗口查看。"));
-            cleanupChild();
-          }
-          return;
-        }
-        if (method === "account/rateLimits/updated") {
-          const now = Date.now();
-          const parsed = parseAccountRateLimits(packet.params, now);
-          if (parsed) {
-            this.accountQuota = parsed;
-            this.accountQuotaCheckedAt = now;
-            if (parsed.available) this.accountQuotaFetchedAt = now;
-          }
-          return;
-        }
-        if (handoffDone && method === "item/completed" && !emittedProgress && boundRequestId) {
-          emittedProgress = true;
-          this.pushTaskEvent(boundRequestId, "progress");
-        } else if (handoffDone && method === "turn/completed") {
-          const p = packet.params && typeof packet.params === "object" ? packet.params as Record<string, unknown> : undefined;
-          const turn = p?.turn && typeof p.turn === "object" ? p.turn as Record<string, unknown> : undefined;
-          if (p?.threadId === boundSessionId && (!boundTurnId || turn?.id === boundTurnId)) {
-            emitTerminal(turn?.status === "completed" ? "completed" : "stopped");
-          }
-        }
+        // A turn/start response and its completed event can share a chunk.
+        // Let the preceding RPC continuation bind its exact id first.
+        if (task) notify(packet);
+        else queueMicrotask(() => notify(packet));
         return;
       }
       if (typeof id === "number" && pendingRpc.has(id)) {
@@ -1059,12 +1053,12 @@ export class CodexLocalRuntime {
     child.stderr.on("data", () => {});
     child.on("error", (err) => {
       failPendingRpc(err);
-      if (handoffDone && !emittedTerminal) emitTerminal("stopped");
+      if (task) task.close();
       else cleanupChild();
     });
-    child.on("exit", () => {
+    child.on("close", () => {
       failPendingRpc(new Error("codex app-server exited"));
-      if (handoffDone && !emittedTerminal) emitTerminal("stopped");
+      if (task) task.close();
       else cleanupChild();
     });
 
@@ -1089,14 +1083,10 @@ export class CodexLocalRuntime {
     return {
       rpc,
       bindTurn: (projectId: string, sessionId: string, turnId: string, requestId?: string) => {
-        boundProjectId = projectId;
-        boundSessionId = sessionId;
-        boundTurnId = turnId;
-        boundRequestId = requestId;
-        handoffDone = true;
-        const timer = setTimeout(() => emitTerminal("stopped"), BACKGROUND_TURN_TIMEOUT_MS);
+        task = this.events.observe(sessionId, requestId, cleanupChild, turnId);
+        const timer = setTimeout(task.close, BACKGROUND_TURN_TIMEOUT_MS);
         timer.unref();
-        this.activeTurns.set(sessionId, { child, projectId: boundProjectId, turnId: boundTurnId, attention: false, timer, rpc, emitTerminal });
+        this.activeTurns.set(sessionId, { child, projectId, turnId, timer, rpc, task });
       },
       abort: () => {
         failPendingRpc(new Error("aborted"));
@@ -1115,8 +1105,8 @@ export class CodexLocalRuntime {
     if (row.archived || !row.cwd || !existsSync(row.cwd)) {
       throw new RuntimeError("not_found", "该 Codex 会话已归档或工作目录不可访问。");
     }
-    if (this.activeTurns.has(sessionId) || probeState(row) === "running") {
-      throw new RuntimeError("not_found", "该 Codex 会话当前正在工作，请稍后再试。");
+    if (this.probeState(row) !== "idle") {
+      throw new RuntimeError("not_found", "尚未确认该 Codex 会话空闲，未发送。");
     }
     if (this.activeTurns.size >= MAX_CONCURRENT_TURNS) {
       throw new RuntimeError("offline", "后台 Codex 任务数已达上限，请等待现有任务完成后再试。");
@@ -1226,19 +1216,21 @@ export class CodexLocalRuntime {
     const tracked = this.activeTurns.get(sessionId);
     if (tracked && tracked.projectId === projectId) {
       try {
-        await tracked.rpc("turn/interrupt", { threadId: sessionId, turnId: tracked.turnId }, 5_000);
-      } catch {
-        // Fall through to terminal cleanup so a hung child is still stopped cleanly.
-      } finally {
-        tracked.emitTerminal("stopped");
-      }
-      return { interrupted: true };
+        // Only a matching turn/completed event confirms interruption. It
+        // may arrive even when the separate RPC acknowledgement is lost.
+        void tracked.rpc("turn/interrupt", { threadId: sessionId, turnId: tracked.turnId }, 5_000).catch(() => {});
+        const interrupted = await tracked.task.interrupted();
+        if (interrupted !== undefined) return { interrupted };
+      } catch { /* A lost acknowledgment gives no terminal evidence. */ }
+      throw new RuntimeError("outcome_unknown", "尚未确认本轮是否中断，请在原会话核对。");
     }
     const row = this.findRow(sessionId);
     if (!row || !isRuntimeId(row.id) || projectForCwd(row.cwd).id !== projectId) {
       throw new RuntimeError("not_found", "未找到对应的本地 Codex 会话。");
     }
-    if (probeState(row) === "running") {
+    const state = this.probeState(row);
+    if (state === "unknown") throw new RuntimeError("outcome_unknown", "尚未确认该会话是否运行，请在原会话核对。");
+    if (state === "running") {
       throw new RuntimeError("unsupported", "该会话正在 Codex 桌面端运行，请在桌面端停止。");
     }
     return { interrupted: false };
@@ -1252,7 +1244,7 @@ export class CodexLocalRuntime {
       this.activeTurns.delete(id);
     }
     this.recentCreated.clear();
-    this.events.length = 0;
+    this.events.close();
     this.accountQuotaInFlight = undefined;
   }
 }

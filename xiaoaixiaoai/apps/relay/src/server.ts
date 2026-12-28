@@ -7,6 +7,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
   effectiveAgentStatus,
+  validatedRuntimeSnapshot,
   isJoinId,
   isPairCode,
   joinLink,
@@ -37,6 +38,7 @@ import {
 } from "@xiaoaixiaoai/protocol";
 import { VERSION } from "@xiaoaixiaoai/update";
 import { Store } from "./store.ts";
+import { serveOta } from "./ota.ts";
 import { LedgerService } from "./ledger/service.ts";
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
@@ -364,6 +366,11 @@ export class Relay {
         assistant: [...new Set(activeTargets.map((t) => t.provider))],
         voice: this.opts.live?.provider === "local" ? "local" : null,
       });
+      return;
+    }
+
+    if (path.startsWith("/v1/ota/")) {
+      await serveOta(req, res, path, this.opts.releasesDir);
       return;
     }
 
@@ -1852,7 +1859,9 @@ export class Relay {
         const agents = frame.agents
           .slice(0, MAX_AGENTS)
           .filter((a) => a && typeof a.localId === "string" && typeof a.source === "string")
-          .map((a) => ({ ...a, deviceId: conn.device.id, key: `${conn.device.id}/${a.source}:${a.localId}` }));
+          .map((a): Agent => {
+            return validatedRuntimeSnapshot({ ...a, deviceId: conn.device.id, key: `${conn.device.id}/${a.source}:${a.localId}` });
+          });
         this.agents.set(conn.device.id, agents);
         this.broadcast({ type: "agents", seq: ++this.seq, deviceId: conn.device.id, agents });
         this.assistant.onAgents(conn.device.id, agents);

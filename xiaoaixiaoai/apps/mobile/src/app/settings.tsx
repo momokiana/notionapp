@@ -11,6 +11,7 @@ import { Card, PageBackground, SectionHeader } from "../components/ui";
 import { Mascot, Sparkle } from "../components/Mascot";
 import { StarTrail } from "../components/Starlight";
 import { useLive, useSettings, type ThemeMode } from "../lib/store";
+import { applyOta, checkForOta, otaStatus, useOta } from "../lib/ota";
 import { signOut } from "../lib/session";
 import { isMockServer } from "../lib/mock";
 import { loadAssistant, loadAssistantProfile, setAssistantReplyMode, useAssistant } from "../lib/assistant";
@@ -384,6 +385,8 @@ export default function SettingsScreen() {
 function UpdateRow({ demo }: { demo: boolean }) {
   const p = usePalette();
   const { phase, progress, note } = useUpdate();
+  const ota = useOta((s) => s.phase);
+  const status = demo ? null : otaStatus(ota);
   const release = useNewRelease();
   const version = currentVersion();
   const mb = release?.size ? ` · ${(release.size / 1048576).toFixed(0)} MB` : "";
@@ -408,7 +411,7 @@ function UpdateRow({ demo }: { demo: boolean }) {
         ? installUpdate
         : release
           ? () => void downloadUpdate()
-          : () => void checkForUpdate(true);
+          : () => { void checkForUpdate(true); void checkForOta(true); };
   const badge = release && phase === "available" ? "更新" : phase === "ready" ? "安装" : null;
   const right =
     phase === "checking" || phase === "downloading" ? (
@@ -420,6 +423,12 @@ function UpdateRow({ demo }: { demo: boolean }) {
     ) : undefined;
   return (
     <Row icon={release ? "cellphone-arrow-down" : "update"} title={release ? "有新版本" : "检查更新"} sub={sub} right={right} onPress={onPress}>
+      {status ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <Text style={{ flex: 1, color: p.muted, fontSize: 12.5 }}>{status}</Text>
+          {ota === "ready" ? <Button compact onPress={() => void applyOta()}>立即重启</Button> : null}
+        </View>
+      ) : null}
       {phase === "downloading" ? (
         <ProgressBar progress={progress} color={p.primary} style={{ height: 6, borderRadius: 3, marginTop: space.sm, backgroundColor: p.surface3 }} />
       ) : release?.notes && phase === "available" ? (

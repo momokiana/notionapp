@@ -1,12 +1,13 @@
 import { noticeGrant } from "./notice-publisher.ts";
 import {
-  type Delivery, deliveryText, reconcileDelivery, type Affair, type ProjectLink, type Agent,
+  type Delivery, deliveryText, reconcileDelivery, sameRuntimeObservation, type Affair, type ProjectLink, type Agent,
   type AssistantAction, type AssistantItem, type ReleaseReport, type Supervision,
 } from "@xiaoaixiaoai/protocol";
 import type { Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
 import { followHistory, observe } from "./affairs.ts";
 import { projectFor, projectName, validPage } from "./projects.ts";
+import { currentReply } from "./project-bindings.ts";
 import type { AgentDirectory } from "./agent-directory.ts";
 import { clip, oneLine } from "./speech.ts";
 import { ReleaseSupervisor, type ReleasePorts, preserveReleaseRecord } from "./release-supervisor.ts";
@@ -198,7 +199,9 @@ export class Supervisions {
     };
     const page = await followHistory(follow, await read(), read);
     current();
-    if (!validPage(agent, this.ports.agentByKey(agent.key), page)) return;
+    const live = this.ports.agentByKey(agent.key);
+    if (!validPage(agent, live, page) || !sameRuntimeObservation(agent.observation, live?.observation) ||
+        !sameRuntimeObservation(agent.observation, page.observation) || agent.observation?.phase === "unknown") return;
     const delivery = reconcileDelivery(target.delivery, session, target.text, page.events);
     const item = this.ports.items().find((i) => i.action?.id === actionId);
     const old = item?.action?.delivery;
@@ -214,7 +217,7 @@ export class Supervisions {
       this.stopSupervision(sup.id);
       return;
     }
-    if (!delivery.originalId) return;
+    if (!delivery.originalId || !currentReply(agent, page, target.delivery.turnId)) return;
     if (next.awaitingInput || agent.errored) {
       const signature = agent.errored ? "failed" : "prompt:" + next.observed;
       if (pending.notified === signature) return;
@@ -293,7 +296,7 @@ export class Supervisions {
 
   async runSupervision(
     sup: Supervision,
-    trigger: "stopped" | "blocked" | "poll" | "reply",
+    trigger: "status_change" | "blocked" | "poll" | "reply",
     agent: Agent,
     unchanged: () => boolean = () => true,
     reply?: { event: string; text?: string; at?: number },
@@ -320,8 +323,10 @@ export class Supervisions {
       Object.assign(live, reserved);
       p.reset();
       if (!target || !canRun) return;
+      const title = live.assignment ? projectName(live.assignment) : p.handleByKey(agent.key);
       const result = await p.wake.assess({
         kind: "supervision",
+        heading: { title },
         targets: [target],
         current,
         signal: ac.signal,
@@ -334,8 +339,11 @@ export class Supervisions {
       if (!current() || !p.wake.target(agent, live.grantVersion, true) || p.wake.quiet) return;
       const pending = p.unresolvedSupervisionAction(live.id);
       const needsConfirmation = pending?.state === "pending";
-      if (!needsConfirmation && !result?.current()) return;
-      const title = live.assignment ? projectName(live.assignment) : p.handleByKey(agent.key);
+      if (needsConfirmation) {
+        if (!await p.wake.recheck(target) || !current() || p.wake.quiet) return;
+        const latest = p.unresolvedSupervisionAction(live.id);
+        if (latest?.state !== "pending" || latest.id !== pending.id) return;
+      } else if (!result?.current()) return;
       const body = needsConfirmation ? "跟进草稿等你确认，尚未发送。" : result!.body;
       const lastSummary = clip(oneLine(body), 160);
       p.store.putSupervision(live.id, { ...live, lastSummary });
