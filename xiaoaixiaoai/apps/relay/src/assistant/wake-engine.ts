@@ -8,9 +8,11 @@ import type { Llm } from "./llm.ts";
 import { VERDICT_META } from "./notice-highlights.ts";
 import { headingFor, type NoticeHeading, type NoticeReply } from "./notice-evidence.ts";
 import type { Permissions } from "./permissions.ts";
-import { currentReply, sameConversation, validPage } from "./project-bindings.ts";
+import { currentReply, runningWindow, sameConversation, validPage } from "./project-bindings.ts";
 import { clip, noEmoji } from "./speech.ts";
 import type { WakeBudget } from "./wake-budget.ts";
+import type { SupervisionReview } from "./supervision-review.ts";
+import { currentProgress } from "./public-progress.ts";
 
 type Ports = {
   permissions: Pick<Permissions, "check" | "offlineDeadline">;
@@ -39,6 +41,7 @@ type Wake = {
   current: () => boolean;
   onGap?: () => void;
   supervision?: Supervision;
+  supervisionReview?: SupervisionReview;
   signal?: AbortSignal;
 };
 
@@ -119,10 +122,11 @@ export class WakeEngine {
     return { agent: { ...agent, observation: sanitizeRuntimeObservation(agent.observation) }, version, follow };
   }
 
-  private valid({ agent, version, follow }: Target) {
+  private valid({ agent, version, follow }: Target, progressThrough?: number) {
     const live = this.ports.agentByKey(agent.key);
     return !!live && sameConversation(agent, live) && live.turn === agent.turn &&
-      sameRuntimeObservation(agent.observation, live.observation) &&
+      (progressThrough === undefined ? sameRuntimeObservation(agent.observation, live.observation) :
+        runningWindow(agent, live, this.ports.now(), progressThrough)) &&
       !!this.target(agent, version, follow);
   }
 
@@ -132,21 +136,27 @@ export class WakeEngine {
   async recheck(target: Target, onGap?: Wake["onGap"], expected?: NoticeReply): Promise<boolean> {
     const { agent } = target;
     const p = this.ports;
-    if (p.closed() || !this.valid(target)) return false;
-    if (!agent.observation) return true;
+    const through = expected?.progress ? expected.source.at : undefined;
+    if (p.closed() || !this.valid(target, through)) return false;
+    if (!agent.observation) return !expected?.progress;
     const page = await p.ask(agent.deviceId, "session.events", { agent: agent.key, limit: 1 }, 5000)
       .catch(() => undefined);
-    if (p.closed() || !this.valid(target)) return false;
+    if (p.closed() || !this.valid(target, through)) return false;
     if (page?.sessionKey && (!Array.isArray(page.events) || !validPage(agent, p.agentByKey(agent.key), page))) return false;
     const observed = sanitizeRuntimeObservation(page?.observation);
     if (!page?.sessionKey || !observed || observed.phase === "unknown") {
       onGap?.();
       return false;
     }
+    if (expected?.progress) {
+      const progress = currentProgress(agent, page, p.now());
+      return !!progress && expected.source.agent === agent.key && expected.source.session === agent.sessionKey &&
+        progress.id === expected.source.event && progress.ts === expected.source.at && progress.text === expected.text;
+    }
     if (!sameRuntimeObservation(agent.observation, observed)) return false;
     if (!expected) return true;
     const reply = page.events.at(-1);
-    return reply?.kind === "assistant_message" && !reply.partial && !reply.truncated &&
+    return reply?.kind === "assistant_message" && reply.phase !== "commentary" && !reply.partial && !reply.truncated &&
       expected.source.agent === agent.key && expected.source.session === agent.sessionKey &&
       reply.ts >= observed.startedAt! && (!["completed", "interrupted"].includes(observed.phase) || reply.ts <= observed.at!) &&
       reply.id === expected.source.event && reply.ts === expected.source.at && reply.text === expected.text &&
@@ -158,10 +168,20 @@ export class WakeEngine {
     const { supervision, targets, signal } = event;
     const model = p.llm();
     const controller = new AbortController();
+    // A running supervision can read a newer update while the host catches
+    // up. Publication pins that exception to the exact citation just read.
+    // Other wakes, replies and draft preflights retain strict equality.
+    let citations: NoticeReply[] | undefined;
+    const through = (target: Target) => {
+      if (!supervision || target.agent.observation?.phase !== "running") return;
+      if (!citations) return p.now();
+      return citations.find(r => r.progress && r.source.agent === target.agent.key)?.source.at;
+    };
     const current = () => !controller.signal.aborted && !signal?.aborted && this.available && model === p.llm() &&
-      event.current() && targets.every((t) => this.valid(t));
+      event.current() && targets.every((t) => this.valid(t, through(t)));
     if (!targets.length || !current()) return;
     if (!p.budget.mayWake()) {
+      event.supervisionReview?.fail("本时段的唤醒次数已用完");
       p.event({ kind: "wake", level: "warn", msg: "wake budget exhausted" });
       return;
     }
@@ -191,27 +211,36 @@ export class WakeEngine {
         allow.add("follow_up_agent");
         allow.add("stop_supervision");
       }
+      const task = supervision
+        ? format + "\n先用 read_agent 读受托会话，对照交接目标、验收条件和上次所见判断方向。把简短、可给本人看的结论和下一步放进同一 JSON 的 review: {assessment, next}，即使 verdict 为 skip 也保留判断。没有可核对的原话就省略 review。阶段进展、对方自报完成都不能代替验收。"
+        : format;
       const run = await Promise.race([
-        p.run([{ role: "user", content: format + "\n" + JSON.stringify(data) }], {
+        p.run([{ role: "user", content: task + "\n" + JSON.stringify(data) }], {
           occasion: supervision ? "supervise" : "woken",
           proactive: {
             targets, current, evidenceOnly: !!event.evidence, reply: event.reply,
             event: event.kind, heading: event.heading,
           },
           supervision,
+          supervisionReview: event.supervisionReview,
           signal: controller.signal,
           allow,
           maxRounds: event.kind === "daily" ? 12 : 6,
         }),
         stopped,
       ]);
-      if (!run || !current() || run.actions.length) return;
+      if (!run || !current()) {
+        event.supervisionReview?.fail(controller.signal.aborted ? "巡查中断或超时" : "巡查期间会话状态发生变化");
+        return;
+      }
+      if (run.actions.length) return;
       if (targets.some(t => t.agent.observation) && !event.evidence && !run.notice) return;
       const notice = run.notice ?? (run.text ? decode(run.text, event) : undefined);
       if (!notice) return;
       const sources = event.evidence?.sources ?? run.notice?.replies.map(r => r.source) ?? run.sources ?? [];
       if (sources.some(s => !targets.some(({ agent: a }) => s.agent === a.key && s.session === a.sessionKey))) return;
       const originals = run.notice?.replies ?? (event.reply ? [event.reply] : []);
+      citations = originals;
       const verified = await Promise.all(targets.map(t =>
         this.recheck(t, event.onGap, originals.find(r => r.source.agent === t.agent.key))));
       if (!verified.every(Boolean) || !current()) return;
@@ -221,6 +250,7 @@ export class WakeEngine {
       const { title, stage, body, details, verdict } = notice;
       return { title, stage, body, details, verdict, sources, grantVersions, current, reviewed: !!run.notice };
     } catch {
+      event.supervisionReview?.fail("本轮判断未能完成");
       // Do not log model output, host details or project text on a failure.
       p.event({ kind: "wake", level: "warn", msg: "Astra event unavailable or invalid" });
       return;

@@ -5,6 +5,8 @@ import { isCurrentObservation, RUNTIME_DETAIL_LIMIT, type RuntimeObservation } f
 import {
   DesktopProjection, recordText, unknownTranscript, type DesktopRecord, type LogPosition, type Transcript,
 } from "./codex-desktop-transcript.ts";
+import { commentaryEnvelope } from "./codex-desktop-progress.ts";
+import { historyChanged, historyPage } from "./codex-desktop-history.ts";
 import { row } from "./runtime-input.ts";
 
 export type { DesktopRecord };
@@ -12,9 +14,9 @@ export interface DesktopPage extends Transcript {
   dev: number;
   ino: number;
   size: number;
-  updatedAt: number;
   nextOrdinal?: number;
   records: readonly DesktopRecord[];
+  readPage(limit: number, before?: string): ReturnType<typeof historyPage>;
   locate(id: string): (DesktopRecord & { text: string }) | undefined;
   verifiable(turnId: string): boolean;
 }
@@ -94,6 +96,7 @@ class LargeRow {
 }
 
 function publicContent(event: Record<string, unknown>) {
+  if (commentaryEnvelope(event)) return true;
   if (event.type !== "event_msg") return false;
   const p = row(event.payload);
   if (!p) return false;
@@ -117,9 +120,11 @@ class Index {
   private partial?: Buffer;
   private large?: LargeRow;
   private checks: LogPosition[] = [];
+  private readonly statusOnly: boolean;
 
-  constructor(thread: string, firstOrdinal?: number, segment?: string) {
-    this.projection = new DesktopProjection(thread, RUNTIME_DETAIL_LIMIT, segment);
+  constructor(thread: string, firstOrdinal?: number, segment?: string, statusOnly = false) {
+    this.statusOnly = statusOnly;
+    this.projection = new DesktopProjection(thread, statusOnly ? 0 : RUNTIME_DETAIL_LIMIT, segment);
     this.nextOrdinal = firstOrdinal;
   }
 
@@ -143,15 +148,15 @@ class Index {
       this.nextOrdinal++;
     }
     if (event.type === "session_meta" && this.lineStart !== 0) throw invalid();
-    if (this.large && publicContent(event)) {
+    if (this.large && !this.statusOnly && publicContent(event)) {
       if (length > MAX_PUBLIC_ROW) throw invalid();
       bytes = readAt(fd, this.lineStart, length);
       event = decode(bytes);
       if (!event) throw invalid();
     }
-    if (event.type === "event_msg") {
+    if (event.type === "event_msg" || (!this.statusOnly && commentaryEnvelope(event))) {
       const p = row(event.payload);
-      const cacheable = p?.type === "task_started" || publicContent(event);
+      const cacheable = p?.type === "task_started" || (!this.statusOnly && publicContent(event));
       this.projection.append(event, { offset: this.lineStart, length, digest: cacheable ? digest(bytes) : "" });
     }
     this.partial = this.large = undefined;
@@ -189,6 +194,7 @@ class Index {
     const checks = [...this.checks];
     if (this.projection.start) {
       checks.push(this.projection.start);
+      checks.push(...this.projection.progressPositions());
       for (let i = this.projection.records.length - 1; i >= 0; i--) {
         const ref = this.projection.records[i]!;
         if (ref.offset < this.projection.start.offset) break;
@@ -215,13 +221,42 @@ interface Known {
 
 function empty(stamp: Stats): DesktopPage {
   return { ...unknownTranscript(), size: stamp.size, dev: stamp.dev, ino: stamp.ino,
-    updatedAt: Math.trunc(stamp.mtimeMs), records: [], locate: () => undefined, verifiable: () => false };
+    readPage: (_limit, before) => {
+      if (before !== undefined) throw historyChanged();
+      return { messages: [], positions: new Map<string, string>(), nextBefore: null };
+    },
+    records: [], locate: () => undefined, verifiable: () => false };
 }
 
 export class DesktopLog {
   private readonly entries = new Map<string, Entry>();
   private readonly known = new Map<string, Known>();
   private generation = 0;
+  private readonly statusOnly: boolean;
+  private readonly warming = new Set<Entry>();
+
+  constructor(statusOnly = false) { this.statusOnly = statusOnly; }
+
+  retain(ids: ReadonlySet<string>) {
+    for (const id of this.entries.keys()) if (!ids.has(id)) this.entries.delete(id);
+    for (const id of this.known.keys()) if (!ids.has(id)) this.known.delete(id);
+  }
+
+  /** A cold multi-GB log must not block publication of newer sessions. Yield
+   * between chunks, cancel on removal/replacement, and publish only complete evidence. */
+  private async warm(thread: string, entry: Entry) {
+    if (this.warming.has(entry)) return;
+    this.warming.add(entry);
+    try {
+      while (!entry.rejected && entry.index.offset < entry.stamp.size) {
+        await yieldIO();
+        if (this.entries.get(thread) !== entry) return;
+        this.load(thread, entry.file, entry.firstOrdinal, entry.segment, 4 * BLOCK);
+      }
+    } catch {
+      // A subsequent poll will verify the current indexed file again.
+    } finally { this.warming.delete(entry); }
+  }
 
   /** Cold reads yield between bounded chunks so a large authorized profile
    * cannot monopolize the host heartbeat. A send never waits or warms up. */
@@ -251,7 +286,7 @@ export class DesktopLog {
       // turn. Retry it on file changes, retaining the lifecycle watermark.
       if (entry?.rejected && !unchanged(entry.stamp, stamp)) entry = undefined;
       if (!entry) {
-        entry = {file, segment, firstOrdinal, stamp, index: new Index(thread, firstOrdinal, segment)};
+        entry = {file, segment, firstOrdinal, stamp, index: new Index(thread, firstOrdinal, segment, this.statusOnly)};
         this.entries.set(thread, entry);
       }
       if (entry.index.offset < stamp.size && !entry.rejected) {
@@ -280,9 +315,10 @@ export class DesktopLog {
     } finally { closeSync(fd); }
   }
 
-  read(thread: string, file: string, firstOrdinal?: number, segment?: string): DesktopPage {
-    const entry = this.load(thread, file, firstOrdinal, segment, 16 * BLOCK);
+  read(thread: string, file: string, firstOrdinal?: number, segment?: string, background = false): DesktopPage {
+    const entry = this.load(thread, file, firstOrdinal, segment, background ? BLOCK : 16 * BLOCK);
     const { index, stamp } = entry;
+    if (background && index.offset < stamp.size) void this.warm(thread, entry);
     if (entry.rejected || index.lineStart !== stamp.size) return empty(stamp);
     const page = index.projection.snapshot();
     const known = this.known.get(thread);
@@ -294,8 +330,25 @@ export class DesktopLog {
     const current = () => this.entries.get(thread) === entry && unchanged(stamp, entry.stamp);
     const records = index.projection.records.slice();
     return {
-      ...page, size: stamp.size, dev: stamp.dev, ino: stamp.ino, updatedAt: Math.trunc(stamp.mtimeMs),
+      ...page, size: stamp.size, dev: stamp.dev, ino: stamp.ino,
       nextOrdinal: index.nextOrdinal, records,
+      readPage: (limit, before) => {
+        if (!current()) throw historyChanged();
+        const scope = JSON.stringify([thread, file, segment, stamp.dev, stamp.ino, stamp.birthtimeMs]);
+        const fd = before === undefined ? undefined : openSync(file, "r");
+        try {
+          if (fd !== undefined && !unchanged(stamp, fstatSync(fd))) throw historyChanged();
+          const result = historyPage(index.projection.history, page.messages, scope, limit, before, ref => {
+            const bytes = readAt(fd!, ref.offset, ref.length);
+            if (digest(bytes) !== ref.digest) throw historyChanged();
+            const text = recordText(thread, ref, decode(bytes));
+            if (text === undefined) throw historyChanged();
+            return text;
+          });
+          if (fd !== undefined && !unchanged(stamp, statSync(file))) throw historyChanged();
+          return result;
+        } finally { if (fd !== undefined) closeSync(fd); }
+      },
       verifiable: turnId => current() && index.projection.verifiable(turnId),
       locate: id => {
         const ref = records.find(m => m.id === id);

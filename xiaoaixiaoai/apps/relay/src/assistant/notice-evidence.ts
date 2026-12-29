@@ -5,7 +5,7 @@ import { clip, noEmoji, oneLine } from "./speech.ts";
 
 /** Ephemeral original used to verify the exact reply again at publication.
  * Never store this object in a notice, a pending job or the event log. */
-export type NoticeReply = { source: BriefSource; text: string };
+export type NoticeReply = { source: BriefSource; text: string; progress?: true };
 export type NoticeHeading = { subject: string } | { title: string; stage?: string };
 export function headingFor(heading: NoticeHeading | undefined, stage: string) {
   if (!heading) return { title: stage, stage };
@@ -49,7 +49,8 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
     remaining -= reply.text.length;
     const id = "r" + (originals.size + 1);
     originals.set(id, reply);
-    return { ...subject, reply: { id, at: reply.source.at, text: reply.text } };
+    const citation = { id, at: reply.source.at, text: reply.text };
+    return reply.progress ? { ...subject, progress: citation } : { ...subject, reply: citation };
   });
   const review = { ...labels, subjects };
 
@@ -60,9 +61,10 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
     if (new Set(ids).size !== ids.length || ids.some(id => !originals.has(id))) return;
     const selected = ids.map(id => originals.get(id)!);
     const lifecycle = subjects.map(s => s.label + " · " + s.stage).join("，");
-    const quotes = selected.map(({ source, text }) => {
+    const quotes = selected.map(({ source, text, progress }) => {
       const excerpt = headTail(text, 400, 200);
-      return (single ? "" : source.label + " ") + (excerpt === text ? "原话" : "原话节选") + "「" + excerpt + "」";
+      return (single ? "" : source.label + " ") + (progress ? "公开进度" : "原话") +
+        (excerpt === text ? "" : "节选") + "「" + excerpt + "」";
     });
     const grounded = !!vote.citations?.length;
     const speech = grounded ? noEmoji(vote.speech).trim() : "";

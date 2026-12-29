@@ -53,12 +53,14 @@ for (const advice of suggestions) for (const mode of [
   if (mode === "checked") assert.match(parts.records, /尚未发送.*没有可核实的同轮回信/);
   if (mode === "paused") assert.match(parts.records, /已暂停/);
   assert.equal(parts.separate, undefined);
-  assert.equal(parts.passage, "我的建议是，" + advice);
+  assert.equal(parts.passage, advice);
+  assert.equal(item.text, advice);
   assert.ok(!parts.records.includes(advice));
   assert.equal(item.replyOrigin, undefined);
   assert.equal(f.assistant.playbackText(item.id), item.text);
   assert.equal(f.assistant.playbackText(item.id, advice, item.dialogue!.version), undefined);
-  assert.equal(f.assistant.playbackText(item.id, advice), undefined);
+  assert.equal(f.assistant.playbackText(item.id, advice), advice);
+  assert.equal(f.assistant.playbackText(item.id, parts.records), undefined);
   assert.deepEqual(f.sends, []);
 });
 
@@ -77,7 +79,7 @@ test("a verified readback and its same-turn reply keep both links and separate t
   const item = await f.send(review + "再看看发过去没有。");
   const parts = assistantReplyParts(item)!;
   assert.equal(parts.separate, undefined);
-  assert.equal(parts.passage, "我的建议是，" + advice);
+  assert.equal(parts.passage, advice);
   assert.match(parts.records, /原会话已接收，电脑窗口显示未核实。原文已回读。同轮回信摘录/);
   assert.ok(!parts.records.includes(advice));
   assert.deepEqual(item.sources?.map(s => s.event).sort(), ["sent-body", "sent-reply"]);
@@ -91,7 +93,7 @@ test("a verified readback and its same-turn reply keep both links and separate t
 });
 
 for (const mode of ["mismatch", "aborted", "wrong turn", "other call", "duplicate"] as const)
-  test("only the exact mix of records and suggestion can enter the voice transcript · " + mode, async t => {
+  test("only a complete spoken suggestion can retain its attached evidence · " + mode, async t => {
     const f = fixture(t);
     await f.schedule(body, { work: { ref: f.agent.key, message: body } });
     const call = { deviceId: viewer.id }, ac = new AbortController();
@@ -100,7 +102,7 @@ for (const mode of ["mismatch", "aborted", "wrong turn", "other call", "duplicat
     const heard = await f.assistant.speakTurn(review, {
       turnId: "one", signal: ac.signal, call, deferRecord: true,
     });
-    assert.ok(heard.includes("早于尚未发送") && heard.endsWith(advice));
+    assert.equal(heard, advice);
     const ack = (text: string, key = "one", session = call) => f.assistant.voiceLine("assistant", text, key, session);
     if (mode === "aborted") ac.abort();
     if (mode === "other call") assert.equal(ack(heard, "one", { ...call }), undefined);
@@ -114,7 +116,8 @@ for (const mode of ["mismatch", "aborted", "wrong turn", "other call", "duplicat
       if (mode === "duplicate") ack(advice);
       const stored = f.store.listAssistantItems<typeof item>(400).find(i => i?.id === item?.id)!;
       assert.equal(stored.text, heard);
-      assert.equal(assistantReplyParts(stored)?.passage, "我的建议是，" + advice);
+      assert.equal(assistantReplyParts(stored)?.passage, advice);
+      assert.match(stored.dialogue!.records!, /早于尚未发送/);
     }
     assert.deepEqual(f.sends, []);
   });

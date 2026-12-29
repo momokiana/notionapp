@@ -57,7 +57,7 @@ const entries = [
     read_agent: {effect:"read", label:"会话", history:true, background:"event", recipient:"read"},
   }),
   ...provider("supervision", [...SUPERVISION_TOOLS, FOLLOW_UP], {
-    start_supervision: {effect:"write", recipient:"follow"}, list_supervisions: {effect:"read", label:"托管"},
+    start_supervision: {effect:"write", recipient:"follow"}, list_supervisions: {effect:"read", label:"托管", history:true},
     stop_supervision: {effect:"write", background:"supervision"},
     follow_up_agent: {effect:"write", recipient:"follow", background:"supervision", backgroundOnly:true},
   }),
@@ -107,8 +107,8 @@ export function catalogFor(scope: { active: boolean; supervision: boolean; allow
 
 // Discovery only controls schema size. It never grants a capability, reads
 // business data or changes a prepared plan. Event scopes have no discovery.
-const initial = new Set(["load_tools", "search_execution", "read_execution", "search_work", "list_reminders",
-  "search_conversation", "read_agent", "list_agents", "review_projects", "search_memories", "remember_fact"]);
+const initial = new Set(["load_tools", "search_execution", "read_execution", "search_work",
+  "search_conversation", "read_agent", "list_agents", "review_projects", "list_supervisions", "search_memories", "remember_fact"]);
 
 export function toolMenu(catalog: ReturnType<typeof catalogFor>) {
   const visible = new Set(initial);
@@ -128,6 +128,7 @@ export function toolMenu(catalog: ReturnType<typeof catalogFor>) {
     observed(name: string) {
       visible.add(name);
       visible.add("finish_turn");
+      if (name === "search_execution" || name === "read_execution") visible.add("list_reminders");
       if (name === "commit_plan" || name === "read_execution") visible.add("send_message");
       if (name === "review_projects") visible.add("read_project_reply").add("recommend");
       if (name === "search_conversation") visible.add("recall_conversation");

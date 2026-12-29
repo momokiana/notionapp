@@ -25,7 +25,7 @@ interface Ports {
   event: (e: EventInput) => void;
   emit: PublishNotice;
   affairs: () => readonly StoredAffair[];
-  addSupervision: (s: Supervision) => void;
+  addSupervision: (s: Supervision, replaces?: string) => void;
   receipts: Pick<ReceiptTracker, "resolveFollow" | "submit" | "checkSoon">;
 }
 
@@ -47,11 +47,12 @@ export class ActionExecutor {
         const draft = act.supervisionDraft;
         if (!draft?.handoff || !draft.scope) throw new Error("交接计划不完整");
         const createdAt = this.ports.now();
-        const sup = { ...draft, createdAt, expiresAt: createdAt + draft.expiresAt - draft.createdAt };
+        const sup = { ...draft, createdAt, expiresAt: act.replacesSupervisionId ? draft.expiresAt :
+          createdAt + draft.expiresAt - draft.createdAt };
         const target = sup.agent && this.ports.agentByKey(sup.agent);
         if (!target || !this.ports.matchesSupervision(sup, target))
           throw new Error("原会话或分工已经变化，请重新交接。");
-        this.ports.addSupervision(sup);
+        this.ports.addSupervision(sup, act.replacesSupervisionId);
         result = `已接班，托管「${draft.scope}」至 ${fmtTime(sup.expiresAt)}。`;
       } else if (act.kind === "send") {
         delivery = await this.ports.receipts.submit(act, it.agentSessionKey);

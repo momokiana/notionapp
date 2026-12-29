@@ -1,11 +1,12 @@
-import { renderEvents, paginateText, READ_PAGE_DEFAULT_CHARS } from "./session-transcript.ts";
+import { transcriptPage, READ_PAGE_DEFAULT_CHARS } from "./session-transcript.ts";
 import { effectiveAgentStatus, latestAgentTurn, observationLabel, sameRuntimeObservation,
   isCurrentObservation, sanitizeRuntimeObservation, type Agent } from "@xiaoaixiaoai/protocol";
-import { currentReply, projectFor, projectName, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
+import { currentReply, projectFor, projectName, runningWindow, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
 import type { AssistantHost, Turn } from "./assistant-ports.ts";
 import { fmtClock, STATUS_ZH } from "./assistant-format.ts";
 import { isCredential } from "./memory.ts";
 import { materialQuote, type ToolMaterial } from "./tool-material.ts";
+import { currentProgress, progressRows } from "./public-progress.ts";
 
 const WAKE_READ_CONV_CHARS = 14_000;
 interface Ports {
@@ -25,7 +26,7 @@ export class AgentTools {
     turn.recipients!.get(a.key)!();
     const live = this.ports.agentByKey(a.key);
     if (!live || !sameConversation(a, live)) throw new Error("原会话已变化，请重新核对。");
-    return { ...live };
+    return { ...live, observation: live.observation && { ...live.observation } };
   }
 
   async invoke(name: string, input: Record<string, unknown>, turn: Turn): Promise<{ out: string; step?: string; material?: ToolMaterial }> {
@@ -61,11 +62,15 @@ export class AgentTools {
         const r = await this.ports.ask(a.deviceId, "session.events", { agent: a.key, limit }, 15_000);
         turn.signal?.throwIfAborted();
         const live = this.snapshot(a, turn);
-        if (!validPage(a, live, r) || !sameRuntimeObservation(live.observation, a.observation))
-          throw new Error("原会话已变化，请重新核对。");
+        const now = this.ports.now();
         const observation = sanitizeRuntimeObservation(r.observation);
+        const publicRows = progressRows(a, r, now, live);
+        const progress = currentProgress(a, r, now, publicRows);
+        const unchanged = a.turn === live.turn && sameRuntimeObservation(live.observation, a.observation);
+        if (!validPage(a, live, r) || (!unchanged && !progress))
+          throw new Error("原会话已变化，请重新核对。");
         const observed: Agent["observation"] = a.observation || r.observation
-          ? observation && isCurrentObservation(a.observation, observation)
+          ? observation && observation.at! <= now && isCurrentObservation(live.observation, observation)
             ? observation : { source: "codexDesktop", phase: "unknown" }
           : undefined;
         const extra: string[] = [];
@@ -85,14 +90,15 @@ export class AgentTools {
         if (canSend === false) {
           extra.push(`[说明] ${r.readOnlyReason ?? a.readOnlyReason ?? "当前会话仅支持查看，不能直接发消息。"}`);
         }
-        const transcript = renderEvents(r.events, !!observed);
-        if (isCredential(transcript) || extra.some(isCredential)) throw new Error("原会话包含敏感信息，未读取内容。");
-        const page = paginateText(transcript, {
+        const page = transcriptPage(r.events.filter(e => e.kind !== "assistant_message" ||
+          e.phase !== "commentary" || publicRows.has(e)),
+          !!observed || turn.occasion === "supervise", {
           offset: input.offset,
           maxChars: input.max_chars,
           defaultPageSize:
             turn.occasion === "woken" || turn.occasion === "supervise" ? WAKE_READ_CONV_CHARS : READ_PAGE_DEFAULT_CHARS,
         });
+        if (isCredential(page.text) || extra.some(isCredential)) throw new Error("原会话包含敏感信息，未读取内容。");
         const link = projectFor(turn.projectScope!.links, a);
         const label = link ? projectName(link) : a.title || "未命名会话";
         const rows = [];
@@ -102,12 +108,29 @@ export class AgentTools {
             text: materialQuote(label, 120) + "的原会话观测为“" + observationLabel(observed) + "”。",
             source, current: () => {
               const current = this.snapshot(a, turn);
-              return current.title === a.title && (sameRuntimeObservation(current.observation, observed) ||
-                sameRuntimeObservation(current.observation, a.observation));
+              return current.title === a.title && current.turn === a.turn &&
+                (progress ? runningWindow(live, current, this.ports.now(), progress.ts) :
+                  sameRuntimeObservation(current.observation, observed) || sameRuntimeObservation(current.observation, a.observation));
             },
           });
         }
-        if (turn.sources && turn.recipients?.has(a.key)) {
+        let evidence: Parameters<NonNullable<Turn["recordSupervisionRead"]>>[1];
+        if (progress && page.visible.has(progress) && !isCredential(label)) {
+          const source = sourceFor(a, label, progress.id, progress.ts);
+          evidence = { source, kind: "progress", text: progress.text, turnId: progress.turnId };
+          // A notice may cite progress, but progress must never enter
+          // turn.sources, the set used for a follow-up draft.
+          if (turn.occasion === "supervise") turn.noticeReplies?.set(a.key, { source, text: progress.text, progress: true });
+          if (turn.question) {
+            const text = materialQuote(label, 120) + "在 " + fmtClock(progress.ts) + " 的公开进度为" + materialQuote(progress.text, 800) + "。";
+            rows.push({ text, source: { ...source, line: text }, current: () => {
+              const current = this.snapshot(a, turn);
+              return current.title === a.title && runningWindow(live, current, this.ports.now(), progress.ts);
+            },
+            });
+          }
+        }
+        if (unchanged && turn.sources && turn.recipients?.has(a.key)) {
           const { reply } = latestAgentTurn(r.events);
           if (
             reply?.id?.trim() && reply.id.length <= 256 && currentReply(a, r, reply.turnId) &&
@@ -116,14 +139,15 @@ export class AgentTools {
             Number.isSafeInteger(reply.ts) && reply.ts > 0 &&
             reply.ts <= this.ports.now() &&
             reply.text.trim() && !isCredential(reply.text) && !isCredential(label) &&
-            page.body.includes(reply.text.trim()) &&
+            page.visible.has(reply) &&
             r.events.filter((e) => e.id === reply.id).length === 1
           ) {
             const source = sourceFor(a, label, reply.id, reply.ts);
+            evidence = { source, kind: "reply", text: reply.text, turnId: reply.turnId };
             if (turn.question) {
               const text = materialQuote(label, 120) + "原会话中，对方在 " + fmtClock(reply.ts) +
                 " 的回复摘录为" + materialQuote(reply.text, 800) + "。";
-              rows.push({ text, source, current: () => {
+              rows.push({ text, source: { ...source, line: text }, current: () => {
                 const live = this.snapshot(a, turn);
                 return live.updatedAt === a.updatedAt && live.turn === a.turn && live.title === a.title &&
                   live.status === a.status && live.statusSince === a.statusSince &&
@@ -136,6 +160,7 @@ export class AgentTools {
             }
           }
         }
+        turn.recordSupervisionRead?.(a, evidence);
         turn.consulted?.set(a.key, { agent: a.key, session: a.sessionKey!,
           ...(observed ? { observedThen: observed } : { statusThen: effectiveAgentStatus(live) }) });
         return {

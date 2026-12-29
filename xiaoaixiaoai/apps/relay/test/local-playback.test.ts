@@ -107,11 +107,12 @@ test("a non-delivery receipt and long live playback retain the last option beyon
   f.enqueue(tool("ask_owner", { need: "defer", parts: [{ purpose: "life", text: message }] }));
   await f.send("待会定时间，" + message + "。");
   const { id, version } = f.assistant.state(viewer.id).works!.find(w => w.title === message)!;
-  const answer = "𠮷川山色".repeat(795) + "\n" + idea;
+  const answer = "𠮷川山色".repeat(805) + "\n" + idea;
   f.enqueue(tool("control_work", { op: "pause", id, version }), response(answer));
   await f.hear("暂停核对原件。" + about);
   const done = f.last("output.transcript.done");
-  assert.ok(done.text.length > 4000 && done.text.endsWith(answer));
+  assert.ok(done.text.length > 4000);
+  assert.equal(done.text, answer);
   assert.ok(f.phrases.length > 30 && f.phrases.every(p => p.length <= 120));
   t.mock.timers.tick(62_000);
   assert.equal(f.item(done.itemId), undefined);
@@ -192,7 +193,7 @@ test("a fabricated spoken status cannot amend a pause receipt or restore a stale
   const done = f.last("output.transcript.done");
   f.ack(done);
   assert.equal(f.pending(), 0);
-  assert.match(done.text, /暂停.*没有发送/);
+  assert.equal(done.text, falseReport);
   const item = f.item(done.itemId)!;
   assert.equal(item.text, done.text);
   assert.equal(item.sources, undefined);
@@ -200,7 +201,7 @@ test("a fabricated spoken status cannot amend a pause receipt or restore a stale
   const parts = assistantReplyParts(item)!;
   assert.match(parts.records, /暂停.*没有发送/);
   assert.ok(!parts.records.includes(falseReport));
-  assert.equal(parts.passage, "我想说，" + falseReport);
+  assert.equal(parts.passage, falseReport);
   assert.ok(f.phrases.join("").includes(parts.passage));
   const held = f.draft()!;
   assert.notEqual(held.id, target);
@@ -233,7 +234,7 @@ test("completed playback preserves the pause receipt, exact dialogue, option ind
   const parts = assistantReplyParts(item)!;
   assert.match(parts.records, /暂停.*没有发送/);
   assert.ok(!parts.separate);
-  assert.equal(parts.passage, "我想说，" + answer);
+  assert.equal(parts.passage, answer);
   assert.equal(f.assistant.playbackText(item.id), done.text);
   assert.equal(f.assistant.playbackText(item.id, answer, item.dialogue!.version), undefined);
   f.enqueue(tool("recall_conversation", { id: item.id, index: 2 }));
@@ -262,9 +263,8 @@ for (const misreported of [false, true])
     f.enqueue(tool("pause_draft", { op: "pause", target }), response(passage));
     await f.hear("给档案的草稿先暂停。" + about);
     const done = f.last("output.transcript.done");
-    assert.match(done.text, /已暂停.*没有发送/);
-    assert.ok(f.phrases.join("").includes("我想说，" + passage));
-    assert.ok(done.text.endsWith("我想说，" + passage));
+    assert.equal(f.phrases.join(""), passage);
+    assert.equal(done.text, passage);
     assert.equal(f.item(done.itemId), undefined);
     f.ack(done);
     const item = f.item(done.itemId)!;
@@ -272,10 +272,11 @@ for (const misreported of [false, true])
     const parts = assistantReplyParts(item)!;
     assert.ok(!parts.separate && !parts.records.includes(passage));
     assert.match(parts.records, /已暂停.*没有发送/);
-    assert.equal(parts.passage, "我想说，" + passage);
+    assert.equal(parts.passage, passage);
     assert.equal(item.dialogue?.purpose, "company");
     assert.equal(f.assistant.playbackText(item.id), done.text);
-    assert.equal(f.assistant.playbackText(item.id, passage), undefined);
+    assert.equal(f.assistant.playbackText(item.id, passage), passage);
+    assert.equal(f.assistant.playbackText(item.id, parts.records), undefined);
     assert.equal(f.assistant.playbackText(item.id, passage, item.dialogue!.version), undefined);
     const count = f.phrases.length;
     const next = "请单独念刚才那段。";
@@ -292,10 +293,10 @@ for (const misreported of [false, true])
   });
 
 for (const outcome of ["heard", "interrupted", "source only"] as const)
-  test("live advice follows the verified source and is retractable independently · " + outcome, async t => {
+  test("live advice is bound to a verified source and retractable independently · " + outcome, async t => {
     const f = await playback(t);
     const message = "先保留第一版。";
-    const advice = "已发，对方说马上处理。";
+    const advice = "我觉得先等一等。已发，对方说马上处理。";
     const question = "看看档案的最新原话，建议我怎么回？";
     if (outcome !== "source only") await f.schedule(message, { work: { ref: f.agent.key, message } });
     f.enqueue(tool("review_projects", { ref: f.agent.key }),
@@ -307,12 +308,8 @@ for (const outcome of ["heard", "interrupted", "source only"] as const)
     const done = f.last("output.transcript.done");
     assert.equal(f.item(done.itemId), undefined);
     assert.ok(f.phrases.length > 1);
-    assert.ok(done.text.endsWith("我的建议是，" + advice));
-    assert.ok(f.phrases.join("").includes("我的建议是，" + advice));
-    if (outcome !== "source only") {
-      assert.match(done.text, /尚未发送.*没有可核实的同轮回信/);
-      assert.ok(f.phrases.join("").includes("尚未发送"));
-    }
+    assert.equal(done.text, advice);
+    assert.equal(f.phrases.join(""), advice);
     f.ack({ ...done, run_id: "stale" });
     assert.equal(f.item(done.itemId), undefined);
     if (outcome === "interrupted") {
@@ -331,7 +328,7 @@ for (const outcome of ["heard", "interrupted", "source only"] as const)
     assert.equal(item.sources?.[0]?.event, "r");
     const parts = assistantReplyParts(item)!;
     assert.ok(!parts.separate && !parts.records.includes(advice));
-    assert.equal(parts.passage, "我的建议是，" + advice);
+    assert.equal(parts.passage, advice);
     if (outcome === "heard") assert.match(parts.records, /尚未发送.*没有可核实的同轮回信/);
     assert.equal(f.assistant.playbackText(item.id), done.text);
     if (outcome === "source only") return;

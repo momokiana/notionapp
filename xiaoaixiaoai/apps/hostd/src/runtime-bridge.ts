@@ -14,7 +14,8 @@ export { nextRuntimeState, type RuntimeAgentState } from "./runtime-state.ts";
 export class RuntimeEventSeqTracker {
   private readonly seqBySession = new Map<string, { nextPos: number; byId: Map<string, { pos: string; ts: number }> }>();
 
-  toConvEvents(sessionKey: string, detail: RuntimeSessionDetail, fallbackTs = Date.now()): ConvEvent[] {
+  toConvEvents(sessionKey: string, detail: RuntimeSessionDetail, fallbackTs = Date.now(),
+    positions?: ReadonlyMap<string, string>): ConvEvent[] {
     let seq = this.seqBySession.get(sessionKey);
     if (!seq) {
       seq = { nextPos: 0, byId: new Map() };
@@ -25,6 +26,8 @@ export class RuntimeEventSeqTracker {
     for (let i = 0; i < detail.messages.length; i++) {
       const msg = detail.messages[i]!;
       const assign = (keyId: string): { pos: string; ts: number } => {
+        const pos = positions?.get(keyId);
+        if (pos && msg.ts) return { pos, ts: msg.ts };
         const hit = seq!.byId.get(keyId);
         if (hit) return hit;
         const entry = {
@@ -44,7 +47,8 @@ export class RuntimeEventSeqTracker {
         const meta = assign(msg.id);
         events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos,
           ...(msg.turnId ? { turnId: msg.turnId } : {}), ...(msg.truncated ? { truncated: true } : {}),
-          ...(msg.partial ? { partial: true } : {}), kind: "assistant_message", text: msg.text });
+          ...(msg.phase ? { phase: msg.phase } : {}),
+          ...(msg.partial || msg.phase === "commentary" ? { partial: true } : {}), kind: "assistant_message", text: msg.text });
       } else if (msg.role === "tool") {
         const callMeta = assign(`${msg.id}:call`);
         const resMeta = assign(`${msg.id}:res`);
@@ -97,7 +101,7 @@ export function formatRuntimeTerminalText(agent: Agent, detail: RuntimeSessionDe
   const header = `[${agent.harness.toUpperCase()}] ${detail.project.title} · ${detail.session.title}`;
   const lines: string[] = [header, ""];
   for (const m of detail.messages.slice(-20)) {
-    const tag = m.role === "user" ? "[用户]" : m.role === "assistant" ? "[回复]" : m.role === "tool" ? `[工具${m.toolName ? `:${m.toolName}` : ""}]` : "[系统]";
+    const tag = m.role === "user" ? "[用户]" : m.phase === "commentary" ? "[进度]" : m.role === "assistant" ? "[回复]" : m.role === "tool" ? `[工具${m.toolName ? `:${m.toolName}` : ""}]` : "[系统]";
     lines.push(`${tag} ${m.text}`);
   }
   if (!detail.messages.length) lines.push("（暂无历史消息）");

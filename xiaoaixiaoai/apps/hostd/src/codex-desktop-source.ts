@@ -1,26 +1,30 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, sep, toNamespacedPath } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { belongsToOwner, desktopIndex, desktopName, namedUniquely, type DesktopThread } from "./codex-desktop-directory.ts";
 import { isRuntimeId } from "@xiaoaixiaoai/protocol";
 import { normalizeCwd } from "./codex-local-runtime.ts";
 import { CodexRuntimeError } from "./codex-runtime.ts";
 import { row } from "./runtime-input.ts";
 
-export interface DesktopThread { id: string; cwd: string; name: string; canSend: boolean }
+export type { DesktopThread };
 const invalid = () => new CodexRuntimeError("thread_state_unverified");
 
 /** Only the native index selects a file. Never discover a segment by glob,
  * modification time, title or by following another thread's history_base. */
 function indexedFile(home: string, t: DesktopThread) {
-  const db = new DatabaseSync(join(home, "state_5.sqlite"), { readOnly: true });
+  const db = desktopIndex(home);
   try {
-    const entry = db.prepare("SELECT rollout_path,cwd,name,title,archived,thread_source FROM threads WHERE id=?").get(t.id);
+    const extra = t.ownerHash ? ",creator_account_id,creator_user_id,agent_path" : "";
+    const entry = db.prepare("SELECT rollout_path,cwd,name,title,archived,thread_source" + extra +
+      " FROM threads WHERE id=?").get(t.id);
     if (!entry || entry.archived !== 0 || typeof entry.cwd !== "string" || normalizeCwd(entry.cwd) !== normalizeCwd(t.cwd) ||
-        typeof entry.rollout_path !== "string" || !isAbsolute(entry.rollout_path) || (entry.name || entry.title) !== t.name ||
+        typeof entry.rollout_path !== "string" || !isAbsolute(entry.rollout_path) ||
+        (t.ownerHash ? !belongsToOwner(entry, t.ownerHash) || desktopName(entry) !== t.name : (entry.name || entry.title) !== t.name) ||
         (entry.thread_source && !["user", "agent_created_thread"].includes(String(entry.thread_source)))) throw invalid();
-    if (db.prepare("SELECT 1 FROM threads WHERE id<>? AND (name=? OR title=? OR rollout_path=?) LIMIT 1")
-      .get(t.id, t.name, t.name, entry.rollout_path)) throw invalid();
+    if (db.prepare("SELECT 1 FROM threads WHERE id<>? AND rollout_path=? LIMIT 1").get(t.id, entry.rollout_path)) throw invalid();
+    if ((!t.ownerHash || t.canSend) && (!namedUniquely(db, t.id, t.name) ||
+        (t.ownerHash && entry.name !== t.name))) throw invalid();
     // native resolves both normal and extended Win32 paths, including junctions.
     const file = realpathSync.native(entry.rollout_path);
     const child = relative(toNamespacedPath(join(home, "sessions")), toNamespacedPath(file));

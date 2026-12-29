@@ -15,7 +15,12 @@ export interface PortraitProps {
 }
 
 // A static renderer owns no chat history, playback, or action state.
-export function Portrait({ phase, size }: PortraitProps & { size: number }) {
+export function Portrait({ framing, phase, size }: PortraitProps & { size: number }) {
+  if (framing === "halfBody") return (
+    <Image source={require("../../assets/brand/aimisi-source.jpg")} resizeMode="contain" fadeDuration={0}
+      style={{ height: size, width: size * 762 / 1200, borderRadius: 9 }}
+      accessible accessibilityRole="image" accessibilityLabel="爱弥斯抱着小海豹" />
+  );
   return <Mascot mood={phase === "thinking" ? "waiting" : phase === "idle" ? "default" : "hello"} size={size} />;
 }
 

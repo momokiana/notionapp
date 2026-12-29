@@ -47,7 +47,8 @@ function observedState(
   const status = observation.phase === "running" ? "working"
     : observation.phase === "waiting" ? "blocked"
     : seenTurn < turn ? "done" : "idle";
-  return { status, since: observation.at, turn, seenTurn, subagentsWorking, observation, lastObserved: observation };
+  const since = observation.phase === "running" ? observation.startedAt : observation.at;
+  return { status, since, turn, seenTurn, subagentsWorking, observation, lastObserved: observation };
 }
 
 export function runtimeSummary(session: RuntimeSession): Pick<SessionInfo, "status" | "observation"> {

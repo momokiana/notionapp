@@ -146,6 +146,7 @@ function readConversation(value: unknown, t: AllowedThread, limit: number): Runt
       const id = createHash("sha256").update(JSON.stringify([turn.id, item.id, item.type, text])).digest("hex");
       messages.push({ id, turnId: turn.id, ...(user && isRuntimeRequestId(item.clientId) ? { clientId:item.clientId } : {}), role: user ? "user" : "assistant", text: text || "（非文字消息）",
         ...(truncated || !text ? { truncated: true } : {}),
+        ...(!user && (item.phase === "commentary" || item.phase === "final_answer") ? { phase: item.phase } : {}),
         ...(!user && (turn.status !== "completed" || item.phase === "commentary") ? { partial: true } : {}),
         ...(typeof turn.startedAt === "number" ? { ts: turn.startedAt * 1000 } : {}) });
     }

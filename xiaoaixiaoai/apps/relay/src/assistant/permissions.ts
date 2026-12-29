@@ -1,6 +1,7 @@
 import {
   AGENT_CAPABILITIES,
   grantTarget,
+  matchesSupervisionHistory,
   sameProjectTarget,
   type Agent,
   type AgentCapability,
@@ -8,6 +9,7 @@ import {
   type GrantTarget,
   type PermissionCommand,
   type ProjectLink,
+  type Supervision,
 } from "@xiaoaixiaoai/protocol";
 import type { Store } from "../store.ts";
 
@@ -15,6 +17,14 @@ const labels: Record<AgentCapability, string> = {
   read: "前台阅读", background: "后台阅读", notify: "主动通知", follow: "受托跟进",
 };
 const validId = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0;
+
+/** A capability for saved handoffs only. These versions never enter the
+ * live directory, a recipient map, proactive wakes or the send path. */
+export interface SupervisionHistoryScope {
+  disclose(s: Supervision): boolean;
+  current(): boolean;
+  dependencies(): [string, number][];
+}
 
 /** A host can publish duplicate or malformed keys. Never resolve ambiguity by order. */
 function uniqueAgent(agents: readonly Agent[], key: string) {
@@ -111,6 +121,46 @@ export class Permissions {
 
   private allowed(g: AgentGrant, a: Agent, capability: AgentCapability, links: readonly ProjectLink[]) {
     return g.capabilities.includes(capability) && sameProjectTarget(g.target, a) && this.valid(g, links);
+  }
+
+  canReadSupervisionHistory(s: Supervision) {
+    if (!s.agent || !s.session || !s.endedAt || s.endedAt > this.now()) return false;
+    const grant = this.store.getAgentGrant(s.agent, s.session);
+    if (!grant || !this.issuerCurrent(grant) || !matchesSupervisionHistory(s, grant, this.links(), this.now())) return false;
+    const agents = this.agents();
+    if (agents.some(a => a.key === s.agent)) {
+      const live = uniqueAgent(agents, s.agent);
+      return !!live && sameProjectTarget(grant.target, live);
+    }
+    // No entry is a temporary absence only while the original paired
+    // computer remains registered. An unrelated host never fills this gap.
+    return this.store.getDevice(grant.target.device)?.kind === "host";
+  }
+
+  /** Capture only grants whose session was absent on owner admission.
+   * Record the dependency before its first disclosure, including the
+   * initial index. Recheck it after asynchronous model/tool boundaries. */
+  supervisionHistoryScope(): SupervisionHistoryScope {
+    const live = new Set(this.agents().map(a => a.key));
+    const links = this.links();
+    const admitted = new Map(this.list().filter(g => !live.has(g.target.agent) &&
+      AGENT_CAPABILITIES.every(c => g.capabilities.includes(c)) && this.valid(g, links) &&
+      this.store.getDevice(g.target.device)?.kind === "host").map(g => [g.version, g]));
+    const used = new Map<number, Supervision>();
+    return {
+      disclose: s => {
+        const grant = s.grantVersion !== undefined && admitted.get(s.grantVersion);
+        if (!grant || grant.target.agent !== s.agent || grant.target.session !== s.session ||
+            !this.canReadSupervisionHistory(s)) return false;
+        used.set(grant.version, s);
+        return true;
+      },
+      current: () => {
+        for (const s of used.values()) if (!this.canReadSupervisionHistory(s)) return false;
+        return true;
+      },
+      dependencies: () => [...used].map(([version, s]) => [s.agent!, version]),
+    };
   }
 
   /** A missed deadline can display a generic reminder without a connected

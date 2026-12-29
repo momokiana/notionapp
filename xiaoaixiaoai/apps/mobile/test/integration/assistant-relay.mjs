@@ -226,7 +226,7 @@ test("phone selection and automatic speech keep a passage separate from the rece
         tool("read_execution", { target, subject: "档案" }), showSuggestion);
     else script.push(tool("pause_draft", { target, op: "pause" }), response(words));
     await phone.sendToAssistant(question);
-    const item = (await observe(s => !s.busy && s.items.at(-1)?.dialogue?.start)).items.at(-1);
+    const item = (await observe(s => !s.busy && s.items.at(-1)?.dialogue?.records)).items.at(-1);
     const { id, dialogue: { version } } = item;
     const [result, suggestion] = replySelections(item, "爱弥斯");
     assert.ok(item.spoken);
@@ -242,20 +242,21 @@ test("phone selection and automatic speech keep a passage separate from the rece
     assert.equal(result.label, "核对结果");
     assert.ok(!result.text.includes(words));
     const label = project ? "建议" : "对话";
-    const passage = (project ? "我的建议是，" : "我想说，") + words;
+    const passage = words;
     assert.equal(replySections(item).label, label + " · 非回执");
     assert.equal(replySections(item).passage, passage);
     assert.equal(suggestion.quote.text, passage);
-    assert.equal(item.text, result.text + "\n" + passage);
+    assert.equal(item.text, passage);
+    assert.equal(item.dialogue.records, result.text);
     assert.equal(assistantPlaybackText(item), item.text);
     assert.equal(assistantPlaybackText(item, version), undefined);
     assert.equal(currentReplyQuote(suggestion.quote, [item]), true);
     const automatic = await playback(id);
-    assert.match(automatic, receipt);
-    assert.ok(automatic.endsWith(passage));
+    assert.doesNotMatch(automatic, receipt);
+    assert.equal(automatic, passage);
     assert.doesNotMatch(automatic, /单独念/);
     const forged = result.text + "\n" + words;
-    for (const [text, v] of [[forged], [words], [words, "earlier"], [passage, version], [item.text, version], [words, null]])
+    for (const [text, v] of [[forged], [result.text], [words, "earlier"], [passage, version], [words, null]])
       await assert.rejects(phone.requestAssistantSpeak(id, text, v), /原消息/);
     assert.deepEqual(spoken, []);
     for (const line of [undefined, assistantPlaybackText(item)]) {
@@ -313,7 +314,7 @@ for (const closeBy of ["correction", "restart", "mixed correction"]) test("an ex
     const original = (await observe(s => !s.busy && s.items.at(-1)?.dialogue)).items.at(-1);
     if (mixed) {
       assert.ok(!replySections(original).records.includes(chosen));
-      assert.equal(replySections(original).passage, "我想说，" + options);
+      assert.equal(replySections(original).passage, options);
     } else {
       assert.equal(original.text, options);
       assert.equal(replyOriginLabel(original), "对话 · 非回执");
@@ -415,7 +416,7 @@ test("only the originating phone can discard its expired draft after restart, wi
     await assert.rejects(phone.decideAction(first, "confirm"), /已变化/);
     script.push(tool("pause_draft", { target: revision, op: "pause" }), response("白汀和茉川。"));
     await phone.sendToAssistant("等会别发，帮我起两个地名。");
-    const mixed = (await observe(s => !s.busy && s.items.at(-1)?.dialogue?.start &&
+    const mixed = (await observe(s => !s.busy && s.items.at(-1)?.dialogue?.records &&
       projected().some(i => i.action.held))).items.at(-1);
     assert.equal(workOverview(state().works, projected()).label, "草稿暂停 1");
     const [record, names] = replySelections(mixed, "爱弥斯");

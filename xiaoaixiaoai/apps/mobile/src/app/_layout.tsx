@@ -1,3 +1,4 @@
+import { Decisions, useDecisionQueue } from "../lib/attention";
 import { useEffect } from "react";
 import { View } from "react-native";
 import { router, Stack } from "expo-router";
@@ -58,9 +59,11 @@ function Navigator() {
   useLedgerSync();
   useHarnessIconSync();
   const dsh = useDshForegroundNotice();
+  const decisions = useDecisionQueue();
   return (
     <>
       <StatusBar style={p.dark ? "light" : "dark"} />
+      <Decisions.Provider value={decisions}>
       <Stack
         screenOptions={{
           headerShadowVisible: false,
@@ -84,6 +87,9 @@ function Navigator() {
         <Stack.Protected guard={hasServer} redirectTo="/connect">
           <Stack.Screen name="settings" options={{ title: "设置" }} />
           <Stack.Screen name="devices" options={{ title: "我的设备" }} />
+          <Stack.Screen name="messages" options={{ headerShown: false }} />
+          <Stack.Screen name="affairs" options={{ headerShown: false }} />
+          <Stack.Screen name="progress" options={{ title: "事情经过" }} />
           <Stack.Screen name="agents" options={{ title: "会话目录" }} />
         </Stack.Protected>
         <Stack.Screen name="scan" options={{ title: "扫一扫", animation: "slide_from_bottom" }} />
@@ -91,7 +97,6 @@ function Navigator() {
         <Stack.Screen name="join" options={{ title: "让它加入", animation: "fade" }} />
         <Stack.Screen name="pair-new" options={{ title: "邀请设备", animation: "slide_from_bottom" }} />
         <Stack.Screen name="projects" options={{ title: "项目分工" }} />
-        <Stack.Screen name="work" options={{ title: "委托与回执" }} />
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
         <Stack.Screen name="dsh-task" options={{ headerShown: false }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
@@ -99,6 +104,7 @@ function Navigator() {
         <Stack.Screen name="ledger" options={{ title: "微信账单与攒钱", headerBackTitle: "返回" }} />
         <Stack.Screen name="persona" options={{ title: "记忆与性格", headerBackTitle: "返回" }} />
       </Stack>
+      </Decisions.Provider>
       <Portal>
         <Snackbar visible={dsh.notice > 0} onDismiss={dsh.dismiss} duration={4500} wrapperStyle={{ bottom: 64 }}>
           DSH：关注的会话刚才变为空闲，请在项目会话查看。

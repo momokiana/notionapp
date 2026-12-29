@@ -92,7 +92,9 @@ test("mock desktop observations agree with the original turn and do not enable d
   }, agent.deviceId);
   assert.deepEqual(detail.session, session);
   assert.equal(detail.session.observation.phase, "running");
-  assert.deepEqual(detail.messages.map(m => [m.role, m.turnId]), Array(2).fill(["user", session.observation.turnId]));
+  assert.deepEqual(detail.messages.map(m => [m.role, m.turnId]), ["user", "user", "assistant"].map(role => [role, session.observation.turnId]));
+  assert.equal(detail.messages.at(-1).phase, "commentary");
+  assert.equal(detail.messages.at(-1).ts, session.observation.at);
   assert.equal(detail.session.canSend, false);
 });
 

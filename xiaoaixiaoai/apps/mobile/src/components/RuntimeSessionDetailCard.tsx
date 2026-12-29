@@ -395,7 +395,7 @@ export function RuntimeSessionDetailCard({
                 return (
                   <View key={m.id} style={{ backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, borderRadius: radius.card, padding: space.md, gap: 4 }}>
                     <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 12 }}>
-                      助手{t ? ` · ${t}` : ""}
+                      {m.phase === "commentary" ? "公开进度" : m.phase === "final_answer" ? "本轮答复" : "助手"}{t ? ` · ${t}` : ""}
                     </Text>
                     <Markdown style={styles}>{fixCjkEmphasis(m.text)}</Markdown>
                   </View>

@@ -3,7 +3,7 @@
     "name": "小爱小爱",
     "slug": "xiaoaixiaoai",
     "scheme": "xiaoaixiaoai",
-    "version": "0.3.16",
+    "version": "0.3.17",
     "runtimeVersion": {
       "policy": "appVersion"
     },

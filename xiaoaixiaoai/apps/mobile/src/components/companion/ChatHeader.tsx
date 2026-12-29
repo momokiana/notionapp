@@ -1,6 +1,7 @@
 import type { AssistantItem } from "@xiaoaixiaoai/protocol";
-import { useContext, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { useState } from "react";
+import { Modal, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
+import { Portrait } from "../Mascot";
 import { Button, Dialog, Portal, Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
@@ -9,23 +10,27 @@ import { IconTile } from "../ui";
 import { SnowSignal } from "./SnowSignal";
 import { Shoreline } from "./OrbitPage";
 import { WorkStrip } from "./WorkStrip";
-import { Decisions } from "../../lib/attention";
-import { allAgents, useLive, useSettings } from "../../lib/store";
+import { useLive, useSettings } from "../../lib/store";
 import { clearAssistant, setAssistantReplyMode, useAssistant } from "../../lib/assistant";
 import { stopAssistantSpeech } from "../../lib/chat-voice";
 import { isMockServer } from "../../lib/mock";
-import { presence } from "../../lib/companion";
+import { hasPortraitRoom, presence } from "../../lib/companion";
+import { useKeyboardVisible } from "../../lib/useKeyboardVisible";
 import { usePalette } from "../../theme/theme";
-import { fonts, radius, space } from "../../theme/tokens";
+import { fonts, radius } from "../../theme/tokens";
 
-export function ChatHeader({ latest, speaking, pttState, quiet, inCall, onError }: {
+export function ChatHeader({ latest, speaking, pttState, quiet, inCall, onError, onCall, watching, readingHeight }: {
+  readingHeight: number;
   latest?: AssistantItem;
+  onCall?: () => void;
+  watching: number;
   speaking: boolean; pttState: "idle" | "recording" | "transcribing";
   quiet: boolean; inCall: boolean; onError: (message: string) => void;
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const [menu, setMenu] = useState(false);
+  const [near, setNear] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const NAME = useAssistant(s => s.name);
   const replyMode = useAssistant(s => s.replyMode);
@@ -42,8 +47,15 @@ export function ChatHeader({ latest, speaking, pttState, quiet, inCall, onError 
     latest,
     follows: useAssistant(s => s.affairs),
   });
-  const hints = useContext(Decisions);
-  const decisions = allAgents(useLive(s => s.agents)).filter(a => hints.has(a.key));
+  const { width, fontScale, height } = useWindowDimensions();
+  const compact = width / fontScale < 355;
+  const keyboard = useKeyboardVisible();
+  const portrait = Math.min(168, height * .2);
+  const canExpand = !!latest && !inCall && hasPortraitRoom(readingHeight, fontScale, portrait, near, keyboard);
+  const expanded = near && canExpand;
+  // Keep it folded after the keyboard closes, until the owner opens it again.
+  if (near && !canExpand) setNear(false);
+  const phase = status.phase === "speaking" || status.phase === "thinking" || status.phase === "listening" ? status.phase : "idle";
   async function toggleReplyMode() {
     const next = replyMode === "voice" ? "text" : "voice";
     if (next === "text") stopAssistantSpeech();
@@ -56,60 +68,46 @@ export function ChatHeader({ latest, speaking, pttState, quiet, inCall, onError 
 
   return (
     <>
-      <View style={{ paddingTop: insets.top + 8, paddingHorizontal: space.lg, paddingBottom: 4, flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <Pressable onPress={() => setMenu(true)} accessibilityRole="button" accessibilityLabel={`${NAME}的记忆、设备与设置`}
-          style={({ pressed }) => ({ flex: 1, flexDirection: "row", gap: 10, alignItems: "center", opacity: pressed ? 0.7 : 1 })}>
-          {latest ? <SnowSignal phase={status.phase} size={46} /> : null}
+      <View style={{ paddingTop: insets.top + 6, paddingHorizontal: 12, paddingBottom: 6, flexDirection: "row", alignItems: "center", gap: 7 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="打开侧边栏" onPress={() => setMenu(true)}
+          style={{ width: 44, height: 48, alignItems: "center", justifyContent: "center" }}>
+          <CuteIcon name="menu" size={22} color={p.ink} />
+        </Pressable>
+        <Pressable disabled={!!latest && !canExpand} onPress={() => canExpand ? setNear(v => !v) : setMenu(true)}
+          accessibilityRole={latest && !canExpand ? "header" : "button"} accessibilityState={canExpand ? { expanded } : undefined}
+          accessibilityLabel={expanded ? "收起陪伴画面" : canExpand ? "展开陪伴画面" : latest ? NAME + "，" + status.line : "我的偏好"}
+          style={({ pressed }) => ({ flex: 1, minHeight: 50, flexDirection: "row", gap: 10, alignItems: "center", opacity: pressed ? 0.7 : 1 })}>
+          {latest && !expanded ? <Portrait framing="avatar" phase={phase} size={compact ? 36 : 46} /> : null}
           <View style={{ flex: 1 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.cute, fontSize: latest ? 24 : 30, color: p.ink }}>{NAME}</Text>
-              <CuteIcon name="chevronDown" size={14} color={p.muted} />
+              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.cute, fontSize: 24, color: p.ink }}>{NAME}</Text>
+              {canExpand ? <CuteIcon name={expanded ? "close" : "chevronDown"} size={14} color={p.muted} /> : null}
             </View>
-            <Text numberOfLines={1} style={{ fontSize: 13, color: p.muted }}>{status.line}</Text>
+            {!expanded && !(keyboard && compact) ? <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.muted }}>{status.line}</Text> : null}
           </View>
         </Pressable>
-        {chatVoiceCapable ? (
-          <IconTile icon={replyMode === "voice" ? "volume" : "volumeOff"} active={replyMode === "voice"}
-            tone="plain" size={40} onPress={() => void toggleReplyMode()}
-            a11y={replyMode === "voice" ? "切换为纯文字回复" : "切换为语音加文字双轨回复"} />
+        {chatVoiceCapable && !compact ? (
+          <Pressable accessibilityRole="button" onPress={() => void toggleReplyMode()}
+            accessibilityLabel={replyMode === "voice" ? "切换为纯文字回复" : "切换为语音加文字双轨回复"}
+            style={{ width: 44, height: 46, justifyContent: "center", alignItems: "center" }}>
+            <CuteIcon name={replyMode === "voice" ? "volume" : "volumeOff"} color={p.ink} size={21} />
+          </Pressable>
         ) : null}
-        <IconTile icon="newChat" tone="plain" size={40} onPress={() => setConfirmClear(true)} a11y="开始新对话" />
+        {onCall ? <IconTile icon="phoneCall" tone="primary" size={46} onPress={onCall} a11y={`和${NAME}实时语音通话`} /> : null}
       </View>
+      {expanded ? <View style={{ flexDirection: "row", paddingHorizontal: 20, gap: 18, alignItems: "center", paddingBottom: 10 }}>
+        <Portrait framing="halfBody" size={portrait} phase={phase} />
+        <View style={{ flex: 1, gap: 8 }}>
+          <SnowSignal phase={status.phase} size={36} />
+          <Text accessibilityLiveRegion="polite" style={{ color: p.ink, fontSize: 19, fontFamily: fonts.cute }}>{status.line}</Text>
+          {watching ? <Pressable accessibilityRole="button" style={{ minHeight: 44, justifyContent: "center" }}
+            onPress={() => router.navigate("/activity")}>
+            <Text style={{ color: p.accentText, fontSize: 14 }}>{watching} 件托管 · {quiet ? "巡查暂停" : "看看进展"}</Text>
+          </Pressable> : null}
+        </View>
+      </View> : null}
       <Shoreline />
       <WorkStrip onError={onError} />
-      {!quiet && decisions[0] ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => {
-            const a = decisions[0]!;
-            const event = hints.get(a.key)?.event;
-            router.push(
-              decisions.length === 1 && a.sessionKey
-                ? { pathname: "/conversation", params: { agent: a.key, session: a.sessionKey, event: event ?? "" } }
-                : "/messages",
-            );
-          }}
-          style={({ pressed }) => ({
-            alignItems: "center",
-            gap: 9,
-            flexDirection: "row",
-            marginHorizontal: 16,
-            paddingVertical: 6,
-            paddingHorizontal: 14,
-            minHeight: 44,
-            borderRadius: 16,
-            backgroundColor: pressed ? p.accentContainer : "transparent",
-          })}
-        >
-          <CuteIcon name="alert" size={17} color={p.accentText} />
-          <Text style={{ flex: 1, color: p.ink, fontSize: 14 }}>
-            有 {decisions.length} 件事等你决定
-          </Text>
-          <Text style={{ color: p.accentText, fontSize: 13 }}>看原话</Text>
-          <CuteIcon name="chevronRight" size={14} color={p.accentText} />
-        </Pressable>
-      ) : null}
-
       <Portal>
         <Dialog
           visible={confirmClear}
@@ -140,32 +138,52 @@ export function ChatHeader({ latest, speaking, pttState, quiet, inCall, onError 
           </Dialog.Actions>
         </Dialog>
       </Portal>
-      <Portal>
-        <Dialog visible={menu} onDismiss={() => setMenu(false)}>
-          <Dialog.Title>{NAME}</Dialog.Title>
-          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 16 }}>
-            {(
-              [
-                ["/work", "委托与回执"],
-                ["/persona", "人设与长期记忆"],
-                ["/projects", "项目分工"],
-                ["/devices", "我的设备"],
-                ["/settings", "设置"],
-              ] as const
-            ).map(([path, title]) => (
-              <Button
-                key={path}
-                onPress={() => {
-                  setMenu(false);
-                  router.push(path);
-                }}
-              >
-                {title}
-              </Button>
-            ))}
+      <Modal transparent visible={menu} onRequestClose={() => setMenu(false)} animationType="fade" statusBarTranslucent>
+        <View style={{ flex: 1, flexDirection: "row", backgroundColor: "rgba(24,20,48,0.38)" }}>
+          <ScrollView accessibilityViewIsModal style={{ width: Math.min(340, width * 0.84), flexGrow: 0, backgroundColor: p.page }}
+            contentContainerStyle={{ paddingTop: insets.top + 24, paddingHorizontal: 20, paddingBottom: insets.bottom + 24 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 16 }}>
+              <SnowSignal phase={status.phase} size={64} />
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: p.ink, fontFamily: fonts.cute, fontSize: 26 }}>{NAME}</Text>
+                <Text style={{ color: p.muted }}>{status.line}</Text>
+              </View>
+              <IconTile icon="close" tone="plain" size={44} a11y="收起侧边栏" onPress={() => setMenu(false)} />
+            </View>
+            <Shoreline />
+            <View style={{ marginTop: 18, gap: 8 }}>
+              {([["/messages", "原会话", "chat", "看进展、回消息，或亲自接手"],
+                 ["/affairs", "今天的安排", "bell", "提醒、待办和跟进"]] as const).map(([path, title, icon, detail]) => (
+                <Pressable key={path} accessibilityRole="button" onPress={() => { setMenu(false); router.push(path); }}
+                  style={({ pressed }) => ({ backgroundColor: pressed ? p.surface2 : p.surface, borderRadius: 18, padding: 15,
+                    flexDirection: "row", alignItems: "center", gap: 12 })}>
+                  <CuteIcon name={icon} color={p.accentText} size={22} />
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={{ fontSize: 17, fontWeight: "600", color: p.ink }}>{title}</Text>
+                    <Text style={{ fontSize: 13, lineHeight: 20, color: p.muted }}>{detail}</Text>
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+            <View style={{ paddingVertical: 12 }}>
+              {([["/ledger", "账本", "wallet"], ["/persona", "记忆与性格", "review"],
+                ["/projects", "项目分工", "grid"], ["/devices", "我的设备", "laptop"], ["/settings", "设置", "gear"]] as const)
+                .map(([path, title, icon]) => (
+                  <Pressable key={path} accessibilityRole="button" onPress={() => { setMenu(false); router.push(path); }}
+                    style={({ pressed }) => ({ minHeight: 52, alignItems: "center", flexDirection: "row", gap: 15,
+                      borderRadius: 14, paddingHorizontal: 10, backgroundColor: pressed ? p.surface2 : "transparent" })}>
+                    <CuteIcon name={icon} color={p.muted} size={20} />
+                    <Text style={{ color: p.ink, fontSize: 16 }}>{title}</Text>
+                  </Pressable>
+                ))}
+            </View>
+            {compact && chatVoiceCapable ? <Button mode="contained-tonal" onPress={() => void toggleReplyMode()}>
+              {replyMode === "voice" ? "切换为文字回复" : "也读给我听"}</Button> : null}
+            <Button textColor={p.muted} style={{ marginTop: 12 }} onPress={() => { setMenu(false); setConfirmClear(true); }}>清空聊天，重新开始</Button>
           </ScrollView>
-        </Dialog>
-      </Portal>
+          <Pressable style={{ flex: 1 }} accessibilityRole="button" accessibilityLabel="关闭" onPress={() => setMenu(false)} />
+        </View>
+      </Modal>
 
     </>
   );

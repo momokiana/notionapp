@@ -4,7 +4,8 @@ import { Pressable, View } from "react-native";
 import { WingHeart } from "../../components/companion/WingHeart";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
 import { useSettings } from "../../lib/store";
-import { Decisions, useDecisionQueue } from "../../lib/attention";
+import { useContext } from "react";
+import { Decisions } from "../../lib/attention";
 import { useAssistant } from "../../lib/assistant";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { usePalette } from "../../theme/theme";
@@ -41,13 +42,13 @@ function TabButton({
 export default function TabsLayout() {
   const p = usePalette();
   const server = useSettings((s) => s.server);
-  const decisions = useDecisionQueue();
+  const decisions = useContext(Decisions);
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
   const pendingActions = useAssistant((s) => s.items.filter((i) => i.action?.state === "pending").length + s.unread);
   if (!server) return <Redirect href="/connect" />;
 
   return (
-    <Decisions.Provider value={decisions}>
+    <>
       <Tabs
         screenOptions={{
           headerShown: false,
@@ -68,39 +69,25 @@ export default function TabsLayout() {
           name="index"
           options={{
             title: "爱弥斯",
-            tabBarBadge: pendingActions || undefined,
-            tabBarBadgeStyle: {
-              backgroundColor: p.primary,
-              color: p.onPrimary,
-              fontFamily: fonts.bodyBold,
-              fontSize: 11,
-            },
             tabBarIcon: ({ color, focused }) => <TabIcon name="heartWing" focused={focused} color={color as string} />,
           }}
         />
         <Tabs.Screen
-          name="messages"
+          name="activity"
           options={{
-            title: "消息",
-            tabBarBadge: decisions.size || undefined,
+            title: "动态",
+            tabBarBadge: pendingActions + decisions.size || undefined,
             tabBarBadgeStyle: {
               backgroundColor: p.primary,
               color: p.onPrimary,
               fontFamily: fonts.bodyBold,
               fontSize: 11,
             },
-            tabBarIcon: ({ color, focused }) => <TabIcon name="chat" focused={focused} color={color as string} />,
-          }}
-        />
-        <Tabs.Screen
-          name="affairs"
-          options={{
-            title: "事务",
             tabBarIcon: ({ color, focused }) => <TabIcon name="bell" focused={focused} color={color as string} />,
           }}
         />
       </Tabs>
       <UpdatePrompt />
-    </Decisions.Provider>
+    </>
   );
 }

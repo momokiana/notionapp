@@ -113,7 +113,10 @@ export function subagentCounts(raw: Record<string, unknown>): { subagents?: numb
 
 /** Never accept paths, history, prompts, or executable values returned by a bridge. */
 export function projects(runtime: SessionRuntime, value: unknown, policy: SessionPolicy = {}): RuntimeProject[] {
-  if (!Array.isArray(value) || value.length > 20) throw OFFLINE();
+  // Local desktop membership isn't a remote bridge response. Keep the
+  // bridge limits for external adapters and validate every row in both cases.
+  const localDesktop = runtime === "codex" && policy.codexDesktop;
+  if (!Array.isArray(value) || (!localDesktop && value.length > 20)) throw OFFLINE();
   const projectIds = new Set<string>();
   let count = 0;
   return value.map((raw) => {
@@ -124,7 +127,7 @@ export function projects(runtime: SessionRuntime, value: unknown, policy: Sessio
     const sessions: RuntimeSession[] = p.sessions.map((rawSession: unknown) => {
       const s = row(rawSession);
       if (
-        ++count > 100 ||
+        (!localDesktop && ++count > 100) ||
         !s ||
         !isRuntimeId(s.id) ||
         sessionIds.has(s.id) ||

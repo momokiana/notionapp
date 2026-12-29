@@ -79,6 +79,10 @@ for (const mode of ["queued", "unknown", "accepted"] as const) {
     const visible = f.assistant.state().supervisions![0]!;
     assert.ok(!("pendingReceipt" in visible));
     assert.ok(!JSON.stringify(visible).includes(original.requestId));
+    assert.ok(!JSON.stringify(visible).includes(original.input));
+    assert.equal(visible.checks?.[0]?.outcome, "proposed");
+    assert.equal(visible.checks?.[0]?.actionId, card.id);
+    assert.equal(visible.checks?.[0]?.delivery, "accepted");
     const events = f.pages.get(f.a.key)!;
     const input = { kind: "user_message" as const, session: "sample", turnId: "ours", ts: f.now, id: "out", text: body };
     const reply = { ...input, kind: "assistant_message" as const, id: "answer", text: "尺寸是三十厘米。" };
@@ -86,11 +90,16 @@ for (const mode of ["queued", "unknown", "accepted"] as const) {
     events.push({ ...input, text: "不同委托" }, reply);
     await f.advance(60_000);
     assert.equal(delivery()?.replyId, undefined);
+    events.splice(1, 2, input, { ...reply, id: "progress", phase: "commentary", partial: true });
+    await f.advance(1000);
+    assert.equal(delivery()?.replyId, undefined);
+    assert.equal(f.assistant.state().supervisions?.[0]?.checks?.[0]?.delivery, "accepted");
     events.splice(1, 2, input, reply);
     f.hooks.script = async () => message("已取得实测值。", "ok");
     await f.advance(1000);
     assert.equal(delivery()?.originalId, input.id);
     assert.equal(delivery()?.replyId, reply.id);
+    assert.equal(f.assistant.state().supervisions?.[0]?.checks?.[0]?.delivery, "replied");
     assert.match(JSON.stringify(f.history.at(-1)), /三十厘米/);
     assert.deepEqual(f.notices.filter((n) => n.service === "reply").map((n) => n.eventId), ["answer"]);
     f.restart();

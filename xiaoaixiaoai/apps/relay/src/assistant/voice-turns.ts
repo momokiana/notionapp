@@ -47,7 +47,7 @@ export class VoiceTurns {
   private readonly withdrawn = new WeakSet<AssistantItem>();
   // A transcript may be committed only after playback. Link a brief to that
   // exact utterance, never to an interrupted phrase or the next speaker.
-  private voiceSource?: Pick<AssistantItem, "sources" | "replyOrigin" | "dialogue"> & {
+  private voiceSource?: Pick<AssistantItem, "sources" | "replyOrigin" | "dialogue" | "supervisionId"> & {
     publication?: Awaited<ReturnType<RunModel>>["publication"];
     consulted?: Awaited<ReturnType<RunModel>>["consulted"];
     aside?: string;
@@ -80,7 +80,7 @@ export class VoiceTurns {
       this.ports.context.speechCheck(run.dialogue.deviceId, request, run.aside ?? run.text);
     this.voiceSource = { request, signal, turnId, text: say, sources: run.sources, replyOrigin: run.replyOrigin,
       dialogue: run.dialogue, citationCurrent: run.citationCurrent, current, onWithdraw, aside: run.aside,
-      cueLength: cue.length, publication: run.publication, consulted: run.consulted };
+      cueLength: cue.length, publication: run.publication, consulted: run.consulted, supervisionId: run.supervisionId };
     return { say, keep: run.keep ?? "" };
   }
 
@@ -125,7 +125,7 @@ export class VoiceTurns {
     const matches = role === "assistant" && !interrupted && link && clean === link.text;
     if (role === "assistant" && !matches &&
         !(interrupted && clean.length > 1 && clean.endsWith("…") && link?.text.startsWith(clean.slice(0, -1)))) return;
-    const { sources, replyOrigin, dialogue } = matches ? link : {};
+    const { sources, replyOrigin, dialogue, supervisionId } = matches ? link : {};
     const stored = this.ports.thread.put({
       id,
       ts: old?.ts ?? this.ports.now(),
@@ -136,6 +136,7 @@ export class VoiceTurns {
       ...(sources?.length ? { sources } : {}),
       ...(replyOrigin && { replyOrigin }),
       ...(dialogue && { dialogue }),
+      ...(supervisionId && { supervisionId }),
     });
     if (matches && request) this.ports.context.remember(voiceOwner(call), request, stored, link);
     if (role === "user") {

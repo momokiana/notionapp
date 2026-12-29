@@ -297,7 +297,11 @@ export class Host {
             : !canSend
               ? (entry.runtime === "antigravity"
                 ? "Antigravity 会话当前处于只读状态或运行中，暂不支持发送消息。"
-                : "当前会话处于只读状态，仅支持查看消息记录。")
+                : entry.session.observation?.phase === "running"
+                  ? "原窗口正在工作，本轮结束后再发送。"
+                  : entry.session.observation?.phase === "unknown"
+                    ? "暂时无法核实原窗口状态，发送已暂停。"
+                    : "当前会话处于只读状态，仅支持查看消息记录。")
               : undefined;
           next.push({
             key,
@@ -385,7 +389,8 @@ export class Host {
     // A verified runtime window can complete a whole turn between scans.
     // Other sources (e.g. Herdr) may stamp every snapshot with Date.now().
     const data = JSON.stringify(this.agents.map((a) =>
-      a.source === "runtime" && a.originalWindow ? a : { ...a, updatedAt: 0 }));
+      a.source === "runtime" && (a.originalWindow || a.observation?.source === "codexDesktop")
+        ? a : { ...a, updatedAt: 0 }));
     if (data === this.lastPublished) return;
     this.lastPublished = data;
     this.send({ type: "agents", agents: this.agents });
@@ -580,27 +585,29 @@ export class Host {
     from: string,
     target: { runtime: SessionRuntime; projectId: string; sessionId: string },
     limit: number,
+    before?: string,
   ): Promise<{
     sessionKey: string;
     detail: RuntimeSessionDetail;
     events: ConvEvent[];
+    nextBefore: string | null;
     canSend: boolean;
     readOnlyReason?: string;
   }> {
     const view = this.runtimeAccess(from);
-    const detail = await view.detail({
+    const { detail, positions, nextBefore } = await view.conversation({
       runtime: target.runtime,
       projectId: target.projectId,
       sessionId: target.sessionId,
       limit: Math.min(Math.max(limit || 60, 1), 100),
-    });
+    }, before);
     if (this.opts.readOnly) {
       detail.session.canSend = false;
       detail.pendingQuestions = detail.pendingQuestions.map((q) => ({ ...q, state: "readonly" as const }));
       detail.readOnlyReason ??= "这台电脑当前为只读模式。";
     }
     const sessionKey = encodeRuntimeSessionKey(target.runtime, target.projectId, target.sessionId);
-    const events = this.runtimeEventSeq.toConvEvents(sessionKey, detail);
+    const events = this.runtimeEventSeq.toConvEvents(sessionKey, detail, Date.now(), positions);
     const canSend =
       !this.opts.readOnly &&
       (detail.session.canSend || detail.pendingQuestions.some((q) => q.state !== "readonly") ||
@@ -609,7 +616,7 @@ export class Host {
     const readOnlyReason = !canSend
       ? (detail.readOnlyReason ?? "当前会话处于只读状态，仅支持查看消息记录。")
       : undefined;
-    return { sessionKey, detail, events, canSend, ...(readOnlyReason ? { readOnlyReason } : {}) };
+    return { sessionKey, detail, events, nextBefore, canSend, ...(readOnlyReason ? { readOnlyReason } : {}) };
   }
 
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>): Promise<void> {
@@ -1187,12 +1194,12 @@ export class Host {
       const a = this.resolve(p.agent);
       if (a.source === "runtime") {
         const readTarget = await this.resolveRuntimeTarget(a, p.sub);
-        const res = await this.runtimeDetailForTarget(from, readTarget, p.limit ?? 60);
+        const res = await this.runtimeDetailForTarget(from, readTarget, p.limit ?? 60, p.before);
         return {
           sessionKey: res.sessionKey,
           events: res.events,
-          more: false,
-          nextBefore: null,
+          more: !!res.nextBefore,
+          nextBefore: res.nextBefore,
           pendingQuestions: res.detail.pendingQuestions,
           ...(res.detail.session.observation ? { observation: res.detail.session.observation } : {}),
           canSend: res.canSend,
@@ -1526,7 +1533,7 @@ export class Host {
       if (!this.sources.includes("uniflo")) {
         const target = parseRuntimeTarget(p.session);
         if (!target) throw new RpcFailure("not_found", "这台电脑上没有这个会话");
-        const res = await this.runtimeDetailForTarget(from, target, p.limit ?? 40);
+        const res = await this.runtimeDetailForTarget(from, target, p.limit ?? 40, p.before);
         const s = res.detail.session;
         const info: SessionInfo = {
           key: res.sessionKey,
@@ -1537,7 +1544,7 @@ export class Host {
           updatedAt: s.updatedAt ?? Date.now(),
           agent: this.agents.find((a) => a.sessionKey === res.sessionKey)?.key,
         };
-        return { session: info, events: res.events, more: false, nextBefore: null };
+        return { session: info, events: res.events, more: !!res.nextBefore, nextBefore: res.nextBefore };
       }
       let session: Awaited<ReturnType<UnifloAdapter["info"]>>;
       try {

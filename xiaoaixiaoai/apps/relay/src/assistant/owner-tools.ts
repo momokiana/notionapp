@@ -199,9 +199,9 @@ export const renew: ToolDef = {
 
 export const finish: ToolDef = {
   name: "finish_turn",
-  description: "选择需要展示的记录与原话，可附上交流内容。问多项时，没查到确切依据的每一项放入 unverified。不会提交计划。未提交的提案会丢弃，未办事项继续保留。",
+  description: "用 text 直接回答，选择所依据的记录和原话供展开核对。没查到确切依据的每一项放入 unverified。不会提交计划。未提交的提案会丢弃，未办事项继续保留。",
   input_schema: { type: "object", additionalProperties: false, properties: {
-    text: { type: "string", minLength: 1, maxLength: 4000, description: "可选的自然答复，和回执分开呈现。不要代写回执。" },
+    text: { type: "string", minLength: 1, maxLength: 4000, description: "答复正文，通话只会念这段。说清实际结果和不确定处。仅展示或朗读原记录、选用已有建议时省略。" },
     unverified: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 80 },
       description: "逐项摘录未能核实的目标，只能取本轮本人原话中的连续短语，不写结论。" },
     materials: { type: "array", maxItems: 12, uniqueItems: true, items: { anyOf: [{ type: "string" }, {

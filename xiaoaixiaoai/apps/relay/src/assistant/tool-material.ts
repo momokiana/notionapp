@@ -39,6 +39,8 @@ type Row = {
   /** A count has no subject. Only rows actually rendered in a selected
    * list can be inspected later by their exact published version. */
   deliveryCard?: string;
+  /** Original handoff behind this particular verified selection. */
+  supervisionId?: string;
   appointment?: Appointment;
   /** The owner's earlier words may be cited independently of a read.
    * A lookup hint never sets appointment focus or authorizes a mutation. */
@@ -142,6 +144,7 @@ export class ToolMaterials {
     appointmentPrefix?: (title: string, binding?: MaterialTopic) => string;
     onExecution?: (target: string, binding?: MaterialTopic) => void;
     onDeliveryCard?: (card: string) => void;
+    onSupervision?: (id: string) => void;
     onSuggestion?: (value: ProjectSuggestion) => void;
     onWork?: (term: string) => void;
     shown?: (target: string) => boolean;
@@ -205,6 +208,7 @@ export class ToolMaterials {
       const { appointment, work, revision, execution, suggestion } = row;
       if (suggestion) withRecords.onSuggestion?.(suggestion);
       if (row.deliveryCard) withRecords.onDeliveryCard?.(row.deliveryCard);
+      if (row.supervisionId) withRecords.onSupervision?.(row.supervisionId);
       if (execution) {
         shown.add(execution);
         withRecords.onExecution?.(execution, histories.get(execution) ?? binding);

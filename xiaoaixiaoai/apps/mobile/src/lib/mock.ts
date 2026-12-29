@@ -179,7 +179,7 @@ const demoEpoch = now();
 const demoDesktop = {
   id: "codex-demo-session", title: "演示：查看运行状态", state: "running", canSend: false,
   observation: { source: "codexDesktop", phase: "running", turnId: "demo-check",
-    startedAt: demoEpoch - 90_000, at: demoEpoch - 90_000 },
+    startedAt: demoEpoch - 90_000, at: demoEpoch - 15_000 },
 } as const;
 function conversation(session: string): ConvEvent[] {
   const t0 = demoEpoch - 12 * MIN;
@@ -562,6 +562,7 @@ export function mockLink(): Link {
               messages: [
                 { id: "request", role: "user", turnId, text: "检查构建结果。", ts: startedAt + 1000 },
                 { id: "addition", role: "user", turnId, text: "把警告也列出来。", ts: startedAt + 30_000 },
+                { id: "progress", role: "assistant", phase: "commentary", partial: true, turnId, text: "已收集构建警告，正在核对来源。", ts: demoDesktop.observation.at },
               ],
               pendingQuestions: [],
             };
@@ -877,6 +878,7 @@ let demoQuiet = 0;
 let demoProjects: NonNullable<AssistantState["projects"]> = [];
 let demoBriefing: AssistantState["briefing"];
 let seeded=false;
+const historyOfWatches: NonNullable<AssistantState["supervisionHistory"]> = [];
 function seedDesk() {
   if (seeded) return;
   seeded=true;
@@ -897,6 +899,40 @@ function seedDesk() {
         ...(session === "dsh:demo-export" ? { onCompletion: true } : { dueAt: now() + 75*MIN, onlyIfPending: true, onlyIfNoReply: true }),
         replyReceivedAt:now()-data[2]*MIN});
     }
+  }
+  const assignment = demoProjects.find(l => l.session === "codex:demo-stats");
+  if (assignment) {
+    const { agent, session } = assignment;
+    const id = "demo-watch";
+    const source = { agent, session, label: "网关 · 用量", event: session + "-reply", at: demoEpoch - 70 * MIN };
+    const goal = "核对每日用量，先别动计费规则。";
+    const start = demoEpoch - 9 * 60 * MIN;
+    const end = demoEpoch - 60 * MIN;
+    historyOfWatches.push({
+      id, assignment, goal, agent, session, grantVersion: assignment.updatedAt, createdAt: start, confirmedAt: start,
+      handoff: { acceptance: "对照原始明细，检查重复项和跨日记录", confirmBefore: "改计费规则" },
+      expiresAt: end, endedAt: end, endReason: "expired", checkEveryMs: 60 * MIN, turns: 3, maxTurns: 12,
+      handover: { state: "decide", at: end, summary: "今天的记录没发现重复。跨日那两笔还缺一次对照，我到点就停了。",
+        next: "要再查一遍午夜前后的用量吗？" },
+      checks: [
+        { at: start + 60 * MIN, trigger: "poll", outcome: "missed", count: 5, reason: "未有执行记录" },
+        { at: start + 360 * MIN, trigger: "poll", outcome: "failed", reason: "电脑离线" },
+        { at: start + 420 * MIN, readAt: start + 420 * MIN + 500, trigger: "poll", outcome: "read" },
+        { at: source.at, trigger: "status_change", outcome: "reviewed", kind: "reply", source,
+          readAt: source.at + 800, finishedAt: source.at + 4500, changed: true, excerpt: samples[session]![1],
+          assessment: "核对范围符合约定，跨日记录还缺一次对照。", next: "抽查午夜前后的两笔用量。" },
+      ],
+    });
+    assistantItems.push(
+      { id: "demo-night", ts: start, role: "user", text: "今晚帮我盯着用量核对，别让它动计费规则。" },
+      { id: "demo-promise", ts: start + 1, role: "assistant", supervisionId: id, text: "好，今晚我帮你看着。改计费规则之前，得先问你。" },
+      { id: "demo-morning", ts: demoEpoch - 3 * MIN, role: "user", text: "早呀，昨晚怎么样了？" },
+      { id: "demo-recap", ts: demoEpoch - 2 * MIN, role: "assistant", supervisionId: id,
+        text: "早呀。**今天这几笔没重复**，跨日那两笔还没对完。\n\n昨晚漏查了五次，还有一次电脑掉线。我读到两次记录，只有最后一次能判断方向。\n\n约好的时间到了，我已经停下来了。要再查一遍午夜前后的用量吗？",
+        steps: ["核对了交接和巡查记录", "读取了网关的用量会话"], sources: [source],
+        dialogue: { deviceId: "dev_this_phone", version: "demo-review", purpose: "company",
+          records: "值守已到期。实际读取 2 次，审查 1 次，失败 1 次，漏查 5 次。" } },
+    );
   }
   demoAffairs.push({id:"demo-parcel",kind:"reminder",text:"回家前取快递",createdAt:now(),dueAt:now()+35*MIN,state:"waiting"},
     {id:"demo-photo",kind:"todo",text:"把周末拍的照片挑几张洗出来",createdAt:now(),state:"waiting"});
@@ -919,7 +955,7 @@ function demoState(): AssistantState {
     ready: false,
     voice: false,
     reminders: remindersNow().slice(),
-    supervisions: [],
+    supervisions: [], supervisionHistory: historyOfWatches.slice(),
     settings: { name: mockProfile.name, confirm: "explicit", replyMode: assistantReplyMode },
   };
 }

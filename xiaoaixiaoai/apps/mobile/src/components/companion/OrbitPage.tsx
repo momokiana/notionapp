@@ -7,7 +7,7 @@ import { usePalette } from "../../theme/theme";
 export function OrbitPage({ children }: { children: ReactNode }) {
   const p = usePalette();
   return (
-    <View style={{ flex: 1, backgroundColor: p.dark ? p.page : "#FFF7FB" }}>
+    <View style={{ flex: 1, backgroundColor: p.dark ? p.page : "#FFFAF8" }}>
       {children}
     </View>
   );

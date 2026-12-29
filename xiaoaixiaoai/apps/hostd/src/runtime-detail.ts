@@ -54,10 +54,13 @@ export function sanitizeDetail(
         ? m.text
         : clipMessageText(m.text, 64_000);
     if (!text) continue;
+    const phase = runtime === "codex" && m.role === "assistant" &&
+      (m.phase === "commentary" || m.phase === "final_answer") ? m.phase : undefined;
     messages.push({
       id: m.id.slice(0, 128),
+      ...(phase ? { phase } : {}),
       ...(isRuntimeId(m.turnId) ? { turnId: m.turnId } : {}),
-      ...(m.partial === true ? { partial: true } : {}),
+      ...(m.partial === true || phase === "commentary" ? { partial: true } : {}),
       ...(m.truncated === true || text !== m.text ? { truncated: true } : {}),
       role: m.role,
       text,

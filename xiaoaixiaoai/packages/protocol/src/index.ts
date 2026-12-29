@@ -72,7 +72,8 @@ export interface RuntimeObservation {
   source: "codexDesktop";
   phase: "running" | "waiting" | "completed" | "interrupted" | "unknown";
   turnId?: string;
-  /** Epoch milliseconds from the lifecycle events, never a poll or file timestamp. */
+  /** Epoch milliseconds from lifecycle events or the latest public progress
+   * during the running turn, never a poll or file timestamp. */
   at?: number;
   startedAt?: number;
 }
@@ -372,10 +373,14 @@ export function parseAgentKey(key: string): { deviceId: string; source: AgentSou
 // Conversation events (Uniflo schema v1 body, trimmed for the wire)
 // ---------------------------------------------------------------------------
 
+/** Commentary is a public update, never a reply or a delivery receipt. It
+ * also carries partial=true so older clients cannot treat it as a reply. */
+export type AssistantMessagePhase = "commentary" | "final_answer";
+
 export type EventBody =
   /** `injected`: harness-added blocks stripped from the text, shown folded. */
   | { kind: "user_message"; text: string; synthetic?: boolean; injected?: string }
-  | { kind: "assistant_message"; text: string; model?: string }
+  | { kind: "assistant_message"; text: string; model?: string; phase?: AssistantMessagePhase }
   | { kind: "reasoning"; text: string }
   | { kind: "tool_call"; call_id: string; name: string; input: unknown }
   | { kind: "tool_result"; call_id: string; name?: string; output: string; is_error: boolean }
@@ -404,7 +409,7 @@ export function latestAgentTurn(page: readonly ConvEvent[]) {
   return {
     events,
     asked: asked?.kind === "user_message" ? asked : undefined,
-    reply: last?.kind === "assistant_message" && !last.partial && last.text.trim() &&
+    reply: last?.kind === "assistant_message" && last.phase !== "commentary" && !last.partial && last.text.trim() &&
       (!asked?.turnId || asked.turnId === last.turnId) ? last : undefined,
   };
 }
@@ -613,6 +618,7 @@ export interface RuntimePendingQuestion {
 }
 
 export interface RuntimeSessionMessage {
+  phase?: AssistantMessagePhase;
   clientId?: string;
   turnId?: string;
   truncated?: boolean;
@@ -708,7 +714,7 @@ export function reconcileDelivery(d: Delivery, session: string, text: string, ev
   if (questions.length !== 1 || q?.kind !== "user_message" || q.partial || q.truncated || q.text !== text ||
     !locatable(q.id) || (d.originalId !== undefined && d.originalId !== q.id)) return d;
   const r = turn.slice(turn.indexOf(q) + 1).findLast(e => e.kind === "assistant_message");
-  return { ...d, originalId: q.id, ...(r?.kind === "assistant_message" &&
+  return { ...d, originalId: q.id, ...(r?.kind === "assistant_message" && r.phase !== "commentary" &&
     !r.partial && !r.truncated && r.text.trim() && locatable(r.id) ? { replyId: r.id } : {}) };
 }
 
@@ -1128,6 +1134,10 @@ export interface NoticeHighlight {
 
 /** Something worth telling the person without being asked. */
 export interface Notice {
+  /** Only the persisted end-of-watch summary can carry this marker. */
+  handover?: true;
+  /** A supervised event belongs to one exact handoff, never a title match. */
+  supervisionId?: string;
   /** Evidence at publication, never a substitute for a fresh session read. */
   observations?: { agent: string; session: string; status: AgentStatus; observation?: RuntimeObservation }[];
   /** Recheck each source before replaying an earlier notification. */
@@ -1185,8 +1195,8 @@ export interface AssistantItem {
   /** Only the relay can label a records-only status, generated conversation
    * or explicitly unverified result. Never infer it for a legacy bubble. */
   replyOrigin?: "records" | "conversation" | "quotation" | "unverified";
-  /** Minted by the relay. Covers only the generated passage, never a
-   * preceding control receipt or the outcome of a tool. */
+  /** Minted by the relay. The version and any corrections cover only the
+   * generated passage, never a control receipt or the outcome of a tool. */
   dialogue?: {
     version: string;
     /** Device which requested this answer. A correction is scoped to
@@ -1201,12 +1211,16 @@ export interface AssistantItem {
     /** A verbatim quotation shares the original's device and version.
      * Correcting any copy withdraws this version from reuse and playback. */
     quotationOf?: string;
-    /** UTF-16 boundary for a passage behind a receipt or an unverified
+    /** Server-authored evidence, separate from the answer in item.text.
+     * Never included in a dialogue quotation, draft excerpt or live speech.
+     * Mutually exclusive with the old transcript and attachment formats. */
+    records?: string;
+    /** Legacy UTF-16 boundary for a passage behind a receipt or an unverified
      * invitation. An invitation carries no evidence. Never parse labels
      * or infer delivery state from the wording of either part. */
     start?: number;
-    /** New mixed answers are inline. A legacy attachment remains separate
-     * from its original transcript and requires explicit playback. */
+    /** Older mixed answers are inline or have a separate attachment that
+     * requires explicit playback. */
     passage?: "inline" | { text: string };
     /** Earlier releases marked project advice only. Read existing items
      * without altering the transcript or its stored fingerprint. */
@@ -1223,6 +1237,8 @@ export interface AssistantItem {
   memoryOnly?: boolean;
   /** Only exact, permission-checked project sources, never model-supplied links. */
   sources?: BriefSource[];
+  /** Reference only. Resolve against the authenticated snapshot before displaying. */
+  supervisionId?: string;
   id: string;
   ts: number;
   role: "user" | "assistant" | "notice";
@@ -1257,9 +1273,16 @@ function passageMode(d: AssistantDialogue) {
  * generated title in a passage can never delimit the trusted portion. */
 export function assistantReplyParts(item: AssistantItem) {
   const d = item.dialogue;
-  const start = d?.start;
-  if (item.role !== "assistant" || item.action || item.notice || item.error ||
-      !d || !start || !Number.isSafeInteger(start) || start < 2 || start >= item.text.length ||
+  if (item.role !== "assistant" || item.action || item.notice || item.error || !d) return;
+  const { start, records } = d;
+  if (records !== undefined) {
+    if (typeof records !== "string" || !records.trim() || !item.text.trim() ||
+        start !== undefined || d.passage !== undefined || d.advice !== undefined ||
+        d.deliveryUnchecked || d.draftsOnly || (item.replyOrigin && item.replyOrigin !== "unverified")) return;
+    return { records, passage: item.text,
+      ...(item.replyOrigin === "unverified" && { unverified: true as const }) };
+  }
+  if (!start || !Number.isSafeInteger(start) || start < 2 || start >= item.text.length ||
       (d.passage !== undefined && d.advice !== undefined) ||
       item.text[start - 1] !== "\n") return;
   const mode = passageMode(d);
@@ -1279,7 +1302,8 @@ export function assistantReplyLabel(item: AssistantItem) {
   if (item.role !== "assistant" || item.action || item.notice || item.error || !item.text.trim()) return;
   if (item.dialogue?.excluded) return "已标错 · 不再引用";
   if (item.replyOrigin === "records" && !item.dialogue) return "业务记录";
-  if (item.dialogue?.start !== undefined && !assistantReplyParts(item)) return "来源待核对";
+  if ((item.dialogue?.start !== undefined || item.dialogue?.records !== undefined) && !assistantReplyParts(item))
+    return "来源待核对";
   if (item.replyOrigin === "unverified") return "未核实";
   if (item.dialogue?.quotationOf) return assistantReplyParts(item) ? "记录与对话原文" : "对话原文";
   if (item.dialogue) {
@@ -1315,6 +1339,7 @@ export function assistantPlaybackText(item: AssistantItem, adviceVersion?: strin
     return;
   }
   if (dialogue?.excluded) return parts?.unverified ? undefined : parts?.records.trim();
+  if (dialogue?.records !== undefined) return parts?.passage.trim();
   if (dialogue) {
     const mode = passageMode(dialogue);
     if ((dialogue.start !== undefined || mode !== undefined) && !parts) return;
@@ -1332,7 +1357,7 @@ export function assistantPlaybackText(item: AssistantItem, adviceVersion?: strin
 export function assistantDraftPassage(item: AssistantItem) {
   const d = item.dialogue;
   if (item.role !== "assistant" || item.action || item.notice || item.error || d?.quotationOf || d?.excluded) return;
-  if (d && (d.start !== undefined || passageMode(d) !== undefined)) {
+  if (d && (d.records !== undefined || d.start !== undefined || passageMode(d) !== undefined)) {
     const parts = assistantReplyParts(item);
     if (!parts) return;
     if (typeof passageMode(d) === "object") return { text: parts.passage, start: 0, section: "passage" as const };
@@ -1358,11 +1383,45 @@ export interface Reminder {
   until?: "blocked" | "finished";
 }
 
-/**
- * Background supervision, for example while the owner is asleep. The model
- * can follow up on stopped tasks in scope and propose other actions for approval.
- */
+/** A reservation has no read or assessment until those results are recorded. */
+export interface SupervisionCheck {
+  at: number;
+  finishedAt?: number;
+  trigger: "status_change" | "blocked" | "poll" | "reply";
+  /** Reading, judging direction and intervening are distinct events. */
+  outcome: "running" | "missed" | "failed" | "read" | "reviewed" | "proposed";
+  reason?: string;
+  count?: number;
+  readAt?: number;
+  source?: BriefSource;
+  kind?: "progress" | "reply";
+  turnId?: string;
+  excerpt?: string;
+  changed?: boolean;
+  assessment?: string;
+  next?: string;
+  actionId?: string;
+  delivery?: "accepted" | "rejected" | "replied";
+}
+
+/** One confirmed handoff, including its checks and eventual outcome. */
 export interface Supervision {
+  /** The handover describes a closed assignment. It cannot restart it.
+   * Disposition is the assistant's decision, never proof of receipt. */
+  handover?: { state: "pending"; after: number; attempts: number }
+    | { state: "silent" | "notify" | "decide"; at: number; summary: string; next?: string;
+        followUp?: BriefSource; decision?: "resolved" | "open"; replaces?: string[] }
+    | { state: "unavailable"; at: number };
+  /** This projection can only substantiate saved history. The original
+   * session is currently unavailable for a fresh read or any operation. */
+  historyOnly?: true;
+  /** Legacy confirmation only. No evidence of checks, current activity or actual end. */
+  legacyReceiptOnly?: true;
+  session?: string;
+  confirmedAt?: number;
+  endedAt?: number;
+  endReason?: "expired" | "stopped" | "replaced" | "limit" | "takeover" | "permission" | "reassigned";
+  checks?: SupervisionCheck[];
   grantVersion?: number;
   id: string;
   /** User's goal and supervision instructions. */
@@ -1374,7 +1433,7 @@ export interface Supervision {
   /** Human-readable target label or scope filter (space/device/project keyword). */
   scope?: string;
   /** Acceptance criteria and the decisions the owner reserved during handoff. */
-  handoff?: { acceptance: string; confirmBefore?: string };
+  handoff?: { acceptance: string; confirmBefore?: string; reportWhen?: string };
   /** Optional authority granted by the owner on the handoff card. */
   grants?: { release?: SupervisionReleaseGrant };
   createdAt: number;
@@ -1385,6 +1444,45 @@ export interface Supervision {
   turns: number;
   maxTurns: number;
   lastSummary?: string;
+}
+
+/** Match the saved record to its exact original grant and current binding.
+ * This predicate never authorizes an RPC. The relay additionally verifies
+ * that the issuer and paired computer still exist. */
+export function matchesSupervisionHistory(s: Supervision, g: AgentGrant, links: readonly ProjectLink[], now: number) {
+  const t = g.target;
+  if (s.legacyReceiptOnly || s.grants?.release || !s.endReason || !Number.isSafeInteger(s.endedAt) ||
+      !s.agent || s.agent !== t.agent || !s.session || s.session !== t.session ||
+      !Number.isSafeInteger(s.grantVersion) || s.grantVersion !== g.version ||
+      (g.expiresAt !== null && !(g.expiresAt > now)) || !AGENT_CAPABILITIES.every(c => g.capabilities.includes(c)) ||
+      s.checks?.some(c => c.source && (c.source.agent !== s.agent || c.source.session !== s.session))) return false;
+  const after = s.handover && "followUp" in s.handover && s.handover.followUp;
+  if (after && (after.agent !== s.agent || after.session !== s.session)) return false;
+  const matches = links.filter(l => l.agent === t.agent && l.session === t.session);
+  const a = s.assignment;
+  if (!a) return t.binding === null && !matches.length;
+  const link = matches[0];
+  return matches.length === 1 && !!link && a.updatedAt === t.binding && link.updatedAt === t.binding &&
+    a.agent === t.agent && a.session === t.session && a.project === link.project && a.role === link.role &&
+    a.goal === link.goal && [a, link].every(l => l.device === t.device && l.harness === t.harness &&
+      l.cwd === t.cwd && l.where === t.where);
+}
+
+/** Only completed, evidenced assessments count as reviews. Both the
+ * owner's screen and Astra use this projection of the same records. */
+export function supervisionFacts({ checks = [] }: Pick<Supervision, "checks">) {
+  const reviewed = (c: SupervisionCheck) => c.readAt !== undefined && !!c.source?.event && !!c.assessment &&
+    (c.outcome === "reviewed" || c.outcome === "proposed");
+  return {
+    reads: checks.filter(c => c.readAt !== undefined).length,
+    reviews: checks.filter(reviewed).length,
+    missed: checks.reduce((n, c) => n + (c.outcome === "missed" ? c.count ?? 1 : 0), 0),
+    failed: checks.filter(c => c.outcome === "failed").length,
+    latest: checks.findLast(c => c.source?.event && c.readAt !== undefined),
+    latestReview: checks.findLast(reviewed),
+    followUp: checks.findLast(c => c.actionId),
+    lastCheck: checks.at(-1),
+  };
 }
 
 export interface SupervisionReleaseGrant {
@@ -1512,6 +1610,8 @@ export interface AssistantState {
   reminders: Reminder[];
   /** Active autonomous supervisions; omitted by older relays. */
   supervisions?: Supervision[];
+  /** Ended handoffs still readable by this viewer. Never runnable. */
+  supervisionHistory?: Supervision[];
   /** Older relays leave it out: they always ask first. */
   settings?: AssistantSettings;
 }

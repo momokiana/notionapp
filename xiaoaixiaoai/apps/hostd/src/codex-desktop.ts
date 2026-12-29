@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { isRuntimeId, isRuntimeRequestId, type RuntimeProject, type RuntimeSessionDetail } from "@xiaoaixiaoai/protocol";
+import { isRuntimeRequestId, type RuntimeProject, type RuntimeSessionDetail } from "@xiaoaixiaoai/protocol";
+import { DesktopDirectory, type DesktopDiscovery } from "./codex-desktop-directory.ts";
+import { RuntimeError } from "./runtime-errors.ts";
 import { DesktopLog, type DesktopPage } from "./codex-desktop-log.ts";
 import { desktopSource, type DesktopThread } from "./codex-desktop-source.ts";
 import { projectForCwd } from "./codex-local-runtime.ts";
@@ -34,27 +36,24 @@ function confirmedAnchor(page: WindowPage, after: string, pending?: Pending) {
 
 export class CodexDesktopRuntime {
   private readonly home: string;
-  private readonly allowed = new Map<string, DesktopThread>();
+  private readonly directory: DesktopDirectory;
   private readonly log = new DesktopLog();
+  private readonly activity = new DesktopLog(true);
   private readonly cursors = new Map<string, { segment: string; ordinal: number; size: number }>();
   private readonly writing = new Set<string>();
   private closed = false;
   private readonly uncertain = new Map<string, Pending>();
   private readonly invoke: typeof enqueueDesktop;
 
-  constructor(home: string, threads: DesktopThread[], invoke = enqueueDesktop) {
-    if (!isAbsolute(home) || !threads.length || threads.length > 32) throw invalid();
+  constructor(home: string, threads: DesktopThread[], invoke = enqueueDesktop, discovery?: DesktopDiscovery) {
+    if (!isAbsolute(home)) throw invalid();
     this.home = realpathSync.native(home);
+    this.directory = new DesktopDirectory(this.home, threads, discovery);
     this.invoke = invoke;
-    for (const t of threads) {
-      if (!isRuntimeId(t.id) || this.allowed.has(t.id) || !isAbsolute(t.cwd) || !t.name.trim() ||
-          t.name.length > 120 || t.name !== t.name.trim() || /[\p{Cc}\p{Cf}]/u.test(t.name)) throw invalid();
-      this.allowed.set(t.id,{...t});
-    }
   }
 
   private target(projectId: string, id: string) {
-    const t = this.allowed.get(id);
+    const t = this.directory.get(id);
     if (this.closed || !t || projectForCwd(t.cwd).id !== projectId) throw invalid();
     return t;
   }
@@ -70,12 +69,13 @@ export class CodexDesktopRuntime {
     return source;
   }
 
-  private read(t: DesktopThread, expected?: string) {
+  private read(t: DesktopThread, expected?: string, background = false) {
     // The index can advance while an asynchronous cold read yields.
     // Re-resolve it here and at the native queue's final write boundary.
     const source = this.source(t);
     if (expected && source.segment !== expected) throw invalid();
-    const page = this.log.read(t.id, source.file, source.firstOrdinal, source.anchorScope);
+    const log = t.statusOnly ? this.activity : this.log;
+    const page = log.read(t.id, source.file, source.firstOrdinal, source.anchorScope, background);
     if (page.dev !== source.dev || page.ino !== source.ino) throw invalid();
     if (page.nextOrdinal !== undefined && page.observation.phase !== "unknown")
       this.cursors.set(t.id, { segment: source.segment, ordinal: page.nextOrdinal, size: page.size });
@@ -83,39 +83,61 @@ export class CodexDesktopRuntime {
   }
 
   originalWindow(projectId: string, id: string) {
-    return this.target(projectId,id).canSend;
+    const t = this.directory.get(id);
+    return !this.closed && !!t?.canSend && projectForCwd(t.cwd).id === projectId;
+  }
+
+  private session(t: DesktopThread, page: WindowPage): RuntimeSessionDetail["session"] {
+    const { observation } = page;
+    const state = observation.phase === "unknown" ? "unknown" : page.running ? "running" : "idle";
+    return { id: t.id, title: t.name, state, observation, ...(page.through ? { updatedAt: page.through } : {}),
+      canSend: t.canSend && this.available(t.id, page) };
   }
 
   async detail(projectId: string, id: string, limit=60): Promise<RuntimeSessionDetail> {
+    return (await this.conversation(projectId, id, limit)).detail;
+  }
+
+  async conversation(projectId: string, id: string, limit = 60, before?: string) {
     const t = this.target(projectId,id);
+    if (t.statusOnly) throw new RuntimeError("forbidden", "此会话仅共享运行状态。");
     const source = this.source(t);
     await this.log.prepare(t.id, source.file, source.firstOrdinal, source.anchorScope);
     const page = this.read(t, source.segment);
-    const { observation } = page;
-    const state = observation.phase === "unknown" ? "unknown" : page.running ? "running" : "idle";
-    const canSend = t.canSend && this.available(id, page);
-    // Keep a contiguous tail within the relay frame budget, including escaped text.
-    const messages = page.messages.slice(-Math.max(1,Math.min(limit,100)));
-    let bytes = 0;
-    for (let i=messages.length-1; i>=0; i--) {
-      bytes += Buffer.byteLength(JSON.stringify(messages[i]));
-      if (bytes > 900 * 1024) { messages.splice(0,i+1); break; }
-    }
-    return { runtime:"codex",project:projectForCwd(t.cwd),
-      session:{id,title:t.name,state,observation,canSend,updatedAt:page.updatedAt},
-      pendingQuestions:[], messages };
+    const { messages, positions, nextBefore } = page.readPage(Math.max(1, Math.min(limit, 100)), before);
+    const session = this.session(t, page);
+    if (before !== undefined) session.canSend = false;
+    const detail: RuntimeSessionDetail = { runtime: "codex", project: projectForCwd(t.cwd),
+      session, pendingQuestions: [], messages };
+    return { detail, positions, nextBefore };
   }
 
   async list(): Promise<RuntimeProject[]> {
+    if (this.closed) return [];
     const projects = new Map<string,RuntimeProject>();
-    for (const t of this.allowed.values()) {
+    const visible = this.directory.refresh();
+    const readable = new Set<string>(), status = new Set<string>();
+    for (const t of visible.values()) {
+      const project = projectForCwd(t.cwd);
+      let session: RuntimeSessionDetail["session"];
       try {
-        const project = projectForCwd(t.cwd);
-        const page = await this.detail(project.id,t.id,1);
-        if (!projects.has(project.id)) projects.set(project.id,{...project,runtime:"codex",sessions:[]});
-        projects.get(project.id)!.sessions.push(page.session);
-      } catch { /* A renamed, moved, ambiguous or missing thread cannot be used. */ }
+        session = t.ownerHash
+          ? this.session(t, this.read(t, undefined, true))
+          : (await this.detail(project.id, t.id, 1)).session;
+      } catch {
+        // An owner-scoped directory entry can precede the local log. Publish
+        // its identity only. Never turn a failed read into an idle or done event.
+        if (!t.ownerHash) continue;
+        session = { id: t.id, title: t.name, state: "unknown", canSend: false,
+          observation: { source: "codexDesktop", phase: "unknown" } };
+      }
+      (t.statusOnly ? status : readable).add(t.id);
+      if (!projects.has(project.id)) projects.set(project.id,{...project,runtime:"codex",sessions:[]});
+      projects.get(project.id)!.sessions.push(session);
     }
+    this.log.retain(readable);
+    this.activity.retain(status);
+    for (const id of this.cursors.keys()) if (!visible.has(id)) this.cursors.delete(id);
     return [...projects.values()];
   }
 
@@ -192,5 +214,5 @@ export class CodexDesktopRuntime {
       throw new CodexRuntimeError("turn_acceptance_unknown");
     } finally { this.writing.delete(t.id); }
   }
-  close() { this.closed = true; this.log.clear(); this.cursors.clear(); }
+  close() { this.closed = true; this.log.clear(); this.activity.clear(); this.cursors.clear(); }
 }

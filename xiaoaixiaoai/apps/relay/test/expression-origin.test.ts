@@ -27,8 +27,8 @@ for (const separator of ["，", " ", "。", "、", "：", ""]) {
     const ideas = "1. 雁回津\n2. 星霜渡";
     f.enqueue(tool("pause_draft", { op: "pause", target: id }), response(ideas));
     const result = await f.send("先暂停那份草稿" + separator + "帮我想两个地名");
-    assert.ok(result.text.endsWith(ideas));
-    assert.match(result.text.slice(0, result.dialogue!.start), /已暂停.*没有发送/);
+    assert.equal(result.text, ideas);
+    assert.match(result.dialogue!.records!, /已暂停.*没有发送/);
     assert.equal(f.draft()?.held, true);
     assert.notEqual(f.draft()?.id, id);
     assert.deepEqual(f.sends, []);

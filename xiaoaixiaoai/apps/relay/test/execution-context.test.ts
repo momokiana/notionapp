@@ -25,7 +25,8 @@ async function afterDiscussion(t: TestContext, earlier = false) {
   const discussion = "只聊两种小镇设定。";
   f.enqueue(tool("pause_draft", { target: f.draft()!.id, op: "pause" }), response("一个在桥边，一个在码头。"));
   const paused = await f.send("先按住草稿。" + discussion);
-  assert.match(paused.text, /暂停/);
+  assert.match(paused.dialogue!.records!, /暂停/);
+  assert.equal(paused.text, "一个在桥边，一个在码头。");
   assert.equal(f.draft()?.held, true);
   for (const [raw, answer] of [
     ["只聊小说。接着讲第二种。", "雾栖屿的孩子们每天划船上学。"],

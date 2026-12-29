@@ -17,6 +17,7 @@ export type LedgerNoticeSource = { version: string; transaction: string };
 type SavedNotice = Notice & { ledgerSource?: LedgerNoticeSource };
 
 interface Ports {
+  allowsHandover?: (notice: Omit<Notice, "id" | "ts">) => boolean;
   permissions: Pick<Permissions, "check" | "offlineDeadline">;
   now: () => number;
   closed: () => boolean;
@@ -81,6 +82,7 @@ export class NoticePublisher {
     );
   }
   private allowed(notice: Omit<Notice, "id" | "ts">, ledgerSource?: LedgerNoticeSource) {
+    if (notice.handover) return !!this.ports.allowsHandover?.(notice);
     const grants = notice.grantVersions;
     if (!grants?.length) {
       if (notice.agent || notice.service || notice.kind !== "reminder") return false;
@@ -107,7 +109,7 @@ export class NoticePublisher {
     if (sources?.some((s) => !n.grantVersions?.some((g) => g.agent === s.agent && g.session === s.session))) return;
     if (!this.ports.admit(n, agentSessionKey, sources)) return;
     const agents = this.ports.host.agents();
-    const observations = n.grantVersions?.flatMap(({ agent, session }) => {
+    const observations = n.handover ? undefined : n.grantVersions?.flatMap(({ agent, session }) => {
       const live = agents.find(a => a.key === agent && a.sessionKey === session);
       return live ? [{ agent, session, status: effectiveAgentStatus(live),
         ...(live.observation && { observation: { ...live.observation } }) }] : [];
@@ -118,6 +120,7 @@ export class NoticePublisher {
       id: itemId,
       ts: notice.ts,
       role: "notice",
+      ...(notice.supervisionId && { supervisionId: notice.supervisionId }),
       text: [notice.body, notice.details].filter(Boolean).join("\n"),
       notice,
       agentSessionKey,

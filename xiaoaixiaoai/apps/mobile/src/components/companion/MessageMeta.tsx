@@ -55,7 +55,7 @@ export function MessageMeta({
           accessibilityState={{ expanded: open }}
           hitSlop={6}
           onPress={() => setOpen(v => !v)}
-          style={{ width: 32, height: 24, justifyContent: "center", alignItems: "center" }}
+          style={{ width: 42, height: 32, justifyContent: "center", alignItems: "center" }}
         >
           <MaterialCommunityIcons name={open ? "chevron-up" : "dots-horizontal"} color={p.muted} size={18} />
         </Pressable>

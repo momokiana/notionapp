@@ -1,9 +1,8 @@
 import { useCallback, useRef, useState } from "react";
-import { TextInput, View, type GestureResponderEvent } from "react-native";
+import { Pressable, TextInput, View, type GestureResponderEvent } from "react-native";
 import { Text } from "react-native-paper";
-import { useFocusEffect } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { CuteIcon } from "../icons";
-import { IconTile, SendPill } from "../ui";
 import { QuoteComposerBanner } from "../quote-ui";
 import { useAssistant } from "../../lib/assistant";
 import type { ReplyQuote } from "../../lib/quote";
@@ -18,9 +17,7 @@ export function Composer({
   quote,
   onClearQuote,
   onSend,
-  onCall,
   sending,
-  voice,
   chatVoice,
   inCall,
   pttMode,
@@ -33,9 +30,7 @@ export function Composer({
   quote: ReplyQuote | null;
   onClearQuote: () => void;
   onSend: () => void;
-  onCall: () => void;
   sending: boolean;
-  voice: boolean;
   chatVoice: boolean;
   inCall: boolean;
   pttMode: boolean;
@@ -46,6 +41,8 @@ export function Composer({
   const NAME = useAssistant((s) => s.name);
   const p = usePalette();
   const pttLevel = useChatVoice((s) => s.pttLevel);
+  const [shortcuts, setShortcuts] = useState(false);
+  const [focused, setFocused] = useState(false);
   const empty = !text.trim();
   const showPtt = showVoiceHold(pttMode, chatVoice, inCall);
   const [cancelling, setCancelling] = useState(false);
@@ -105,7 +102,18 @@ export function Composer({
   const bars = Math.max(1, Math.min(5, Math.round(pttLevel * 5)));
 
   return (
-    <View style={{ marginHorizontal: space.lg, marginBottom: space.sm, gap: 6 }}>
+    <View style={{ marginHorizontal: 12, marginBottom: 10, gap: 8 }}>
+      {shortcuts ? <View style={{ padding: 8, borderRadius: 22, backgroundColor: p.surface }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {([["/affairs", "记一件事", "bell"], ["/ledger", "记账", "wallet"], ["/messages", "回消息", "chat"]] as const)
+            .map(([path, label, icon]) => <Pressable key={path} accessibilityRole="button" onPress={() => { setShortcuts(false); router.push(path); }}
+              style={({ pressed }) => ({ minWidth: 76, paddingVertical: 10, flexGrow: 1, gap: 7, alignItems: "center",
+                backgroundColor: pressed ? p.surface2 : "transparent", borderRadius: 14 })}>
+              <CuteIcon name={icon} size={22} color={p.accentText} />
+              <Text style={{ color: p.ink, fontSize: 14 }}>{label}</Text>
+            </Pressable>)}
+        </View>
+      </View> : null}
       {quote ? <QuoteComposerBanner quote={quote} onClear={onClearQuote} inset={false} /> : null}
       {pttState !== "idle" ? (
         <View
@@ -136,36 +144,17 @@ export function Composer({
         </View>
       ) : null}
 
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "flex-end",
-          gap: space.sm,
-          backgroundColor: p.glass,
-          borderRadius: 19,
-          borderWidth: 1,
-          borderColor: p.outline,
-          paddingLeft: chatVoice && !inCall ? 5 : space.lg,
-          paddingRight: 5,
-          paddingVertical: 5,
-          shadowColor: p.shadow,
-          shadowOpacity: 0,
-          shadowRadius: 12,
-          shadowOffset: { width: 0, height: 4 },
-          elevation: 0,
-        }}
-      >
-        {chatVoice && !inCall ? (
-          <IconTile
-            icon={pttMode ? "keyboard" : "mic"}
-            tone="soft"
-            size={40}
-            disabled={pttState !== "idle"}
-            onPress={onTogglePtt}
-            a11y={pttMode ? "切回键盘输入" : "切换为按住说话"}
-          />
-        ) : null}
-
+      <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 7 }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={shortcuts ? "收起快捷入口" : "打开快捷入口"}
+          accessibilityState={{ expanded: shortcuts }} disabled={pttState !== "idle"}
+          onPress={() => setShortcuts(v => !v)}
+          style={({ pressed }) => ({ width: 44, height: 50, marginBottom: 2, justifyContent: "center", alignItems: "center",
+            borderRadius: 22, backgroundColor: shortcuts || pressed ? p.accentContainer : p.surface2 })}>
+          <CuteIcon name={shortcuts ? "close" : "plus"} size={22} color={p.accentText} />
+        </Pressable>
+        <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-end", gap: 4, backgroundColor: p.surface,
+          borderRadius: 26, borderColor: focused ? p.accentText : p.divider, borderWidth: 1, paddingLeft: 15, paddingRight: 4,
+          paddingVertical: 4, minHeight: 54 }}>
         {showPtt ? (
           <View
             accessible
@@ -206,21 +195,32 @@ export function Composer({
           <TextInput
             value={text}
             onChangeText={onText}
-            placeholder="说到哪儿都好…"
+            placeholder="想跟我说什么？"
+            onFocus={() => { setShortcuts(false); setFocused(true); }}
+            onBlur={() => setFocused(false)}
             placeholderTextColor={p.faint}
             cursorColor={p.skyText}
             selectionColor={p.skyContainer}
             multiline
-            style={{ flex: 1, fontFamily: fonts.body, fontSize: 15.5, color: p.ink, maxHeight: 120, paddingVertical: 9 }}
+            style={{ flex: 1, fontFamily: fonts.body, fontSize: 16, lineHeight: 23, color: p.ink, minHeight: 44, maxHeight: 136, paddingVertical: 10 }}
             accessibilityLabel={`发给${NAME}的消息`}
           />
         )}
 
-        {(showPtt || empty) && voice && !inCall ? (
-          <IconTile icon="phoneCall" tone="primary" size={42} disabled={pttState !== "idle"} onPress={onCall} a11y={`和${NAME}实时语音通话`} />
-        ) : (
-          <SendPill disabled={showPtt || empty || sending} onPress={onSend} />
-        )}
+        {(showPtt || empty) && chatVoice && !inCall ? (
+          <Pressable accessibilityRole="button" accessibilityLabel={pttMode ? "切回键盘输入" : "切换为按住说话"}
+            disabled={pttState !== "idle"} onPress={() => { setShortcuts(false); onTogglePtt(); }}
+            style={{ width: 44, height: 44, justifyContent: "center", alignItems: "center", borderRadius: 22, backgroundColor: p.accentContainer }}>
+            <CuteIcon name={pttMode ? "keyboard" : "mic"} size={21} color={p.accentText} />
+          </Pressable>
+        ) : <Pressable accessibilityRole="button" accessibilityLabel={sending ? "发送中" : "发送"}
+          accessibilityState={{ busy: sending, disabled: empty || sending }} disabled={empty || sending}
+          onPress={() => { setShortcuts(false); onSend(); }}
+          style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
+            backgroundColor: empty || sending ? p.surface2 : p.accentText, opacity: pressed ? 0.8 : 1 })}>
+            <CuteIcon name="send" size={21} color={empty || sending ? p.muted : p.surface} />
+          </Pressable>}
+        </View>
       </View>
     </View>
   );

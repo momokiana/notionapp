@@ -9,6 +9,7 @@ import { isCredential } from "./memory.ts";
 import { UNAVAILABLE } from "./capabilities.ts";
 import type { WorkContext } from "./work-context.ts";
 import type { ExecutionFacts } from "./execution-facts.ts";
+import type { SupervisionHistoryScope } from "./permissions.ts";
 import type { ConversationContext } from "./conversation-context.ts";
 import { UnverifiedWrite } from "./personal-schedule.ts";
 
@@ -35,12 +36,12 @@ export class OwnerTurn {
   open(
     raw: string, current: AssistantItem, owner: string,
     presentation: Pick<AssistantItem, "draftNote"> | undefined, signal: AbortSignal,
-    versions: ReadonlyMap<string,number>, check: () => void,
+    versions: ReadonlyMap<string,number>, check: () => void, history?: SupervisionHistoryScope,
   ) {
     const { requests, view } = this.ports;
     const now = this.ports.now();
     const session = this.ports.pending.open(owner, current, raw, versions);
-    const facts = this.ports.facts.open(owner, versions, check);
+    const facts = this.ports.facts.open(owner, versions, check, history);
     const draftTargets = new DraftTargets(raw, facts.pendingDrafts);
     const appointments = requests.appointments(owner, raw, session, facts.appointmentRead, current);
     const constraints = (changed?: ReadonlySet<string>) => ({

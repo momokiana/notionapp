@@ -58,11 +58,13 @@ for (const order of ["review then check", "check then review", "parallel", "reca
     f.enqueue(advise(), showSuggestion);
     const item = await f.speak(question, "mix");
     assert.equal(f.pending(), 0, item.text);
-    assert.ok(item.text.includes(original) && item.text.includes(body), item.text);
-    assert.match(item.text, /等待你确认，尚未发送.*没有可核实的同轮回信/);
-    assert.ok(item.text.endsWith(tip) && !assistantReplyParts(item)!.records.includes(tip));
+    const { records, passage } = assistantReplyParts(item)!;
+    assert.ok(records.includes(original) && records.includes(body), records);
+    assert.match(records, /等待你确认，尚未发送.*没有可核实的同轮回信/);
+    assert.equal(item.text, tip);
+    assert.ok(!records.includes(tip));
     assert.equal(item.sources?.[0]?.event, "r");
-    assert.equal(assistantReplyParts(item)?.passage, "我的建议是，" + tip);
+    assert.equal(passage, tip);
     const requests = f.requestsSince();
     const speaker = requests.at(-2)!;
     assert.ok(speaker.tools.some(t => t.name === "recommend"));
@@ -156,7 +158,7 @@ for (const phase of ["before recommendation", "before publication", "before reca
     assert.equal(f.pending(), 0);
     assert.equal(f.requestsSince().length, phase === "before recommendation" ? 3 : 4);
     if (phase === "before recall") {
-      assert.equal(assistantReplyParts(publication)?.passage, "我的建议是，" + tip);
+      assert.equal(assistantReplyParts(publication)?.passage, tip);
       regrant();
       const start = f.requests.length;
       f.enqueue(tool("search_conversation"), tool("search_conversation", { id: publication.id }), finish());

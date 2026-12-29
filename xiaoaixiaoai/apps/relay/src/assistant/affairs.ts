@@ -159,6 +159,7 @@ export function observe(a: Affair, agent: Agent, page: Page, now: number): Affai
             (e, i) =>
               i > originalIndex &&
               e.kind === "assistant_message" &&
+              e.phase !== "commentary" &&
               !e.partial &&
               !e.truncated &&
               !!e.text.trim() &&
@@ -172,7 +173,7 @@ export function observe(a: Affair, agent: Agent, page: Page, now: number): Affai
       (e) => e.kind === "assistant_message" || (e.kind === "user_message" && !e.synthetic),
     );
     const body =
-      latest?.kind === "assistant_message" && !latest.partial && !latest.truncated
+      latest?.kind === "assistant_message" && latest.phase !== "commentary" && !latest.partial && !latest.truncated
         ? latest.text
         : undefined;
     const observed = question?.callId ?? conversationHead(page.events) ?? a.observed;
@@ -195,7 +196,7 @@ export function observe(a: Affair, agent: Agent, page: Page, now: number): Affai
   const events = a.turnId ? page.events.filter((e) => e.turnId === a.turnId) : page.events.slice(index + 1);
   const reply = events.findLast((e) => e.kind === "assistant_message");
   const user = events.findLast((e) => e.kind === "user_message" && !e.synthetic);
-  if (reply?.kind !== "assistant_message" || reply.partial || reply.truncated || !reply.text.trim()) return next;
+  if (reply?.kind !== "assistant_message" || reply.phase === "commentary" || reply.partial || reply.truncated || !reply.text.trim()) return next;
   if (a.actionId && user && events.indexOf(reply) < events.indexOf(user))
     return { ...next, problem: "回复早于本次委托，等待新回信。" };
   if (reply.id === next.observed && next.state !== "waiting") return next;

@@ -101,8 +101,8 @@ test("discuss, choose, revise with a reminder, confirm once and follow up on the
   assert.ok(parts.records.includes(condition));
   assert.ok(!parts.records.includes(comfort));
   assert.ok(!parts.separate);
-  assert.equal(parts.passage, "我想说，" + comfort);
-  assert.ok(mixed.text.includes(comfort));
+  assert.equal(parts.passage, comfort);
+  assert.equal(mixed.text, comfort);
   assert.equal(assistantPlaybackText(mixed), mixed.text);
   assert.deepEqual(f.assistant.state().affairs?.map(a => [a.kind, a.text, a.dueAt]),
     [["reminder", reminder.text, Date.parse("2026-04-01T19:00:00+08:00")]]);

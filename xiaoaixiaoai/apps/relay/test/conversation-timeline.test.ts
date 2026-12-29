@@ -75,8 +75,8 @@ for (const channel of ["text", "voice"]) test("two standalone notifications → 
   assert.match(result(f.history[3]!), /"canSend":false/);
   assert.deepEqual(f.reads, [f.a.key]);
   const reply = f.assistant.state().items.at(-1)!;
-  assert.match(reply.text, /运行中/);
-  assert.match(reply.text, /先前判断错了/);
+  assert.match(reply.dialogue!.records!, /运行中/);
+  assert.equal(reply.text, "我先前判断错了。");
   assert.deepEqual(reply.sources?.map(s => [s.agent, s.event]), [[f.a.key, undefined]]);
   assert.deepEqual([...f.submissions, ...f.other], []);
   f.hooks.script = async () => text("好。");

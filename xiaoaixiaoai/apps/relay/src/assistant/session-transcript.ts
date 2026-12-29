@@ -24,10 +24,19 @@ export function isCommandToolName(name: string | undefined): boolean {
   );
 }
 
-export function renderEvents(events: ConvEvent[], identifyTurns = false): string {
+type Pagination = { offset?: unknown; maxChars?: unknown; defaultPageSize?: number };
+
+/** Track whole rows in the same Unicode code points used for pagination.
+ * Neither user-supplied labels nor matching text elsewhere can put a
+ * clipped or off-page event into the set of visible evidence. */
+export function transcriptPage(events: ConvEvent[], identifyTurns: boolean, opts: Pagination) {
   const out: string[] = [];
+  const rows = new Map<number, ConvEvent>();
   let turn: string | undefined;
   for (const e of events) {
+    // Desktop observations expose only the public dialogue. In particular,
+    // a tool's name, arguments and output are never public progress.
+    if (identifyTurns && e.kind !== "user_message" && e.kind !== "assistant_message" && e.kind !== "turn_end") continue;
     if (identifyTurns && (e.kind === "user_message" || e.kind === "assistant_message") && turn !== e.turnId) {
       turn = e.turnId;
       out.push("[轮次 " + (turn ?? "未知") + "]");
@@ -36,9 +45,14 @@ export function renderEvents(events: ConvEvent[], identifyTurns = false): string
       case "user_message":
         if (!e.synthetic) out.push(`[我对它说] ${clip(e.text, EVENT_USER_MAX_CHARS)}`);
         break;
-      case "assistant_message":
-        out.push(`[它] ${clip(e.text, EVENT_ASSISTANT_MAX_CHARS)}`);
+      case "assistant_message": {
+        if (e.phase === "commentary" && !identifyTurns) break;
+        const text = clip(e.text, EVENT_ASSISTANT_MAX_CHARS);
+        if (!e.truncated && Array.from(text).length <= EVENT_ASSISTANT_MAX_CHARS) rows.set(out.length, e);
+        out.push((e.phase === "commentary" ? "[公开进度 " + e.ts + "] " :
+          e.phase === "final_answer" ? "[本轮答复 " + e.ts + "] " : "[它] ") + text);
         break;
+      }
       case "tool_call": {
         const arg = clip(oneLine(toolInput(e.input)), 160);
         out.push(arg ? `[它调用工具] ${e.name}：${arg}` : `[它调用工具] ${e.name}`);
@@ -67,13 +81,20 @@ export function renderEvents(events: ConvEvent[], identifyTurns = false): string
         break;
     }
   }
-  return out.join("\n") || "（没有对话记录）";
+  const text = out.join("\n") || "（没有对话记录）";
+  const page = paginateText(text, opts);
+  const visible = new Set<ConvEvent>();
+  let start = 0;
+  for (const [index, line] of out.entries()) {
+    const end = start + Array.from(line).length;
+    const row = rows.get(index);
+    if (row && start >= page.start && end <= page.end) visible.add(row);
+    start = end + 1;
+  }
+  return { text, body: page.body, note: page.note, visible };
 }
 
-export function paginateText(
-  text: string,
-  opts: { offset?: unknown; maxChars?: unknown; defaultPageSize?: number },
-): { body: string; note?: string } {
+function paginateText(text: string, opts: Pagination) {
   const chars = Array.from(text);
   const total = chars.length;
   const rawPage = Number(opts.maxChars);
@@ -85,11 +106,11 @@ export function paginateText(
     opts.offset !== undefined && opts.offset !== null && opts.offset !== "" && Number.isFinite(Number(opts.offset));
 
   if (!hasOffset) {
-    if (total <= pageSize) return { body: text };
+    if (total <= pageSize) return { body: text, start: 0, end: total };
     const start = Math.max(0, total - pageSize);
     const prevOffset = Math.max(0, start - pageSize);
     return {
-      body: chars.slice(start, total).join(""),
+      body: chars.slice(start, total).join(""), start, end: total,
       note: `（共 ${total} 字，当前显示末尾第 ${start}～${total} 字；前面还有 ${start} 字，传 offset=${prevOffset} 可往前翻，或传 offset=0 从头读）`,
     };
   }
@@ -101,7 +122,7 @@ export function paginateText(
   else parts.push("已到末尾");
   if (start > 0) parts.push(`前面可传 offset=${Math.max(0, start - pageSize)}`);
   return {
-    body: chars.slice(start, end).join(""),
+    body: chars.slice(start, end).join(""), start, end,
     note: `（${parts.join("；")}）`,
   };
 }

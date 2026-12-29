@@ -236,8 +236,9 @@ test("dual-track chat, mode switching (tool only), push-to-talk, replay and stop
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "切到纯文字" } });
   await vs.next((f) => f.type === "assistant_reset");
   const quietItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text.startsWith("已切换为纯文字模式"),
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText,
   );
+  assert.match(quietItem.item.dialogue!.records!, /^已切换为纯文字模式/);
   assert.equal(quietItem.item.spoken, undefined);
   assert.equal((await api("/v1/assistant", { token: phone.token })).json.settings.replyMode, "text");
   assert.ok(voiceCalls.some((c) => c.method === "voice.release"));
@@ -273,8 +274,9 @@ test("dual-track chat, mode switching (tool only), push-to-talk, replay and stop
   await api("/v1/assistant/messages", { token: phone.token, body: { text: "切回语音" } });
   await vs.next((f) => f.type === "assistant_reset");
   const backVoiceItem = await vs.next<Extract<ServerFrame, { type: "assistant_item" }>>(
-    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text.startsWith("已切换为语音加文字双轨模式") && f.item.spoken === true,
+    (f) => f.type === "assistant_item" && f.item.role === "assistant" && f.item.text === llmText && f.item.spoken === true,
   );
+  assert.match(backVoiceItem.item.dialogue!.records!, /^已切换为语音加文字双轨模式/);
   await vs.next(
     (f) => f.type === "assistant_speech" && f.itemId === backVoiceItem.item.id && f.phase === "done",
   );

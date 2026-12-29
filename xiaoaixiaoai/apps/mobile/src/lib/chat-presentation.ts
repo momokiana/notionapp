@@ -18,6 +18,25 @@ export function replySections(item: AssistantItem, expandedVersion?: string) {
   };
 }
 
+/** One reading order for old inline transcripts and new answers. A legacy
+ * attachment has a separate opt-in for display and speech. Only records
+ * are eligible for exact source-line matching, never the model's text. */
+export function replyLayout(item: AssistantItem, expandedVersion?: string) {
+  const sections = replySections(item, expandedVersion);
+  const { dialogue, sources, replyOrigin } = item;
+  const body = sections ? sections.separate ? sections.records : sections.passage! : item.text;
+  const recordBody = !!sections?.separate || (!dialogue && (replyOrigin === "records" || !!sources?.length));
+  const evidence = sections && !sections.separate ? sections.records : undefined;
+  const steps = item.steps?.filter(Boolean) ?? [];
+  const attachedSources = !recordBody && !item.error ? sources : undefined;
+  const warning = dialogue?.excluded ? "已标错 · 不再引用"
+    : dialogue && (dialogue.start !== undefined || dialogue.records !== undefined) && !sections ? "来源待核对"
+    : replyOrigin === "unverified" ? "尚未核实" : undefined;
+  const disclosure = evidence ? "核对记录" : attachedSources?.length ? "查看来源" : steps.length ? "操作记录" : undefined;
+  return { body, recordBody, evidence, attachedSources, steps, warning, disclosure,
+    attachment: sections?.separate ? sections : undefined };
+}
+
 /** The clipboard receives just the selected text. A quote is still plain
  * context, even when the user selects a passage beside a receipt. */
 export function replySelections(item: AssistantItem, name: string) {

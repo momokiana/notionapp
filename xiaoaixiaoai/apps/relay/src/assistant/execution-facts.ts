@@ -15,7 +15,9 @@ import type { DraftControls } from "./draft-controls.ts";
 import { deliveryInventory } from "./delivery-inventory.ts";
 import type { ToolDef } from "./llm.ts";
 import { isCredential } from "./memory.ts";
-import type { Permissions } from "./permissions.ts";
+import type { Permissions, SupervisionHistoryScope } from "./permissions.ts";
+import type { Supervisions } from "./supervisions.ts";
+import { summarizeSupervision } from "./supervision-review.ts";
 import { sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
 import { clip } from "./speech.ts";
 import { materialQuote, type ToolMaterial, type ToolMaterials } from "./tool-material.ts";
@@ -67,6 +69,7 @@ export const searchExecution: ToolDef = {
 };
 
 type Ports = {
+  handoffs?: Supervisions["visible"];
   permissions: Pick<Permissions, "owner" | "check">;
   drafts: Pick<DraftControls, "belongsTo" | "priorApprovals" | "rejectedApprovalAt" | "historicalMatch">;
   cards: Pick<ActionCards, "findAction" | "paused" | "readback" | "archived" | "forViewer">;
@@ -177,7 +180,7 @@ export class ExecutionFacts {
     if (agent) return deliveryFact(shown, this.p.cards.paused(shown), agent);
   }
 
-  open(owner: string, versions: ReadonlyMap<string, number>, check: () => void) {
+  open(owner: string, versions: ReadonlyMap<string, number>, check: () => void, history?: SupervisionHistoryScope) {
     const p = this.p;
     const archives = new Map<string, AssistantItem>();
     // Reading can be exploratory. Only an explicitly selected version may
@@ -246,11 +249,28 @@ export class ExecutionFacts {
       verify();
       return p.items().flatMap(it => locate(it)?.fact ?? []);
     };
+    // Never infer a target from recency. The signed assignment survives
+    // interruptions and a restart. Detailed reads use the same record.
+    const handoffs = () => p.handoffs?.(versions, history) ?? [];
+    const handoffIndex = (entry: ReturnType<typeof handoffs>[number]) => {
+      const s = summarizeSupervision(entry);
+      return { id: s.id, agent: s.agent, goal: clip(s.goal, 220),
+        ...(entry.historyOnly && { historyOnly: true, availability: "仅可回顾已存交接，当前无法核实原会话最新进展" }),
+        assignment: entry.assignment && { project: entry.assignment.project, role: entry.assignment.role },
+        confirmedAt: s.confirmedAt, expiresAt: s.expiresAt, endedAt: s.endedAt, endReason: s.endReason,
+        ...(s.handover && { handover: { state: s.handover.state,
+          ...("decision" in s.handover && { decision: s.handover.decision }) } }),
+        ...(entry.legacyReceiptOnly ? { legacyReceiptOnly: true } :
+          { reads: s.reads, reviews: s.reviews, missed: s.missed, failed: s.failed }),
+        detail: "list_supervisions" };
+    };
     const snapshot = () => {
       const deliveries = exposure();
       const life = personal().map(lifeFact);
+      const watches = handoffs();
       return {
         checkedAt: p.now(),
+        ...(watches.length && { handoffs: watches.slice(0, 8).map(handoffIndex), moreHandoffs: watches.length > 8 }),
         deliveries: deliveries.slice(-20), life: life.slice(-20),
         omitted: { deliveries: Math.max(0, deliveries.length - 20), life: Math.max(0, life.length - 20) },
       };
@@ -310,8 +330,11 @@ export class ExecutionFacts {
           return history ? [{ ...fact, history }] : [];
         }),
       ].sort((a, b) => b.createdAt - a.createdAt);
+      const found = handoffs().filter(s => [s.goal, s.scope, s.assignment?.project, s.assignment?.role,
+        s.handoff?.acceptance].some(matches));
       return { candidates: rows.slice(offset, offset + 20),
-        nextOffset: rows.length > offset + 20 ? offset + 20 : undefined };
+        ...(found.length && { handoffs: found.slice(offset, offset + 20).map(handoffIndex) }),
+        nextOffset: Math.max(rows.length, found.length) > offset + 20 ? offset + 20 : undefined };
     };
     // A contextual question can name neither endpoint. Only the two
     // adjoining owner citations of the just-applied edit may answer it.

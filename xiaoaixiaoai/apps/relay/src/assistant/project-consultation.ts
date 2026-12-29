@@ -1,17 +1,18 @@
 import { latestAgentTurn, sameRuntimeObservation, type Agent, type AssistantItem, type BriefSource } from "@xiaoaixiaoai/protocol";
 import { fmtClock } from "./assistant-format.ts";
 import { draftAnchor } from "./draft-controls.ts";
-import { currentReply, namedProject, projectFor, projectName, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
+import { currentReply, namedProject, projectFor, projectName, runningWindow, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
 import { clip } from "./speech.ts";
 import { isCredential } from "./memory.ts";
 import { materialQuote, type ToolMaterials } from "./tool-material.ts";
 import { ChoiceRequired } from "./tool-choice.ts";
+import { currentProgress } from "./public-progress.ts";
 import type { ToolDef } from "./llm.ts";
 
 export const reviewTools: ToolDef[] = [
   {
     name: "review_projects",
-    description: "查看获准范围内的最新回信。ref 为目录中的项目、项目/分工或完整 key，省略查所有获准会话。要查原会话里给对方说过什么，按来源编号用 read_project_reply 追读。查我代发的情况另用 read_execution。读取失败时可用 retry 中的 key 再查一次。",
+    description: "查看获准范围内的最新公开进度或回信。progress 只说明当时进度。ref 为目录中的项目、项目/分工或完整 key，省略查所有获准会话。要查原会话里给对方说过什么，按来源编号用 read_project_reply 追读。查我代发的情况另用 read_execution。读取失败时可用 retry 中的 key 再查一次。",
     input_schema: { type: "object", properties: { ref: { type: "string" } }, additionalProperties: false },
   },
   {
@@ -28,7 +29,7 @@ export const reviewTools: ToolDef[] = [
 ];
 
 type Question = { event: string; at: number; text: string };
-type Evidence = { agent: Agent; source: BriefSource; excerpt: string; text: string; question?: Question; turn?: string; anchor?: string };
+type Evidence = { agent: Agent; source: BriefSource; excerpt: string; text: string; question?: Question; turn?: string; anchor?: string; progress?: true };
 export type ProjectSuggestion = { row: Evidence; advice: string; excerpt: string };
 type Page = Awaited<ReturnType<ProjectView["read"]>>;
 type Message = Extract<Page["events"][number], { kind: "assistant_message" | "user_message" }>;
@@ -105,12 +106,14 @@ export class ProjectConsultation {
       const agents = this.view.agents();
       for (const target of this.numbered) {
         if (target.state !== "verified") continue;
-        const at = target.proof?.row.source.at;
+        const row = target.proof!.row;
+        const at = row.source.at;
         const a = target.agent;
         const live = agents.find(x => x.key === a.key);
-        if (!live || !sameConversation(a, live) || live.updatedAt !== a.updatedAt || live.turn !== a.turn ||
+        if (!live || !sameConversation(a, live) || live.turn !== a.turn ||
             live.title !== a.title || live.status !== a.status || live.statusSince !== a.statusSince ||
-            !sameRuntimeObservation(a.observation, live.observation) ||
+            (row.progress ? !runningWindow(a, live, now, at) :
+              live.updatedAt !== a.updatedAt || !sameRuntimeObservation(a.observation, live.observation)) ||
             (at !== undefined && at > now)) target.state = "changed";
       }
     };
@@ -133,6 +136,13 @@ export class ProjectConsultation {
 
   private evidence(a: Agent, page: Page): Evidence | undefined {
     const turn = latestAgentTurn(page.events);
+    const progress = currentProgress(a, page, this.now());
+    if (progress) {
+      const source = sourceFor(a, this.label(a), progress.id, progress.ts);
+      const excerpt = clip(progress.text, 220);
+      source.line = source.label + " · " + fmtClock(progress.ts) + " 公开进度" + materialQuote(excerpt, 220);
+      return { agent: a, source, excerpt, text: progress.text, turn: progress.turnId, progress: true };
+    }
     const { reply } = turn;
     if (!reply || !currentReply(a, page, reply.turnId) || !complete(page, reply, this.now())) return;
     const source = sourceFor(a, this.label(a), reply.id, reply.ts);
@@ -186,7 +196,7 @@ export class ProjectConsultation {
     const scope = targets.map(a => {
       let target = this.targets.get(a.key);
       if (!target) {
-        target = { agent: { ...a }, state: "pending" };
+        target = { agent: { ...a, observation: a.observation && { ...a.observation } }, state: "pending" };
         this.targets.set(a.key, target);
       }
       return target;
@@ -203,6 +213,7 @@ export class ProjectConsultation {
       if (target.state !== "verified" || !target.proof) return [];
       const { index, row } = target.proof;
       return [{ source: index, agent: row.agent.key, line: row.source.line,
+        ...(row.progress && { kind: "progress", at: row.source.at, turnId: row.turn }),
         ...(row.question && { hasPairedQuestion: true }),
         ...(this.precedesDraft(row.source) && { precedesUnsentDraft: true }) }];
     });
@@ -233,7 +244,8 @@ export class ProjectConsultation {
     const error = failure(status([target]));
     if (error) throw new ChoiceRequired(error.changed.length ? "原话已变化，请重新核对。" : "未能核对原会话。", error);
     const { question } = row;
-    const result = { source: index, agent: row.agent.key, reply: clip(row.text, 4000) };
+    const result = { source: index, agent: row.agent.key, ...(row.progress ?
+      { progress: clip(row.text, 4000), turnId: row.turn, at: row.source.at } : { reply: clip(row.text, 4000) }) };
     this.expanded.add(row);
     if (!question) return JSON.stringify({ ...result, hasPairedQuestion: false });
     const source = sourceFor(row.agent, row.source.label + " · 原会话用户消息", question.event, question.at);
@@ -282,7 +294,7 @@ export class ProjectConsultation {
     if (target.state !== "verified" || !target.proof)
       throw new Error("未能核对收件人的完整回信，未修改草稿。");
     const { row } = target.proof;
-    if (!anchor || row.agent.sessionKey !== item.agentSessionKey ||
+    if (row.progress || !anchor || row.agent.sessionKey !== item.agentSessionKey ||
         row.anchor !== anchor || row.source.event !== (action.replyToEventId ?? action.after))
       throw new Error("原话已变化，请重新核对并拟稿。");
     return clip(row.text, 4000);
@@ -304,7 +316,7 @@ export class ProjectConsultation {
     const source = (r: Evidence) => {
       if (!quote) return { ...r.source, line: undefined };
       if (suggestion?.row !== r || r.excerpt.includes(suggestion.excerpt)) return r.source;
-      return { ...r.source, line: r.source.label + " · 原会话回复摘录" + materialQuote(suggestion.excerpt, 220) };
+      return { ...r.source, line: r.source.label + (r.progress ? " · 公开进度摘录" : " · 原会话回复摘录") + materialQuote(suggestion.excerpt, 220) };
     };
     sources.push(...rows.map(source));
     const { omitted, empty, incomplete, failed, retry, changed } = status([...this.targets.values()]);

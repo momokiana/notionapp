@@ -1,7 +1,7 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { FlatList, Pressable, View } from "react-native";
+import { useCallback, useRef, useState } from "react";
+import { ScrollView, Pressable, View } from "react-native";
 import { Button, Snackbar, Text } from "react-native-paper";
-import { router, useFocusEffect } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams, Stack } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { AssistantItem, AssistantWork, AssistantWorkCommand } from "@xiaoaixiaoai/protocol";
 import { AgentReplyDialog } from "../components/AgentReplyDialog";
@@ -9,92 +9,62 @@ import { ActionCard } from "../components/companion/ActionCard";
 import { OrbitPage } from "../components/companion/OrbitPage";
 import { CuteIcon } from "../components/icons";
 import { localTime } from "../lib/agenda";
-import { controlWork, loadAssistant, useAssistant } from "../lib/assistant";
-import { operationLabels, workLabels, workOperations, workRows } from "../lib/assistant-work";
+import { controlWork, loadAssistant } from "../lib/assistant";
+import { operationLabels, workLabels, workOperations } from "../lib/assistant-work";
 import { useSettings } from "../lib/store";
-import { useViewerSends } from "../lib/useViewerSends";
+import { updatedDecision } from "../lib/activity";
+import { useActivity } from "../lib/useActivity";
+import { WatchStory } from "../components/companion/WatchStory";
+import { NoticeBubble } from "../components/notice";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
-export default function WorkScreen() {
+export default function ProgressScreen() {
   const account = useSettings(s => JSON.stringify([s.server, s.deviceId]));
-  return <WorkList key={account} />;
+  const { kind, id } = useLocalSearchParams<{kind: string; id: string}>();
+  return <Progress key={JSON.stringify([account, kind, id])} id={id} kind={kind} />;
 }
 
-function WorkList() {
+function Progress({ id, kind }: { id: string; kind: string }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const works = useAssistant(s => s.works);
-  const { items, available } = useViewerSends();
-  const error = useAssistant(s => s.error);
-  const [refreshing, setRefreshing] = useState(true);
+  const { now, rows, items, watches, works, loaded, error } = useActivity();
   const [toast, setToast] = useState("");
   const [exchange, setExchange] = useState<AssistantItem>();
-  const current = exchange && items.find(item => item.id === exchange.id && item.action?.id === exchange.action?.id);
-  const [showHistory, setShowHistory] = useState(false);
-  const data = useMemo(() => workRows(works, items, showHistory), [works, items, showHistory]);
-  const refresh = useCallback(() => {
-    setRefreshing(true);
-    void loadAssistant().finally(() => setRefreshing(false));
-  }, []);
   useFocusEffect(useCallback(() => {
-    refresh();
-    return () => setShowHistory(false);
-  }, [refresh]));
+    void loadAssistant();
+    return undefined;
+  }, []));
+  // Resolve the reference again on each snapshot. The route carries no content.
+  const entry = rows.find(x => x.id === id && x.kind === kind);
+  const watch = entry?.kind === "watch" && watches.find(s => s.id === id);
+  const work = entry?.kind === "work" && works.find(w => w.id === id);
+  const item = (entry?.kind === "card" || entry?.kind === "notice") && items.find(i => i.id === id);
+  const current = exchange && entry && items.find(i => i.id === exchange.id && i.action?.id === exchange.action?.id);
+  const news = watch ? items.filter(i => i.notice && !i.notice.handover && !updatedDecision(i, watch) && i.supervisionId === watch.id && !watch.historyOnly).reverse() : [];
+  const linked = watch && !watch.historyOnly ? items.filter(i => i.action?.supervisionId === watch.id) : [];
   return (
     <OrbitPage>
-      <FlatList
-        data={data}
-        keyboardShouldPersistTaps="handled"
-        onRefresh={refresh}
-        refreshing={refreshing}
-        contentContainerStyle={{ padding: space.lg, gap: space.sm, paddingBottom: insets.bottom + 36 }}
-        keyExtractor={row => row.kind === "work" ? `work-${row.work.id}` : row.kind === "send" ? `send-${row.item.id}` : row.title}
-        ListHeaderComponent={
-          <View style={{ gap: space.sm }}>
-            <Text style={{ color: p.muted, lineHeight: 21 }}>
-              这里只列本机委托和近期仍有权查看的本机代发。未列出不代表没发送，接收和回信请逐条核对。
-            </Text>
-            {!available && !refreshing && !error ? (
-              <Text style={{ color: p.muted, lineHeight: 21 }}>暂时无法核对本机代发范围，请连接后刷新。原卡可在聊天里查看。</Text>
-            ) : null}
-            <Button compact style={{ alignSelf: "flex-start" }} onPress={() => router.navigate("/affairs")}>查看事务与跟进</Button>
-            {error ? <Text accessibilityRole="alert" style={{ color: p.error }}>{error} 下拉刷新后再核对。</Text> : null}
-          </View>
-        }
-        ListEmptyComponent={available && !error && !refreshing ? (
-          <Text style={{ lineHeight: 22, color: p.muted }}>目前没有可查看的委托或近期代发记录。</Text>
-        ) : undefined}
-        renderItem={({ item: row }) => {
-          if (row.kind === "heading") return (
-            <Text accessibilityRole="header" style={{ fontFamily: fonts.bodyBold, fontSize: 17, color: p.ink, marginTop: space.md }}>
-              {row.title} · {row.count}
-            </Text>
-          );
-          if (row.kind === "history") return (
-            <Pressable accessibilityRole="button" accessibilityState={{ expanded: showHistory }}
-              onPress={() => setShowHistory(open => !open)}
-              style={{ flexDirection: "row", alignItems: "center", minHeight: 48, gap: space.sm }}>
-              <View style={{ flex: 1, gap: 4 }}>
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>{row.title} · {row.count}</Text>
-                {showHistory ? (
-                  <Text style={{ color: p.muted, lineHeight: 20 }}>这里只记录当时的委托。草稿可能已改动或取消，发送情况请看回执。</Text>
-                ) : null}
-              </View>
-              <Text style={{ color: p.accentText }}>{showHistory ? "收起" : "查看"}</Text>
-              <CuteIcon name={showHistory ? "chevronDown" : "chevronRight"} color={p.muted} size={16} />
-            </Pressable>
-          );
-          if (row.kind === "work") return <WorkEntry work={row.work} onError={setToast} />;
-          return <ActionCard sharedLinks={false} item={row.item} onView={setExchange} onError={setToast} />;
-        }}
-      />
-      {current ? (
-        <AgentReplyDialog item={current} onDismiss={() => setExchange(undefined)} onPrepared={() => {
-          setExchange(undefined);
-          router.navigate("/");
-        }} />
-      ) : null}
+      <Stack.Screen options={{ title: watch ? "托管详情" : work ? "委托详情" : item && item.notice ? "通知" : "事情经过" }} />
+      <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: insets.bottom + 36, gap: 16 }}>
+        {error ? <Text accessibilityRole="alert" style={{ color: p.error }}>{error}</Text> : null}
+        {!entry ? <View style={{ gap: 12 }}>
+          <Text style={{ color: p.muted, fontSize: 16, lineHeight: 24 }}>{loaded ? "当前无法核对这条记录。请检查电脑连接和查看权限。" : "正在同步…"}</Text>
+          <Button onPress={() => void loadAssistant()}>重新核对</Button>
+        </View> : null}
+        {watch ? <WatchStory watch={watch} now={now} onError={setToast} /> : null}
+        {work ? <WorkEntry work={work} onError={setToast} /> : null}
+        {item && item.notice ? <NoticeBubble item={item} onView={setExchange} onError={setToast} /> : null}
+        {item && item.action ? <ActionCard item={item} sharedLinks={false} onView={setExchange} onError={setToast} /> : null}
+        {news.length ? <Text accessibilityRole="header" style={{ color: p.ink, fontSize: 18, fontWeight: "600" }}>值守时的通知</Text> : null}
+        {news.map(i => <NoticeBubble key={i.id} item={i} onView={setExchange} onError={setToast} />)}
+        {linked.length ? <Text accessibilityRole="header" style={{ color: p.ink, fontSize: 18, fontWeight: "600" }}>跟进与回执</Text> : null}
+        {linked.map(i => <ActionCard key={i.id} item={i} sharedLinks={false} onView={setExchange} onError={setToast} />)}
+      </ScrollView>
+      {current ? <AgentReplyDialog item={current} onDismiss={() => setExchange(undefined)} onPrepared={() => {
+        setExchange(undefined);
+        router.navigate("/");
+      }} /> : null}
       <Snackbar visible={!!toast} onDismiss={() => setToast("")}>{toast}</Snackbar>
     </OrbitPage>
   );
@@ -102,7 +72,7 @@ function WorkList() {
 
 function WorkEntry({ work, onError }: { work: AssistantWork; onError: (message: string) => void }) {
   const p = usePalette();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const [pending, setPending] = useState<AssistantWorkCommand["op"]>();
   const [review, setReview] = useState<AssistantWorkCommand>();
   const lock = useRef(false);

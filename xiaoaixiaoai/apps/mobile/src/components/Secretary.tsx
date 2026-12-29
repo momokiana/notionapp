@@ -9,11 +9,12 @@ import { fonts } from "../theme/tokens";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { sendToAssistant } from "../lib/assistant";
 
-export function DeskTitle({ title, right }: { title: string; right?: ReactNode }) {
+export function DeskTitle({ title, right, back }: { title: string; right?: ReactNode; back?: boolean }) {
   const p = usePalette();
   return (
     <View>
     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, minHeight: 48 }}>
+      {back ? <DeskAction label="返回" icon="back" iconOnly onPress={() => router.canGoBack() ? router.back() : router.replace("/activity")} /> : null}
       <View style={{ flexGrow: 1 }}>
         <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 30, color: p.ink }}>
           {title}

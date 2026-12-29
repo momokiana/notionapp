@@ -234,8 +234,15 @@ function Caption({ line, recent }: { line: CallLine; recent: boolean }) {
   // Earlier transcripts already contained both sections. Keep the words
   // actually heard under their own label. Never expand an attachment here.
   const d = item?.dialogue;
-  const sections = item && replySections(item, d?.passage === undefined && d?.advice === undefined ? d?.version : undefined);
-  const origin = sections && !sections.unverified ? "核对结果" : item && replyOriginLabel(item);
+  const sections = item && d?.start !== undefined
+    ? replySections(item, d.passage === undefined && d.advice === undefined ? d.version : undefined)
+    : undefined;
+  // New captions contain exactly what was spoken. The separate records
+  // remain in the thread and are never presented as part of the call.
+  const origin = sections && !sections.unverified ? "核对结果"
+    : d?.excluded || d?.deliveryUnchecked || d?.start !== undefined ||
+      item?.replyOrigin === "unverified" || item?.replyOrigin === "records"
+      ? item && replyOriginLabel(item) : undefined;
   if (line.role === "user") {
     return (
       <Animated.View entering={FadeIn.duration(180)} style={{ alignSelf: "flex-end", maxWidth: "82%", opacity: recent ? 1 : 0.5, backgroundColor: p.surface3, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 8, borderWidth: 1, borderColor: p.divider }}>

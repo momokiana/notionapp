@@ -5,11 +5,11 @@ import type { Affair, AffairCommand, BriefSchedule } from "@xiaoaixiaoai/protoco
 import { Choices } from "../Secretary";
 import { usePalette } from "../../theme/theme";
 import { fonts } from "../../theme/tokens";
-import { changeTime, futureLocalTime, localTime, quickTimes, reportCondition, reportLabels } from "../../lib/agenda";
+import { changeTime, localTime, newEntry, quickTimes, reportCondition, reportLabels } from "../../lib/agenda";
 
 export type EditorTarget = "new" | "brief" | Affair;
 
-export function AppointmentEditor({ edit, now, busy, act, close, current, briefing, timeZone, error }: {
+export function AppointmentEditor({ edit, now, busy, act, close, current, briefing, timeZone, error, draft }: {
   edit: EditorTarget;
   now: number;
   busy: boolean;
@@ -19,12 +19,13 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
   briefing?: BriefSchedule;
   timeZone?: string;
   error: string;
+  draft: string;
 }) {
   const p = usePalette();
   const { height } = useWindowDimensions();
-  const [text, setText] = useState(typeof edit === "string" ? "" : edit.text);
+  const [text, setText] = useState(typeof edit === "string" ? draft : edit.text);
   const [time, setTime] = useState(() => edit === "brief" ? briefing?.time ?? "09:00" : edit === "new"
-    ? "" : localTime(edit.dueAt && edit.dueAt > now ? edit.dueAt : now + 3600000));
+    ? quickTimes(now)[0]!.key : localTime(edit.dueAt && edit.dueAt > now ? edit.dueAt : now + 3600000));
   const [validation, setError] = useState("");
   const quick = edit === "brief"
     ? ["08:00", "09:00", "12:30", "18:00", "21:00"].map((key) => ({ key, title: key }))
@@ -36,13 +37,8 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
       if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at)) return setError("用 09:00 这样的时间就好。");
       return act({ op: "briefing", time: at });
     }
-    if (edit === "new") {
-      const dueAt = futureLocalTime(time, Date.now());
-      if (time.trim() && !dueAt) return setError("请填一个明确的未来时间，例如 " + localTime(Date.now() + 3600000));
-      return act({ op: "create", text: text.trim(), kind: dueAt ? "reminder" : "todo", dueAt });
-    }
     try {
-      act(changeTime(edit, current, time, Date.now()));
+      act(edit === "new" ? newEntry(text, time, Date.now()) : changeTime(edit, current, time, Date.now()));
     } catch (e) {
       setError((e as Error).message);
     }
@@ -53,7 +49,7 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
           <KeyboardAvoidingView behavior="padding">
             <ScrollView style={{ maxHeight: height * 0.7 }} keyboardShouldPersistTaps="handled">
               <Dialog.Title style={{ fontFamily: fonts.cute, fontSize: 24 }}>
-                {edit === "brief" ? "每天的项目简报" : edit === "new" ? "想记下什么？" : "改个时间"}
+                {edit === "brief" ? "每天的项目简报" : edit === "new" ? "什么时候提醒你？" : "改个时间"}
               </Dialog.Title>
               <Dialog.Content style={{ gap: 10 }}>
                 {edit === "new" ? (
@@ -62,6 +58,8 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
                     label="内容"
                     value={text}
                     onChangeText={setText}
+                    disabled={busy}
+                    autoFocus={!draft}
                     maxLength={500}
                     multiline
                   />
@@ -81,6 +79,7 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
                   }
                   placeholder={edit === "brief" ? "09:00" : localTime(now + 3600000)}
                   value={time}
+                  disabled={busy}
                   onChangeText={setTime}
                   right={!!time && edit === "new" ? <TextInput.Icon icon="close" onPress={() => setTime("")} /> : null}
                 />
@@ -100,7 +99,7 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
                   </Text>
                 ) : null}
               </Dialog.Content>
-              <Dialog.Actions>
+              <Dialog.Actions style={{ flexWrap: "wrap", rowGap: 6 }}>
                 {edit === "brief" && briefing ? (
                   <Button disabled={busy} textColor={p.error} onPress={() => void act({ op: "briefing", time: null })}>
                     关闭简报
@@ -117,7 +116,7 @@ export function AppointmentEditor({ edit, now, busy, act, close, current, briefi
                   disabled={busy || (edit === "new" && !text.trim())}
                   onPress={save}
                 >
-                  {edit === "brief" && !briefing ? "开启" : "保存"}
+                  {edit === "brief" && !briefing ? "开启" : edit === "new" ? time.trim() ? "设提醒" : "记为待办" : "保存"}
                 </Button>
               </Dialog.Actions>
             </ScrollView>

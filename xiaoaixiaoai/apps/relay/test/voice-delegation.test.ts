@@ -104,9 +104,11 @@ for (const via of ["local", "delegate"] as const) {
     grant(f.a,f.agents[0]!);
     const reply = await speak(f, line);
     assert.equal(f.requests.length, plan.length);
-    assert.ok(reply.length > 90, reply);
+    assert.equal(reply, tip);
+    const records = f.a.state().items.at(-1)!.dialogue!.records!;
+    assert.ok(records.length + reply.length > 90);
     assert.ok(JSON.stringify(f.requests[1]!.messages).includes(event), "the advice request must see the actual reply");
-    assert.ok(reply.includes(tip) && reply.includes(event) && reply.includes("收衣服"), reply);
+    assert.ok(records.includes(event) && records.includes("收衣服") && !records.includes(tip), records);
     assert.equal(f.a.state().items.at(-1)?.sources?.[0]?.event, "as0");
     assert.equal(f.a.state().affairs?.filter((a) => a.text === "收衣服").length, 1);
     assert.doesNotMatch(JSON.stringify(f.requests), offScope);

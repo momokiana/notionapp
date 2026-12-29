@@ -14,6 +14,8 @@ import {
   conversationId,
   inboxEntry,
   inboxSearch,
+  inboxSections,
+  messageTime,
   linkedFollow,
   openedBrief,
   previewPool,
@@ -51,6 +53,34 @@ const reply = { id: "a", kind: "assistant_message", session: "one", turnId: "t",
 const page = (events) => ({ sessionKey: "one", events });
 const item = (message = reply, read, props = {}) =>
   inboxEntry({ ...agent, ...props }, undefined, link, undefined, page([message]), read, false);
+
+test("the session list groups each identity once, preserving decisions, unread replies and a running update", () => {
+  const decision = item(reply, reply.id, { status: "blocked" });
+  const busy = item({ ...reply, phase: "commentary", text: "已核对高度。" }, undefined,
+    { key: "pc/assembly", observation: { phase: "running" } });
+  const offline = { ...busy, a: { ...busy.a, key: "pc/offline" }, offline: true };
+  const recent = item(reply, undefined, { key: "pc/check" });
+  const gap = item(undefined, undefined, { key: "pc/gap", status: "working", observation: { phase: "unknown" } });
+  assert.match(busy.preview, /公开进度/);
+  assert.equal(busy.unread, false);
+  assert.equal(busy.anchor, undefined);
+  assert.equal(recent.unread, true);
+  assert.equal(decision.decision, true);
+  assert.deepEqual(inboxSections([recent, offline, busy, gap, decision]), [
+    { title: "要我决定", data: [decision] },
+    { title: "正在忙", data: [busy] },
+    { title: "最近消息", data: [recent, offline, gap] },
+  ]);
+  assert.deepEqual(inboxSections([]), []);
+});
+
+test("local message clocks keep yesterday and today's events distinct across midnight", () => {
+  const today = new Date(2026, 0, 1, 0, 1);
+  assert.equal(messageTime(today.getTime(), today), "00:01");
+  assert.equal(messageTime(new Date(2025, 11, 31, 23, 59).getTime(), today), "昨天 23:59");
+  assert.equal(messageTime(new Date(2025, 11, 30, 8, 0).getTime(), today), "2025/12/30 08:00");
+  assert.equal(messageTime(0, today), "");
+});
 
 test("identical titles cannot re-use another device, directory or session's project and read state", () => {
   assert.ok(sameProjectTarget(link, agent));

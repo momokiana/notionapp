@@ -1,6 +1,13 @@
 import { actionDelivery } from "./delivery-evidence.ts";
 import type { Affair, AssistantItem, AssistantState } from "@xiaoaixiaoai/protocol";
 
+// The measured list already excludes the composer, inset, tab bar and
+// banners. Once expanded it also excludes the portrait, so charge it once.
+export function hasPortraitRoom(listHeight: number, fontScale: number, portrait: number, expanded: boolean, keyboard: boolean) {
+  const readingSpace = 140 * Math.max(1, fontScale);
+  return !keyboard && listHeight >= readingSpace + (expanded ? 0 : portrait + 10);
+}
+
 type Activity = {
   online: boolean;
   ready: boolean;

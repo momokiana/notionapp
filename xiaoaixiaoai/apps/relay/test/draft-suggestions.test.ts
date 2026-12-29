@@ -98,8 +98,8 @@ test("a mixed control receipt can contribute a separately presented choice, neve
   await f.schedule(work.message, { work });
   f.enqueue(tool("pause_draft", { target: f.draft()!.id, op: "pause" }), response("两种思路。\n1. " + first + "\n2. " + second));
   const reply = await f.send("先暂停，顺便提两个改造方案。");
-  assert.match(reply.text, /发送已暂停/);
-  assert.ok(reply.dialogue?.start);
+  assert.match(reply.dialogue!.records!, /发送已暂停/);
+  assert.doesNotMatch(reply.text, /发送已暂停/);
   const edit = "用第二种改写刚才的草稿。";
   f.enqueue(plan({ revision: { target: f.draft()!.id, instruction: edit, reference: { id: reply.id, index: 2 } } }),
     commit(), draftResponse(outgoing), finish());

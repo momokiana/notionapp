@@ -1,6 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { presence, greeting } from "../src/lib/companion.ts";
+import { presence, greeting, hasPortraitRoom } from "../src/lib/companion.ts";
+
+test("reading wins over the portrait with the Android IME or a constrained chat viewport", () => {
+  // 320 x 640 dp, 125% type, 128 dp portrait. The full window may not resize.
+  const room = (list, near, keyboard) => hasPortraitRoom(list, 1.25, 128, near, keyboard);
+  assert.equal(room(348, false, false), true);
+  assert.equal(room(210, true, false), true);
+  assert.equal(room(210, true, true), false);
+  assert.equal(room(348, false, true), false);
+  assert.equal(room(36, true, false), false);
+  assert.equal(room(174, false, false), false);
+  assert.equal(room(175, true, false), true);
+  assert.equal(room(174, true, false), false);
+});
 
 const follow = { id: "f", actionId: "a", state: "waiting", text: "private" };
 const latest = { action: { id: "a", kind: "send", state: "done", delivery: { requestId: "request", status: "accepted", turnId: "t" } } };

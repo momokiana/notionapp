@@ -25,6 +25,8 @@ import type { SourceChoice } from "./personal-proposal.ts";
 import type { VoiceMood } from "./speech.ts";
 import type { Consultation, PublicationLinks } from "./conversation-timeline.ts";
 import type { NoticeHeading, NoticeReply, ReviewedNotice } from "./notice-evidence.ts";
+import type { SupervisionReview } from "./supervision-review.ts";
+import type { SupervisionHistoryScope } from "./permissions.ts";
 
 export interface AssistantHost {
   devices(): Device[];
@@ -110,6 +112,11 @@ export interface Asker {
 
 /** One run of the model: what it is for and what it really did. */
 export interface Turn {
+  /** Set by the verified handoff read, never by model prose. */
+  supervisionRef?: Pick<Supervision, "id" | "agent" | "session">;
+  supervisionHistory?: SupervisionHistoryScope;
+  recordSupervisionRead?: SupervisionReview["read"];
+  recordSupervisionReview?: SupervisionReview["assess"];
   reminder?: {
     authorize: (text: string, slot?: AppointmentSlot) => (id: string) => void;
     appointments: AppointmentScope;
@@ -163,8 +170,10 @@ export type RunModel = (
     };
     maxRounds?: number;
     supervision?: Supervision;
+    supervisionReview?: SupervisionReview;
   },
 ) => Promise<{
+  supervisionId?: string;
   text: string;
   steps: string[];
   tools: string[];

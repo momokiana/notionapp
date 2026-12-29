@@ -95,7 +95,8 @@ test("a tool result outranks a later guess, and a query renders the actual recor
   const f=fixture(t);
   f.enqueue(tool("set_reminder",{text:"浇花",in_minutes:30}),response(falseDelivery));
   const answer = await f.send("半小时后提醒我浇花");
-  assert.match(answer.text,/提醒已记录/);
+  assert.match(answer.dialogue!.records!,/提醒已记录/);
+  assert.equal(answer.text, falseDelivery);
   assert.ok(!assistantReplyParts(answer)!.records.includes(falseDelivery));
   assert.ok(assistantReplyParts(answer)!.passage.includes(falseDelivery));
   const target=f.assistant.state().affairs![0]!.id;

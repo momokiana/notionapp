@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,7 +12,8 @@ import { RuntimeError, RuntimeSessions } from "../src/runtime-sessions.ts";
 
 function setupCodexFixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "xa-codex-local-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // The mock server may still hold its working directory while stdin closes on Windows.
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
   const codexHome = join(dir, "codex-home");
   const cwd = join(dir, "repo-alpha");

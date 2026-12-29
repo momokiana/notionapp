@@ -147,9 +147,9 @@ for (const via of ["text", "voice"] as const) {
     const item = f.assistant.state().items.at(-1)!;
     assert.equal(item.text, spoken);
     assert.equal(item.dialogue?.quotationOf, source.id);
-    const receipt = item.text.slice(0, item.dialogue!.start! - 1);
+    const receipt = item.dialogue!.records!;
     assert.match(receipt, /17:00.*拿薄荷叶/);
-    assert.equal(item.text.slice(item.dialogue!.start), alone.text);
+    assert.equal(item.text, alone.text);
     assert.ok(alone.text.includes(second) && !receipt.includes(second));
     assert.equal(f.assistant.state().affairs?.length, 1);
     f.assistant.excludeReply(viewer.id, via === "voice" ? { ...source, id: item.id } : source);
@@ -196,9 +196,9 @@ test("a mood tag and whitespace inside an exact quote or a receipt cannot shift 
   f.enqueue(plan({ life: [{ op: "reminder", text: title, at: time(19) }] }), commit(),
     tool("recall_conversation", { id: source.id, index: 2 }));
   const answer = await f.send("今晚七点提醒我" + title + "。再说一遍第二个名字。");
-  const point = answer.dialogue!.start!;
-  assert.ok(answer.text.slice(0, point).includes(title));
-  assert.equal(answer.text.slice(point), "我当时说的是「" + option + "」。");
+  const receipt = answer.dialogue!.records!;
+  assert.ok(receipt.includes(title));
+  assert.equal(answer.text, "我当时说的是「" + option + "」。");
   f.assistant.excludeReply(viewer.id, { id: answer.id, version: answer.dialogue!.version });
-  assert.equal(f.assistant.playbackText(answer.id), answer.text.slice(0, point).trim());
+  assert.equal(f.assistant.playbackText(answer.id), receipt);
 });

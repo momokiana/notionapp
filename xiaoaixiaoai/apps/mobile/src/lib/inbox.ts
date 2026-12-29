@@ -165,7 +165,7 @@ export function inboxEntry(
     follow?.state === "decision" && (!original || !follow.observed || original.id === follow.observed);
   const known = !original && !question ? hint : undefined;
   const decision = !a.errored && (!!question || a.status === "blocked" || decisionFollow || !!known);
-  const unread = !!(assistant && !original.partial && original.id !== read);
+  const unread = !!(assistant && original.phase !== "commentary" && !original.partial && !original.truncated && original.id !== read);
   const mine = original?.kind === "user_message";
   const author = mine && valid ? originalAuthor(a, original, valid.events, history, follow ? [follow] : []) : undefined;
   const line =
@@ -177,17 +177,19 @@ export function inboxEntry(
     follow?.latest ||
     a.statusNote ||
     (!decision && a.preview);
-  const clipped = text && line === text && (original?.partial || original?.truncated);
+  const clipped = text && line === text && ((original?.partial && !(assistant && original.phase === "commentary")) || original?.truncated);
   const clean =
     mine && text === line
       ? text
       : line
         ? line
             .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+            .replace(/\x60([^\x60\n]+)\x60/g, "$1")
             .replace(/\s+/g, " ")
             .trim()
         : "";
-  const prefix = author && !question && text === line ? author + " · " : "";
+  const prefix = !question && text === line ?
+    assistant && original.phase === "commentary" ? "公开进度 · " : author ? author + " · " : "" : "";
   const label = a.errored
     ? "出错了"
     : decision
@@ -201,7 +203,7 @@ export function inboxEntry(
             : a.status === "working"
               ? "进行中"
               : "";
-  const at = original?.ts || follow?.latestAt || latest?.ts || a.statusSince || 0;
+  const at = original?.ts || follow?.latestAt || latest?.ts || a.observation?.at || a.updatedAt || a.statusSince || 0;
   const anchor = question
     ? undefined
     : known?.event
@@ -241,6 +243,30 @@ export function inboxEntry(
 export type InboxEntry = ReturnType<typeof inboxEntry>;
 export const sortInbox = (x: InboxEntry, y: InboxEntry) =>
   y.priority - x.priority || y.at - x.at || x.a.key.localeCompare(y.a.key);
+
+/** Classification is independent of read receipts. Offline snapshots
+ * have no live activity, and a question always keeps its own destination. */
+export function inboxSections(rows: readonly InboxEntry[]) {
+  const sections = ["要我决定", "正在忙", "最近消息"].map(title => ({ title, data: [] as InboxEntry[] }));
+  for (const row of rows) {
+    const { a } = row;
+    const busy = !row.offline && !a.errored && (a.observation ? a.observation.phase === "running" : a.status === "working");
+    sections[row.decision ? 0 : busy ? 1 : 2]!.data.push(row);
+  }
+  return sections.filter(s => s.data.length);
+}
+
+export function messageTime(at: number, today = new Date()) {
+  if (!at || !Number.isFinite(at)) return "";
+  const date = new Date(at);
+  const clock = String(date.getHours()).padStart(2, "0") + ":" + String(date.getMinutes()).padStart(2, "0");
+  if (date.toDateString() === today.toDateString()) return clock;
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return "昨天 " + clock;
+  const year = date.getFullYear() === today.getFullYear() ? "" : date.getFullYear() + "/";
+  return year + (date.getMonth() + 1) + "/" + date.getDate() + " " + clock;
+}
 
 export function inboxSearch(a: Agent, device: string | undefined, link: ProjectLink | undefined, query: string) {
   if (!query.trim()) return true;

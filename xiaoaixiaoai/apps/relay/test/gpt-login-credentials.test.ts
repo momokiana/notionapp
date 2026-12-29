@@ -42,8 +42,14 @@ test("locked modify merges only selected latest record, atomically saves 0600 an
     assert.deepEqual(saved.other, f.data.other);
     assert.deepEqual(saved.openai.opaque, { keep: true });
     assert.equal(saved.openai.access, "FIXTURE_ROTATED");
-    assert.equal((await stat(f.file)).mode & 0o777, 0o600);
-    if (process.platform !== "win32") assert.notEqual((await stat(f.file)).ino, before.ino);
+    const after = await stat(f.file);
+    // Windows exposes only the file's read-only attribute through mode.
+    // Compare to the original fixture created with the same 0600 request.
+    if (process.platform === "win32") assert.equal(after.mode & 0o777, before.mode & 0o777);
+    else {
+      assert.equal(after.mode & 0o777, 0o600);
+      assert.notEqual(after.ino, before.ino);
+    }
     const unchanged = await readFile(f.file, "utf8");
     await f.store.modify("openai", async () => undefined);
     assert.equal(await readFile(f.file, "utf8"), unchanged);

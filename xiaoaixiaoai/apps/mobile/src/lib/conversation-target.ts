@@ -5,6 +5,7 @@ export const automaticPages = 3;
 export function conversationTarget(input: {
   event?: string;
   initialReading?: string;
+  preferLatest?: boolean;
   rows: readonly { id: string }[];
   ready: boolean;
   hasQuestion: boolean;
@@ -14,7 +15,7 @@ export function conversationTarget(input: {
   canSeek: boolean;
 }) {
   const { event, initialReading, rows, ready, hasQuestion, before, seekPages, loadingEarlier, canSeek } = input;
-  const first = event || (hasQuestion ? undefined : initialReading);
+  const first = event || (hasQuestion || input.preferLatest ? undefined : initialReading);
   const found = ready && !!first && rows.some((row) => row.id === first);
   const missing = ready && !!first && !found;
   const seeking = missing && !!before && canSeek && seekPages < automaticPages;

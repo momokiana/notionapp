@@ -1,8 +1,7 @@
 import { memo, useCallback, useMemo, useState } from "react";
 import { Alert, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
-import Markdown from "react-native-markdown-display";
+import Markdown, { type RenderRules } from "react-native-markdown-display";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { assistantPassageName, assistantPlaybackText, type AssistantItem } from "@xiaoaixiaoai/protocol";
 import { BriefBody } from "../Secretary";
@@ -13,7 +12,8 @@ import { NoticeBubble } from "../notice";
 import { MessageMeta } from "./MessageMeta";
 import { QuoteSnippet } from "../quote-ui";
 import { ActionCard } from "./ActionCard";
-import { replyOriginLabel, replySections, replySelections } from "../../lib/chat-presentation";
+import { ReplyEvidence } from "./ReplyEvidence";
+import { replyLayout, replySelections } from "../../lib/chat-presentation";
 import { playAssistantItem, stopAssistantSpeech } from "../../lib/chat-voice";
 import { excludeReply } from "../../lib/assistant";
 import { splitQuotedPrefix, type ReplyQuote } from "../../lib/quote";
@@ -27,6 +27,7 @@ export const Bubble = memo(function Bubble({
   clarification,
   sharedLinks,
   onView,
+  onDetail,
   assistantName,
   voice,
   speakingId,
@@ -39,6 +40,7 @@ export const Bubble = memo(function Bubble({
   clarification?: string;
   sharedLinks: boolean;
   onView: (item: AssistantItem) => void;
+  onDetail?: (item: AssistantItem) => void;
   assistantName: string;
   voice: boolean;
   speakingId: string | null;
@@ -51,8 +53,13 @@ export const Bubble = memo(function Bubble({
   const scale = useSettings((s) => s.textScale);
   const deviceId = useSettings((s) => s.deviceId);
   const styles = useMemo(() => mdStyles(p, scale), [p, scale]);
-  const rules = useChatMarkdownRules();
-  const [stepsOpen, setStepsOpen] = useState(false);
+  const baseRules = useChatMarkdownRules();
+  // Model Markdown stays in the reading surface. It cannot load arbitrary
+  // remote images or open internal routes in place of verified source links.
+  const rules = useMemo<RenderRules>(() => ({
+    ...baseRules,
+    image: node => <Text key={node.key} style={{ color: p.muted }}>{node.content || node.attributes.alt || "图片"}</Text>,
+  }), [baseRules, p.muted]);
   const [passageOpen, setPassageOpen] = useState<string>();
   const speaking = speakingId === item.id;
   const toggleSpeak = useCallback(async (passageVersion?: string) => {
@@ -66,6 +73,18 @@ export const Bubble = memo(function Bubble({
     if (err) onError(err);
   }, [speaking, item, onError]);
 
+  if (item.action?.kind === "supervise" && item.action.state === "done" && item.action.result && onDetail) {
+    return (
+      <Pressable accessibilityRole="button" onPress={() => onDetail(item)}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: space.sm,
+          padding: space.md, borderRadius: radius.md, backgroundColor: pressed ? p.accentContainer : p.surface })}>
+        <CuteIcon name="working" size={18} color={p.accentText} />
+        <Text style={{ flex: 1, color: p.ink, fontSize: 14 * scale, lineHeight: 21 * scale }}>{item.action.result}</Text>
+        <Text style={{ color: p.accentText, fontSize: 13 * scale }}>查看进展</Text>
+        <CuteIcon name="chevronRight" size={15} color={p.accentText} />
+      </Pressable>
+    );
+  }
   if (item.action) return <ActionCard key={item.action.id} sharedLinks={sharedLinks} item={item} onError={onError} onView={onView} />;
 
   if (item.role === "notice" && item.notice) {
@@ -88,7 +107,7 @@ export const Bubble = memo(function Bubble({
     const bodyText = parsed.body || item.text;
     return (
       <View style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}>
-        <View style={{ backgroundColor: p.bubble, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 9 }}>
+        <View style={{ backgroundColor: p.bubble, borderRadius: 21, borderBottomRightRadius: 5, paddingHorizontal: 16, paddingVertical: 12 }}>
           {parsed.quote ? <QuoteSnippet author={parsed.quote.author} text={parsed.quote.text} /> : null}
           <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{bodyText}</Text>
         </View>
@@ -103,21 +122,19 @@ export const Bubble = memo(function Bubble({
   }
 
   const callCaption = item.id.startsWith("v-") && item.via === "voice";
-  const sections = replySections(item, passageOpen);
+  const layout = replyLayout(item, passageOpen);
+  const { body, recordBody, attachment } = layout;
   const sectionName = item.dialogue && assistantPassageName(item.dialogue);
   const version = item.dialogue?.version;
-  const expanded = !!sections?.passage;
-  const originLabel = sections && !sections.unverified ? "核对结果" : replyOriginLabel(item);
-  const records = item.replyOrigin === "records" && !item.dialogue;
-  const unverified = item.replyOrigin === "unverified";
-  const canCheck = records || unverified || !!sections || !!item.dialogue?.deliveryUnchecked;
+  const expanded = !!attachment?.passage;
   const excluded = item.dialogue?.excluded;
+  const wide = hasList(body) || body.includes("\n") || !!layout.disclosure || !!attachment || !!onDetail;
   const canSpeak = voice && !item.error && !!assistantPlaybackText(item);
   const selections = item.error || !item.text.trim() ? [] : replySelections(item, assistantName);
   function markIncorrect() {
     if (!item.dialogue) return;
     const ref = { id: item.id, version: item.dialogue.version };
-    const title = sections?.separate ? "将这段" + sectionName + "标错？" : "将这句对话标错？";
+    const title = attachment ? "将这段" + sectionName + "标错？" : "将这句对话标错？";
     Alert.alert(title, "会保留原文和回执，之后不再引用或朗读这句及其摘录。引用它的待确认稿将失效，已办理的事不变。", [
       { text: "取消", style: "cancel" },
       { text: "标错", onPress: () => {
@@ -125,109 +142,36 @@ export const Bubble = memo(function Bubble({
       } },
     ]);
   }
-  const steps = item.steps?.filter(Boolean) ?? [];
   return (
-    <View style={[{ alignSelf: "flex-start", gap: 5 }, !callCaption && (hasList(item.text) || steps.length > 0 || !!item.sources?.length) ? { width: "94%" } : { maxWidth: "94%" }]}>
-      <View
-        style={{
-          backgroundColor: item.error ? p.errorContainer : p.dark ? p.reply : "#E8EBFC",
-          borderWidth: 0,
-          borderRadius: radius.card,
-          borderTopLeftRadius: 5,
-          paddingHorizontal: space.md + 2,
-          paddingVertical: space.sm + 2,
-          gap: 6,
-          shadowColor: p.shadow,
-          shadowOpacity: 0,
-          shadowRadius: 6,
-          shadowOffset: { width: 0, height: 2 },
-          elevation: 0,
-        }}
-      >
-        {originLabel ? (
-          <Pressable accessibilityRole="button" hitSlop={6}
-            disabled={!canCheck}
-            accessibilityLabel={canCheck ? `${originLabel}，查看本机委托与回执` : originLabel}
-            onPress={() => router.push("/work")}
-            style={({ pressed }) => ({
-              flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, opacity: pressed ? 0.6 : 1,
-            })}>
-            <View style={{
-              borderRadius: radius.pill, paddingHorizontal: space.sm, paddingVertical: space.xxs,
-              backgroundColor: records ? p.skyContainer : unverified ? p.errorContainer : p.accentContainer,
-            }}>
-              <Text style={{ color: records ? p.skyText : unverified ? p.error : p.accentText, fontSize: 11.5 * scale, fontFamily: fonts.bodySemi }}>
-                {originLabel}
-              </Text>
-            </View>
-            {canCheck ? <>
-              <Text style={{ color: p.muted, fontSize: 11.5 * scale }}>本机委托与回执</Text>
-              <CuteIcon name="chevronRight" size={12} color={p.muted} />
-            </> : null}
-          </Pressable>
-        ) : null}
-        {steps.length > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: stepsOpen }}
-            onPress={() => setStepsOpen((v) => !v)}
-            style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5 }}
-          >
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 8,
-                paddingVertical: 2,
-                borderRadius: radius.pill,
-                backgroundColor: p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-              }}
-            >
-              <CuteIcon name="working" size={11} color={p.skyText} strokeWidth={2.4} />
-              <Text style={{ color: p.skyText, fontSize: 11.5, fontFamily: fonts.bodyBold }}>
-                {stepsOpen ? `操作记录 · ${steps.length} 步` : steps.length === 1 ? steps[0] : `${steps[0]} · 等 ${steps.length} 步`}
-              </Text>
-              {steps.length > 1 ? <MaterialCommunityIcons name={stepsOpen ? "chevron-up" : "chevron-down"} size={13} color={p.faint} /> : null}
-            </View>
-            {stepsOpen && steps.length > 1
-              ? steps.map((s, idx) => (
-                  <View
-                    key={`${s}-${idx}`}
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 2,
-                      borderRadius: radius.pill,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    }}
-                  >
-                    <Text style={{ color: p.muted, fontSize: 11, fontFamily: fonts.bodySemi }}>{s}</Text>
-                  </View>
-                ))
-              : null}
-          </Pressable>
-        ) : null}
-        {item.sources?.length && (!item.dialogue || sections) ? <BriefBody text={sections?.records ?? item.text} sources={item.sources} scale={scale}/> : callCaption || item.memoryOnly || records || sections ? (
-          <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale, paddingVertical: 2 }}>{sections?.records ?? item.text}</Text>
+    <View style={[{ alignSelf: "flex-start", gap: 3 }, wide ? { width: "100%" } : { maxWidth: "96%" }]}>
+      <View style={{
+        backgroundColor: item.error ? p.errorContainer : wide ? "transparent" : p.surface,
+        borderRadius: radius.card,
+        borderTopLeftRadius: radius.xs,
+        paddingHorizontal: wide ? 4 : space.lg,
+        paddingTop: wide ? 2 : space.md,
+        paddingBottom: layout.disclosure || onDetail ? space.xs : space.sm,
+        gap: 6,
+      }}>
+        {recordBody && item.sources?.length ? (
+          <BriefBody text={body} sources={item.sources} scale={scale} />
+        ) : recordBody || callCaption || item.error || item.memoryOnly || excluded || item.dialogue?.quotationOf ? (
+          <Text selectable style={{ color: excluded ? p.muted : p.ink, fontSize: 15.5 * scale, lineHeight: 24 * scale }}>{body}</Text>
         ) : (
-          <Markdown style={styles} rules={rules}>{fixCjkEmphasis(item.text || "…")}</Markdown>
+          <Markdown style={styles} rules={rules} onLinkPress={url => /^https?:\/\//i.test(url)}>{fixCjkEmphasis(body || "…")}</Markdown>
         )}
         {item.images?.length ? <ArtworkGallery images={item.images} onSaved={onSaved} onError={onError} /> : null}
+        <ReplyEvidence key={version ?? item.id} layout={layout} scale={scale} onDetail={onDetail && (() => onDetail(item))} />
       </View>
-      {sections ? (
+      {attachment ? (
         <View style={{ paddingLeft: space.md, paddingVertical: space.xs, gap: 4,
           borderLeftColor: p.accentContainer, borderLeftWidth: 3 }}>
-          {sections.separate ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.md }}>
               <Pressable accessibilityRole="button" accessibilityState={{ expanded }} hitSlop={6}
                 onPress={() => setPassageOpen(expanded ? undefined : version)}
                 style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingVertical: space.xs }}>
                 <Text style={{ fontSize: 13 * scale, color: excluded ? p.error : p.accentText, fontFamily: fonts.bodySemi }}>
-                  {expanded ? "收起" : "展开"}{excluded ? sectionName + " · 已标错" : sections.label}
+                  {expanded ? "收起" : "展开"}{excluded ? sectionName + " · 已标错" : attachment.label}
                 </Text>
                 <MaterialCommunityIcons name={expanded ? "chevron-up" : "chevron-down"} color={p.muted} size={16} />
               </Pressable>
@@ -239,16 +183,15 @@ export const Bubble = memo(function Bubble({
                 </Pressable>
               ) : null}
             </View>
-          ) : <Text style={{ fontSize: 11.5 * scale, color: excluded ? p.error : p.accentText }}>{sections.label}</Text>}
           {expanded ? <Text selectable style={{ fontSize: 15.5 * scale, lineHeight: 22 * scale, color: excluded ? p.muted : p.ink }}>
-            {sections.passage}
+            {attachment.passage}
           </Text> : null}
         </View>
       ) : null}
       <MessageMeta
         item={item}
         speaking={speaking}
-        speakLabel={sections?.separate ? (sections.unverified ? "朗读提示" : "朗读核对结果") : undefined}
+        speakLabel={excluded || attachment ? "朗读记录" : undefined}
         onToggleSpeak={canSpeak ? () => void toggleSpeak() : undefined}
         selections={selections.map(({ label, text, quote }) => ({
           label, onCopy: () => onCopy(text), onQuote: quote && (() => onQuote(quote)),

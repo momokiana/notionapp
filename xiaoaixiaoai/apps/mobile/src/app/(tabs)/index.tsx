@@ -15,11 +15,13 @@ import { ConnectionBanner } from "../../components/agents";
 import { TimeDividerChip } from "../../components/chat-ui";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentReplyDialog } from "../../components/AgentReplyDialog";
-import { useFocusEffect } from "expo-router";
+import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { activityLink, handoffFor } from "../../lib/activity";
+import { useWatches } from "../../lib/useActivity";
 import { chatPresentation, clarificationLabel, currentReplyQuote, replyOwnsLinks } from "../../lib/chat-presentation";
 import { acknowledgeChat, chatSubmission, editChatQuote, editChatText, emptyChatDraft } from "../../lib/chat-draft";
 import { formatChatGapLabel, shouldShowTimeDivider } from "../../lib/chat-time";
-import { loadAssistant, sendToAssistant, setAssistantWatching, useAssistant } from "../../lib/assistant";
+import { loadAssistant, sendToAssistant, useAssistant } from "../../lib/assistant";
 import { stopAssistantSpeech, useChatVoice } from "../../lib/chat-voice";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { formatQuotedMessage, type ReplyQuote } from "../../lib/quote";
@@ -38,6 +40,10 @@ export default function AssistantScreen() {
 }
 
 function AssistantThread() {
+  const { watches } = useWatches();
+  const { watch } = useLocalSearchParams<{ watch?: string }>();
+  const discussing = watch && watches.find(w => w.id === watch);
+  const clearWatch = () => router.setParams({ watch: undefined });
   const NAME = useAssistant((s) => s.name);
   const p = usePalette();
 
@@ -67,6 +73,7 @@ function AssistantThread() {
   const [pttMode, setPttMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [readingHeight, setReadingHeight] = useState(0);
   const [scrollY, setScrollY] = useState(0);
 
   const [clockNow, setClockNow] = useState(Date.now);
@@ -85,15 +92,13 @@ function AssistantThread() {
   useFocusEffect(
     useCallback(() => {
       setClockNow(Date.now());
-      setAssistantWatching(true);
-      return () => setAssistantWatching(false);
     }, []),
   );
 
   const data = useMemo<AssistantRow[]>(() => {
     const out: AssistantRow[] = [];
     let prevTs: number | undefined;
-    const ordered = chatPresentation(items);
+    const ordered = chatPresentation(items).filter(i => i.role !== "notice" || (i.notice?.service === "reply" && !i.supervisionId));
     for (const [i, item] of ordered.entries()) {
       if (shouldShowTimeDivider(prevTs, item.ts)) {
         out.push({ kind: "time", id: `td-${item.id}`, ts: item.ts });
@@ -124,10 +129,14 @@ function AssistantThread() {
         setToast("引用已变化或被标错。请重新选择或取消引用后再发送。");
         return;
       }
-      const payload = activeQuote ? formatQuotedMessage(activeQuote, t) : t;
+      if (watch && !discussing) return setToast("暂时不能核对这次托管，请先移除引用或等连接恢复。");
+      const context = discussing && { author: "托管约定", text: discussing.goal + (discussing.scope ? "（" + discussing.scope + "）" : "") };
+      const line = activeQuote ? formatQuotedMessage(activeQuote, t) : t;
+      const payload = context ? formatQuotedMessage(context, line) : line;
       setSending(true);
       try {
         await sendToAssistant(payload);
+        if (watch) router.setParams({ watch: undefined });
         setDraft((current) => acknowledgeChat(current, submitted));
         list.current?.scrollToOffset({ offset: 0, animated: true });
       } catch (e) {
@@ -136,7 +145,7 @@ function AssistantThread() {
         setSending(false);
       }
     },
-    [draft, sending],
+    [draft, sending, watch, discussing],
   );
 
   const copyText = useCallback((value: string) => {
@@ -159,12 +168,15 @@ function AssistantThread() {
   return (
     <OrbitPage>
       <ChatHeader
+        readingHeight={readingHeight}
         latest={data[0]?.kind === "item" ? data[0].item : undefined}
         speaking={!!speakingItemId}
         pttState={pttState}
         quiet={quietUntil > clockNow}
         inCall={inCall}
         onError={setToast}
+        watching={watches.filter(s => !s.legacyReceiptOnly && !s.endedAt && s.expiresAt > clockNow).length}
+        onCall={callCapable && !inCall && pttState === "idle" ? () => void call_() : undefined}
       />
       {error ? (
         <Card flat style={{ marginHorizontal: space.lg, padding: space.md, backgroundColor: p.errorContainer }}>
@@ -178,7 +190,7 @@ function AssistantThread() {
         {loaded && !data.length && !busy ? (
           <Welcome quiet={quietUntil > clockNow} now={clockNow} cue={link === "online" || isMockServer(server) ? welcome : undefined} />
         ) : (
-          <View style={{ flex: 1 }}>
+          <View style={{ flex: 1 }} onLayout={e => setReadingHeight(e.nativeEvent.layout.height)}>
             <FlatList
               ref={list}
               data={data}
@@ -197,6 +209,10 @@ function AssistantThread() {
                     clarification={item.item.clarification && clarificationLabel(item.item.clarification, clockNow)}
                     sharedLinks={item.sharedLinks}
                     onView={setExchange}
+                    onDetail={handoffFor(item.item, watches) ? target => {
+                      const watch = handoffFor(target, watches);
+                      if (watch) router.push(activityLink({ kind: "watch", id: watch.id }));
+                    } : undefined}
                     assistantName={NAME}
                     voice={chatVoiceCapable}
                     speakingId={speakingItemId}
@@ -221,7 +237,7 @@ function AssistantThread() {
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
-                  height: 36,
+                  minHeight: 46,
                   paddingHorizontal: space.md,
                   borderRadius: radius.pill,
                   backgroundColor: pressed ? p.surface3 : p.surface,
@@ -242,15 +258,20 @@ function AssistantThread() {
         )}
 
         {inCall && !callOpen ? <CallBar name={NAME} onExpand={() => setCallOpen(true)} /> : null}
+        {watch ? <View style={{ marginHorizontal: 16, paddingLeft: 12, gap: 8, flexDirection: "row", alignItems: "center",
+          borderLeftWidth: 3, borderColor: p.primary }}>
+          <Text numberOfLines={2} style={{ flex: 1, color: p.ink }}>{discussing ? "聊聊这件事 · " + discussing.goal : "交接记录暂时无法核对"}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel="移除托管引用" style={{ padding: 12 }} onPress={clearWatch}>
+            <MaterialCommunityIcons name="close" size={20} color={p.muted} />
+          </Pressable>
+        </View> : null}
         <Composer
           text={draft.text}
           onText={(text) => setDraft((current) => editChatText(current, text))}
           quote={draft.quote}
           onClearQuote={() => setDraft((current) => editChatQuote(current, null))}
           onSend={() => void send()}
-          onCall={() => void call_()}
           sending={sending}
-          voice={callCapable}
           chatVoice={chatVoiceCapable}
           inCall={inCall}
           pttMode={pttMode}

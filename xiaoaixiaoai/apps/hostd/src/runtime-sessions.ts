@@ -180,7 +180,8 @@ export class RuntimeSessions {
             ? rankState.running
             : rankState[e.session.state];
         collected.sort((a, b) => effRank(a) - effRank(b) || (b.session.updatedAt ?? 0) - (a.session.updatedAt ?? 0));
-        return collected.filter((entry, i) => i < 80 || adapter.originalWindow?.(entry.projectId, entry.session.id));
+        return adapter instanceof CodexDesktopRuntime ? collected :
+          collected.filter((entry, i) => i < 80 || adapter.originalWindow?.(entry.projectId, entry.session.id));
       }),
     );
     return perRuntime.flat();
@@ -359,6 +360,10 @@ export class RuntimeSessions {
   }
 
   async detail(input: unknown): Promise<RuntimeSessionDetail> {
+    return (await this.conversation(input)).detail;
+  }
+
+  async conversation(input: unknown, before?: string) {
     const p = exact(input, ["runtime", "projectId", "sessionId", "limit"]);
     const runtime = runtimeOf(p.runtime);
     if (
@@ -378,13 +383,16 @@ export class RuntimeSessions {
     if (typeof adapter.detail !== "function") {
       throw new RuntimeError("unsupported", "当前运行时暂不支持读取会话详情。");
     }
-    const raw = await adapter.detail(p.projectId, p.sessionId, p.limit);
+    const { detail: raw, positions, nextBefore } = adapter instanceof CodexDesktopRuntime
+      ? await adapter.conversation(p.projectId, p.sessionId, p.limit, before)
+      : { detail: await adapter.detail(p.projectId, p.sessionId, p.limit), positions: undefined, nextBefore: null };
     if (raw.project.id !== p.projectId || raw.session.id !== p.sessionId) throw OFFLINE();
-    return sanitizeDetail(
+    const detail = sanitizeDetail(
       runtime,
       raw as unknown as Record<string, unknown>,
       sessionPolicy(adapter),
     );
+    return { detail, positions, nextBefore };
   }
 
   async children(input: {

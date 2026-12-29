@@ -93,7 +93,8 @@ test("only the selected span survives mixed voice receipts, including when it is
     turnId: "mixed", call: { deviceId: viewer.id }, signal: AbortSignal.timeout(5000),
   });
   const mixed = f.assistant.state().items.at(-1)!;
-  assert.ok(spoken.includes(title) && spoken.includes(selection.text));
+  assert.equal(spoken, selection.text);
+  assert.ok(mixed.dialogue?.records?.includes(title));
   assert.equal(mixed.dialogue?.quotationOf, origin.id);
   f.enqueue(tool("search_conversation", { limit: 1 }), tool("recall_conversation", { id: mixed.id, quote: chosen }));
   const answer = await f.send("刚刚那句话里提到哪里？");
@@ -115,7 +116,8 @@ test("the project reply and outgoing text in a mixed receipt never become search
   f.enqueue(plan({ work: { ref: f.agent.key, instruction, apart: ["再重复那个名字。"] } }), commit(), draftResponse(message),
     tool("recall_conversation", { id: selection.id, index: 1 }));
   const mixed = await f.send(instruction + "再重复那个名字。");
-  assert.ok(mixed.text.includes(selection.text) && mixed.text.includes("确认后才发"), mixed.text);
+  assert.equal(mixed.text, selection.text);
+  assert.ok(mixed.dialogue?.records?.includes("确认后才发"));
   assert.equal(assistantReplyParts(mixed)?.passage, selection.text);
   assert.equal(f.assistant.playbackText(mixed.id), mixed.text);
   assert.equal(f.assistant.playbackText(mixed.id, selection.text, mixed.dialogue!.version), undefined);
@@ -325,7 +327,8 @@ test("a corrected recommendation can match its own passage, never the project re
   assert.equal(event.kind, "assistant_message");
   f.enqueue(tool("review_projects", { ref: f.agent.key }), tool("recommend", { source: 1, advice, excerpt: event.text }), showSuggestion);
   const mixed = await f.send(review);
-  assert.ok(mixed.text.includes(event.text) && mixed.text.includes(advice));
+  assert.equal(mixed.text, advice);
+  assert.ok(mixed.dialogue?.records?.includes(event.text));
   f.assistant.excludeReply(viewer.id, { id: mixed.id, version: mixed.dialogue!.version });
   assert.ok(f.assistant.playbackText(mixed.id)?.includes(event.text));
   assert.ok(!f.assistant.playbackText(mixed.id)?.includes(advice));

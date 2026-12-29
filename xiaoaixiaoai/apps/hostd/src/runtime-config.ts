@@ -99,11 +99,19 @@ export function runtimeConfig(path: string | undefined): ConstructorParameters<t
       adapters.codex = new CodexRuntime({ url: c.url, token, threads });
     }
     if (cfg.codexDesktop !== undefined) {
-      const d = exact(cfg.codexDesktop, ["codexHome", "threads"]);
-      if (process.platform !== "win32" || typeof d.codexHome !== "string" || !Array.isArray(d.threads)) throw INVALID();
+      const d = exact(cfg.codexDesktop, ["codexHome", "threads", "discovery"]);
+      const threads = d.threads === undefined ? [] : d.threads;
+      const discovery = d.discovery === undefined ? undefined : exact(d.discovery, ["ownerHash", "access"]);
+      if (process.platform !== "win32" || typeof d.codexHome !== "string" || !Array.isArray(threads)) throw INVALID();
+      let policy;
+      if (discovery) {
+        const { ownerHash, access } = discovery;
+        if (typeof ownerHash !== "string" || (access !== "status" && access !== "read" && access !== "control")) throw INVALID();
+        policy = { ownerHash, access } as const;
+      }
       adapters.codex = new CodexDesktopRuntime(
         d.codexHome,
-        d.threads.map((item) => {
+        threads.map((item) => {
           const t = exact(item, ["id", "cwd", "name", "canSend"]);
           if (
             !isRuntimeId(t.id) ||
@@ -114,6 +122,8 @@ export function runtimeConfig(path: string | undefined): ConstructorParameters<t
             throw INVALID();
           return { id: t.id, cwd: t.cwd, name: t.name, canSend: t.canSend === true };
         }),
+        undefined,
+        policy,
       );
     }
     if (cfg.codexLocal !== undefined) {

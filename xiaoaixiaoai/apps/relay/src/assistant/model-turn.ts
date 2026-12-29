@@ -36,6 +36,7 @@ export class ModelTurn {
     const actions: Turn["actions"] = [];
     const sources: BriefSource[] = [];
     const materials = new ToolMaterials(sources);
+    const handoffs = new Set<string>();
     const reads = new Set<string>();
     const result = (text: string, replyOrigin?: AssistantItem["replyOrigin"]) => ({
       text, steps, tools: used, sources, replyOrigin, actions,
@@ -54,12 +55,15 @@ export class ModelTurn {
       const turn: Turn = {
         question: opts.question, userText: opts.userText, signal, occasion: opts.occasion,
         actions, supervision: opts.supervision, versions: access.versions,
+        supervisionHistory: access.history,
+        recordSupervisionRead: opts.supervisionReview?.read,
+        recordSupervisionReview: opts.supervisionReview?.assess,
         recipients: access.recipients, projectScope: access.scope, sources,
         consulted: opts.question ? new Map() : undefined,
         noticeReplies: proactive ? replies : undefined,
       };
       owner = opts.question && this.ports.open(opts.userText!, opts.question, opts.owner!,
-        opts.presentation, signal, access.versions, access.check);
+        opts.presentation, signal, access.versions, access.check, access.history);
       const prof = profile();
       const system = systemPrompt(prof.name, opts.occasion, [owner?.context, access.directory].filter(Boolean).join("\n"), {
         confirm: !access.catalog.has("send_message"), persona: prof.personaText.trim(), userCall: prof.userCall.trim(), replyMode: replyMode(),
@@ -67,6 +71,9 @@ export class ModelTurn {
       const history = [...messages];
       const notice = async (text: string) => {
         const data: unknown = JSON.parse(text);
+        if (data && typeof data === "object" && "review" in data && "verdict" in data &&
+            typeof data.verdict === "string" && (data.verdict === "skip" || Object.hasOwn(VERDICT_META, data.verdict)))
+          turn.recordSupervisionReview?.(data.review);
         if (!proactive || !data || typeof data !== "object" || !("verdict" in data) ||
             typeof data.verdict !== "string" || !Object.hasOwn(VERDICT_META, data.verdict))
           return result('{"verdict":"skip"}');
@@ -89,11 +96,14 @@ export class ModelTurn {
       const finish = (kind: Ending, speech?: Speech, input?: Record<string, unknown>) => {
         access.check();
         if (!owner || !opts.owner) throw new Error(CHANGED);
+        const handoff = handoffs.size === 1 ? turn.supervisionRef : undefined;
+        const consulted = turn.consulted?.size ? [...turn.consulted.values()] : undefined;
         const answer = publish({
           owner, deviceId: opts.owner, sources, materials, reads, immediate,
+          handoff: consulted?.some(row => row.agent !== handoff?.agent || row.session !== handoff?.session)
+            ? undefined : handoff,
           presentation: opts.presentation,
         }, kind, speech, input);
-        const consulted = turn.consulted?.size ? [...turn.consulted.values()] : undefined;
         return { ...result(answer.text, answer.replyOrigin), ...answer, consulted };
       };
 
@@ -135,10 +145,12 @@ export class ModelTurn {
           const policy = access.catalog.get(name);
           const known = !!policy;
           const mutation = policy?.effect === "write";
+          let admitted: Record<string, unknown> | undefined;
           const sourceCount = sources.length;
           used.push(known ? name : "unavailable");
           try {
             const input = access.authorize(name, call.input);
+            admitted = input;
             if (exclusive) throw new Error("请将计划、提交、即时操作或结束交流单独调用。");
             if (!policy) throw new Error("没有此项授权。");
             if (policy.service === "owner") {
@@ -154,6 +166,8 @@ export class ModelTurn {
                 turn.reminder = owner.reminder(input.continuation, ref);
               }
               const value = await this.ports.services[policy.service](name, input, turn);
+              if (policy.service === "supervision" && turn.supervisionRef)
+                handoffs.add(turn.supervisionRef.id);
               out = value.out + (owner && value.material ? materials.add(value.material) : "");
               if (value.step) steps.push(value.step);
               if (mutation) {
@@ -163,16 +177,18 @@ export class ModelTurn {
               }
             }
             access.check();
+            if (policy.effect === "read") owner?.readSucceeded(name, input);
             const label = policy.label;
             if (label) reads.add(label);
           } catch (error) {
+            if (name === "read_agent") opts.supervisionReview?.fail("未能读到获准的原会话");
             if (name === "finish_turn") sources.length = sourceCount;
             if (name === "set_reminder") owner?.timerFailed(error);
             access.check();
             failed = true;
             out = error instanceof Error ? error.message : "操作未完成。";
             const choice = error instanceof ChoiceRequired;
-            if (policy?.effect !== "discover") owner?.reject(name, out, known && mutation && !choice);
+            if (policy?.effect !== "discover") owner?.reject(name, out, choice ? undefined : policy?.effect, admitted);
             if (choice) {
               out = JSON.stringify(error.feedback);
               keepProposal = error.keepProposal;

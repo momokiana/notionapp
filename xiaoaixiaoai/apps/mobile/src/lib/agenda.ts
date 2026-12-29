@@ -1,4 +1,4 @@
-import type { Affair, AffairCommand, AssistantAction } from "@xiaoaixiaoai/protocol";
+import type { Affair, AffairCommand, AssistantAction, Reminder } from "@xiaoaixiaoai/protocol";
 
 export const openAffair = (f: Affair) => f.state !== "done" && f.state !== "cancelled";
 
@@ -28,7 +28,7 @@ export function affairGroup(a: Affair, now: number) {
   return a.kind === "follow" ? "跟进中" : "待办";
 }
 
-export const agendaOrder = ["等你决定", "已到期", "今天", "跟进中", "待办", "之后", "已暂停", "已结束"];
+export const agendaOrder = ["等你决定", "已到期", "今天", "待办", "之后", "跟进中", "已暂停", "已结束"];
 export function agenda(entries: Affair[], now: number) {
   return agendaOrder
     .map((title) => {
@@ -48,6 +48,45 @@ export function agenda(entries: Affair[], now: number) {
 export function shortTime(ts: number, now: number) {
   const day = localTime(ts);
   return day.slice(day.slice(0, 10) === localTime(now).slice(0, 10) ? 11 : 5);
+}
+
+// Use phone-local calendar boundaries, including the nights when the clock changes.
+export function daybook(affairs: Affair[], reminders: Reminder[], now: number, selected = "") {
+  const day = new Date(now);
+  const date = `${day.getMonth() + 1}月${day.getDate()}日　星期${"日一二三四五六"[day.getDay()]}`;
+  const records = new Map(affairs.map(a => [a.id, a]));
+  for (const r of reminders)
+    if (!r.agent && r.dueAt && !records.has(r.id))
+      records.set(r.id, { ...r, kind: "reminder", state: "waiting" });
+  const focus = records.get(selected);
+  const groups = agenda([...records.values()].filter(a => a !== focus), now);
+  const sections: { title: string; items: Affair[]; folded?: boolean; timed?: boolean }[] = [];
+  if (focus) sections.push({ title: "刚才的约定", items: [focus] });
+  for (const g of groups) {
+    if (g.title === "今天") {
+      for (const a of g.items) {
+        const hour = new Date(a.dueAt!).getHours();
+        const title = hour < 6 ? "凌晨" : hour < 12 ? "上午" : hour < 18 ? "下午" : "晚上";
+        const last = sections.at(-1);
+        if (last?.title === title) last.items.push(a);
+        else sections.push({ title, items: [a], timed: true });
+      }
+    } else sections.push({ ...g, folded: ["之后", "跟进中", "已暂停", "已结束"].includes(g.title) });
+  }
+  const first = sections[0];
+  const next = first?.timed && first.items[0]?.dueAt;
+  const minutes = next ? Math.ceil((next - now) / 60000) : 0;
+  const hint = !first || first.folded || first.title === "待办" ? "今天没有定时安排，慢慢来吧。"
+    : next && minutes > 0 ? (minutes < 60 ? `下一件事在 ${minutes} 分钟后` : `下一件事在 ${shortTime(next, now)}`) : "";
+  return { date, records, sections, hint, focus };
+}
+
+export function newEntry(text: string, time: string, now: number): AffairCommand {
+  const content = text.trim();
+  if (!content) throw new Error("先写下想记的事吧。");
+  const dueAt = futureLocalTime(time, now);
+  if (time.trim() && !dueAt) throw new Error("请填一个明确的未来时间，例如 " + localTime(now + 3600000));
+  return dueAt ? { op: "create", text: content, kind: "reminder", dueAt } : { op: "create", text: content, kind: "todo" };
 }
 
 type Agreement = Pick<AssistantAction, "onlyIfNoReply" | "onlyIfPending" | "onCompletion">;

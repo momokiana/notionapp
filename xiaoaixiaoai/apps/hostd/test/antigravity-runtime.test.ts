@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -387,7 +388,8 @@ rl.on("line", (line) => {
 
 test("AntigravityRuntime supports knownFolders, create (session/new), and interrupt (session/cancel)", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "xa-ag-create-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  // The mock server may still hold its working directory while stdin closes on Windows.
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
   const brainDir = join(root, "antigravity-store", "brain");
   const workDir = join(root, "repo-new");

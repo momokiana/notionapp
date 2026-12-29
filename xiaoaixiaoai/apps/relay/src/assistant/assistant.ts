@@ -57,6 +57,7 @@ import { Agenda } from "./agenda.ts";
 import { FollowMonitor } from "./follow-monitor.ts";
 import { ReceiptTracker } from "./receipt-tracker.ts";
 import { Supervisions } from "./supervisions.ts";
+import { companionVoice } from "./prompts.ts";
 import { WakeBudget } from "./wake-budget.ts";
 import { RecipientRouting } from "./recipient-routing.ts";
 import { PersonalRequests } from "./personal-requests.ts";
@@ -140,6 +141,7 @@ export class Assistant {
     });
     this.memory = new MemoryService(this.store, () => this.now());
     this.notices = new NoticePublisher({
+      allowsHandover: n => this.supervision.allowsHandover(n),
       permissions: this.permissions,
       now: () => this.now(),
       closed: () => this.closed,
@@ -301,6 +303,12 @@ export class Assistant {
     });
     this.supervision = new Supervisions({
       wake,
+      handover: {
+        llm: () => this.llm, budget: this.budget,
+        voice: () => companionVoice(this.name, { persona: this.persona, userCall: this.userCall }),
+        busy: () => this.busy || this.speech.speaking || this.notices.calls > 0,
+      },
+      permissions: this.permissions,
       now: () => this.now(),
       closed: () => this.closed,
       agentByKey: this.agentByKey.bind(this),
@@ -419,6 +427,7 @@ export class Assistant {
     });
     this.supervisionTools = new SupervisionTools({
       permissions: this.permissions,
+      visible: (...args) => this.supervision.visible(...args),
       now: () => this.now(),
       propose: (...a) => this.cards.propose(...a),
       stopSupervision: (...a) => this.supervision.stopSupervision(...a),
@@ -470,10 +479,11 @@ export class Assistant {
       event: this.event.bind(this),
       emit: this.emit.bind(this),
       affairs: () => this.agenda.entries,
-      addSupervision: (s) => this.supervision.addSupervision(s),
+      addSupervision: (...args) => this.supervision.addSupervision(...args),
       receipts: this.receipts,
     });
     this.facts = new ExecutionFacts({
+      handoffs: (...args) => this.supervision.visible(...args),
       permissions: this.permissions, drafts: this.draftControls, cards: this.cards,
       items: () => this.items, affairs: () => this.agenda.entries, reminders: () => this.reminders,
       view: this.desk.view, now: () => this.now(), ask: this.ask.bind(this),
@@ -542,7 +552,7 @@ export class Assistant {
 
   state(owner?: string): AssistantState {
     this.pending.expire();
-    const recent = this.items.slice(-120);
+    const recent = this.items.slice(-120).filter(i => !i.notice?.handover || this.supervision.allowsHandover(i.notice, i));
     const items = recent.map(item => this.cards.forViewer(item));
     const visibleSends = owner && this.permissions.owner(owner)
       ? this.facts.visibleSends(owner, items, this.permissions.snapshot("read")) : undefined;
@@ -568,6 +578,7 @@ export class Assistant {
       model: this.opts.model,
       reminders: [...this.reminders].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)),
       supervisions: this.supervision.snapshot(),
+      supervisionHistory: this.supervision.history(),
       settings: this.settings(),
     };
   }
@@ -846,6 +857,7 @@ export class Assistant {
         ...presentation,
         ...(run.replyOrigin ? { replyOrigin: run.replyOrigin } : {}),
         ...(run.dialogue ? { dialogue: run.dialogue } : {}),
+        ...(run.supervisionId ? { supervisionId: run.supervisionId } : {}),
         ...(last.memoryOnly
           ? { memoryOnly: true }
           : {}),

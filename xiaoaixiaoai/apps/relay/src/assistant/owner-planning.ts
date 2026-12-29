@@ -13,9 +13,19 @@ import type { WorkSession } from "./work-context.ts";
 import type { ConversationContext } from "./conversation-context.ts";
 import { AnswerSources } from "./answer-sources.ts";
 import type { ExecutionFacts } from "./execution-facts.ts";
+import type { Rule } from "./capability-catalog.ts";
 
 type Prepared = ReturnType<PersonalRequests["prepare"]>;
 const unverifiedHistory = "先前的安排我还没核实。";
+// A successful lookup in a sibling window cannot repair this one's failure.
+function readKey(name: string, input: Record<string, unknown>) {
+  // AnswerSources reconciles execution questions against the records
+  // actually selected for publication. A corrected search can resolve the
+  // same question under a new version id. Do not track a second stale id.
+  if (name === "read_execution") return name;
+  const ref = input.agent ?? input.id ?? input.target;
+  return typeof ref === "string" ? JSON.stringify([name, ref]) : name;
+}
 type Input = {
   now: () => number;
   context: string;
@@ -49,7 +59,8 @@ export class OwnerPlanning {
   private readonly review: ProjectConsultation;
   private prepared?: Prepared;
   private readonly attempts: Prepared["plan"][] = [];
-  private rejected?: string;
+  private rejected?: { name: string; reason: string };
+  private readonly failedReads = new Map<string, string>();
   private readonly failedWrites = new Map<string, string>();
   readonly answers: AnswerSources;
   private readonly committed = new Set<string>();
@@ -97,7 +108,7 @@ export class OwnerPlanning {
     // further status about an existing confirmation after it.
     return !this.input.draftTargets.touched && last?.card === card && !!last.current?.();
   }
-  get failed() { return !!this.rejected || !!this.failedWrites.size; }
+  get failed() { return !!this.rejected || !!this.failedReads.size || !!this.failedWrites.size; }
   current() {
     try { this.input.check(); return true; } catch { return false; }
   }
@@ -142,20 +153,23 @@ export class OwnerPlanning {
     };
   }
 
-  reject(name: string, reason: string, mutation = false) {
+  reject(name: string, reason: string, effect?: Rule["effect"], admitted?: Record<string, unknown>) {
     this.prepared = undefined;
     // An unsolicited commit has no proposal to consume. A rejected plan
     // is still the reason that nothing was done.
     if (name === "commit_plan" && this.rejected) return;
-    // A failed lookup carries retry instructions for Astra. It says
-    // nothing about whether an appointment existed or a reminder rang.
-    if (name === "read_appointment_history") {
-      this.rejected ??= unverifiedHistory;
-      return;
-    }
-    if (mutation) this.failedWrites.set(name, reason);
+    // A selection rejected before admission can be repaired through a
+    // different authorized path. Keep admitted read failures per target.
+    if (effect === "read" && admitted)
+      this.failedReads.set(readKey(name, admitted), name === "read_appointment_history" ? unverifiedHistory : reason);
+    else if (effect === "write") this.failedWrites.set(name, reason);
     else this.rejected = ["recommend","recall_conversation","finish_turn"].includes(name)
-      ? undefined : reason;
+      ? undefined : { name, reason };
+  }
+
+  readSucceeded(name: string, input: Record<string, unknown>) {
+    if (this.rejected?.name === name) this.rejected = undefined;
+    this.failedReads.delete(readKey(name, input));
   }
 
   written(name: string, note: string) {
@@ -350,8 +364,8 @@ export class OwnerPlanning {
         this.answers.search(input.query, page.candidates);
         const history = () => this.input.facts.lifeHistory(input, this.input.raw, this.session.savedLife, "execution");
         const previous = history();
-        this.answers.coverage.observe("execution", input, !!(page.candidates.length || previous?.rows.length),
-          () => !search().candidates.length && !history()?.rows.length);
+        this.answers.coverage.observe("execution", input, !!(page.candidates.length || page.handoffs?.length || previous?.rows.length),
+          () => !search().candidates.length && !search().handoffs?.length && !history()?.rows.length);
         result = JSON.stringify(page) + materials.add(previous);
         break;
       }
@@ -385,8 +399,9 @@ export class OwnerPlanning {
     const project = this.review.finish(sources, quote, selected === undefined && background ? [] : selected, suggestion);
     const lines = [project.records, ...dialogue];
     if (this.prepared) lines.push("暂存的安排没有执行。");
-    if (this.rejected && (this.rejected !== unverifiedHistory || !Array.isArray(unverified) || !unverified.length))
-      lines.push(this.rejected);
+    if (this.rejected) lines.push(this.rejected.reason);
+    for (const failure of new Set(this.failedReads.values()))
+      if (failure !== unverifiedHistory || !Array.isArray(unverified) || !unverified.length) lines.push(failure);
     lines.push(...this.failedWrites.values());
     // A project quotation and a delivery readback may point at the same
     // event. Preserve the verified delivery label on the one jump target.

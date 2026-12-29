@@ -19,7 +19,7 @@ export function WorkStrip({ onError, onMinimize }: { onError?: (message: string)
   const label = workOverview(works, items).label;
   const lock = useRef(false);
   const [stopping, setStopping] = useState(false);
-  if (!question && !label && !onMinimize) return null;
+  if (!question && !onMinimize) return null;
 
   async function stop(id: string) {
     if (lock.current) return;
@@ -38,11 +38,11 @@ export function WorkStrip({ onError, onMinimize }: { onError?: (message: string)
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.lg }}>
       <Pressable accessibilityRole="button" accessibilityLabel={`查看本机委托与回执 ${label}`}
-        onPress={() => { onMinimize?.(); router.push("/work"); }}
+        onPress={() => { onMinimize?.(); router.navigate("/activity"); }}
         style={({ pressed }) => ({ flex: 1, flexDirection: "row", alignItems: "center", minHeight: 44, gap: 5, opacity: pressed ? 0.65 : 1 })}>
         <CuteIcon name="review" size={16} color={p.accentText} />
         <Text numberOfLines={2} style={{ flexShrink: 1, color: p.accentText, fontSize: 13, fontFamily: fonts.bodySemi }}>
-          {label ? "本机 · " + label : "查看委托与回执"}
+          {label ? "本机 · " + label : "查看动态"}
         </Text>
         <CuteIcon name="chevronRight" size={15} color={p.accentText} />
       </Pressable>

@@ -28,6 +28,7 @@ export function useOriginalReader({
   const lastPublished = useRef<string | undefined>(undefined);
   const viewport = useRef({ offset: 0, height: 0, content: 0 });
   const [seekPages, setSeekPages] = useState(0);
+  const [atLatest, setAtLatest] = useState(false);
   const [visible, setVisible] = useState<string>();
   const positions = useRef(new Map<string, { y: number; height: number }>());
   // Android can deliver a second alert into a mounted route. Keep its
@@ -36,6 +37,7 @@ export function useOriginalReader({
   if (seekingEvent !== event) {
     setSeekingEvent(event);
     setSeekPages(0);
+    setAtLatest(false);
     setVisible(undefined);
   }
   useLayoutEffect(() => {
@@ -63,7 +65,10 @@ export function useOriginalReader({
   const before = earlier ? earlier.before : page?.nextBefore;
   const rows = events.filter((e) => e.kind === "assistant_message" || (e.kind === "user_message" && !e.synthetic));
   const { first, seeking, focus, question, hint } = conversationTarget({
-    event,
+    event: atLatest ? undefined : event,
+    // A bare link from a handoff asks for today's state. The inbox sends
+    // an explicit empty event when it wants to resume the last read page.
+    preferLatest: atLatest || event === undefined,
     initialReading,
     rows,
     ready: !!page,
@@ -134,6 +139,12 @@ export function useOriginalReader({
     } else scroll.current?.scrollToEnd({ animated: false });
     setLatestOffscreen(false);
   }, [hasQuestion, questionY]);
+  const goLatest = () => {
+    setAtLatest(true);
+    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+    positioned.current = true;
+    jump();
+  };
   // The question may already have been measured before history finishes
   // loading. Recheck both signals without inventing a visible message id.
   useLayoutEffect(() => {
@@ -171,14 +182,14 @@ export function useOriginalReader({
     // Android can deliver content size before measuring the last bubble.
     trackViewport({});
   }
-  function locate(id?: string) {
-    if (hasQuestion) return jump();
+  function locate(id?: string, exact = false) {
+    if (hasQuestion && !exact) return goLatest();
     const rect = id && positions.current.get(id);
     if (!rect) return onError("还没找到这条原话，请向前翻看。");
     scroll.current?.scrollTo({ y: Math.max(rect.y - 12, 0), animated: false });
   }
   return {
     page, events, rows, head, reply, before, hasQuestion, hint, loadingEarlier,
-    query: q, scroll, jump, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
+    query: q, scroll, jump: goLatest, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
   };
 }

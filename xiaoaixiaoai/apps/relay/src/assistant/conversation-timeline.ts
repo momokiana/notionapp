@@ -21,6 +21,8 @@ export type TimelineRow = {
   consulted?: Omit<Consultation, "session">[];
   target?: string; state?: string;
   cards?: string[]; appointments?: string[];
+  /** Only a pointer from a scope-checked exchange. Re-read the handoff for facts. */
+  supervisionId?: string;
 };
 
 /** Only pointers to visible records. Full originals, drafts, execution

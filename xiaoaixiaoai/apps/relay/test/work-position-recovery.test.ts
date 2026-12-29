@@ -59,7 +59,6 @@ function fixture(t: TestContext, file = ":memory:") {
 
 test("an answer setting both times survives a process exit and preserves the reversed question", t => {
   const dir = mkdtempSync(join(tmpdir(), "work-question-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "isolated.db");
   const output = execFileSync(process.execPath, ["--input-type=module", "-", file], {
     cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8",
@@ -87,6 +86,9 @@ test("an answer setting both times survives a process exit and preserves the rev
   const { pid, old } = JSON.parse(output);
   assert.notEqual(pid, process.pid);
   const f = fixture(t, file);
+  // Hooks run in registration order. Close the fixture's SQLite handles
+  // before removing the directory, as required by Windows.
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const turn = f.open("就刚才问我的第一件改为取柠檬，原时间。");
   const target = find(turn, "给兰花浇水");
   assert.deepEqual(turn.visible[0]!.order?.options, ["给兰花浇水", "归还画夹"]);

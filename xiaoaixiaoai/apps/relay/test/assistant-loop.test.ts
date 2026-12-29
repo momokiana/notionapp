@@ -100,8 +100,8 @@ test("a pause and a discussion can coexist without treating control receipts as 
   const answer = await f.send("先按住，顺便帮我想两个名字。");
   const parts = assistantReplyParts(answer)!;
   assert.match(parts.records, /发送已暂停/);
-  assert.equal(parts.passage, "我想说，" + text);
-  assert.ok(answer.text.endsWith(text));
+  assert.equal(parts.passage, text);
+  assert.equal(answer.text, text);
   f.enqueue(req => {
     const history = JSON.stringify(req.messages);
     assert.match(history, /optionCount/);

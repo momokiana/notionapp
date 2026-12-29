@@ -43,12 +43,12 @@ for (const expanded of [false, true])
     f.enqueue(tool("recommend", { source: 1, excerpt: tail, advice }),
       expanded ? showSuggestion : finish());
     const answer = await f.send(review);
-    assert.equal(answer.text.includes(tail), expanded);
+    assert.equal((answer.dialogue?.records ?? answer.text).includes(tail), expanded);
     assert.equal(answer.text.includes(advice), expanded);
     assert.equal(answer.dialogue?.purpose, expanded ? "advice" : undefined);
     assert.equal(answer.sources?.[0]?.event, event.id);
     assert.ok(!JSON.stringify(f.requests).includes(advice));
-    if (expanded) assert.ok(answer.text.indexOf(tail) < answer.dialogue!.start!);
+    if (expanded) assert.equal(answer.text, advice);
   });
 
 test("a suggestion cannot survive the version of its source or another turn", async t => {
@@ -81,10 +81,10 @@ test("a final answer does not trigger retries, implicit planning or a replay", a
   assert.equal(f.requests.length, 2);
   f.enqueue(plan({ work: { ref: actor, message: text } }), commit(), response(falsehood));
   const answer = await f.send("给档案带句话，" + text);
-  const start = answer.dialogue!.start!;
-  assert.match(answer.text.slice(0, start), /确认后才发/);
-  assert.ok(!answer.text.slice(0, start).includes(falsehood));
-  assert.ok(answer.text.slice(start).includes(falsehood));
+  const records = answer.dialogue!.records!;
+  assert.match(records, /确认后才发/);
+  assert.ok(!records.includes(falsehood));
+  assert.equal(answer.text, falsehood);
   assert.equal(f.requests.length, 5);
   assert.equal(f.assistant.state().items.filter(it => it.action).length, 1);
   assert.equal(f.draft()?.text, text);
@@ -142,9 +142,9 @@ for (const branch of ["advice", "wrong-source", "unavailable", "invalid"] as con
       // Even if Astra chooses a relevant project and then gives bad advice,
       // only the real source can be attributed to the original conversation.
       assert.equal(answer.dialogue?.purpose, "advice");
-      const start = answer.dialogue!.start!;
-      assert.ok(start > 0 && !answer.text.slice(0, start).includes(falsehood));
-      assert.match(answer.text.slice(0, start), /已核对两个版本/);
+      const records = answer.dialogue!.records!;
+      assert.ok(records.length > 0 && !records.includes(falsehood));
+      assert.match(records, /已核对两个版本/);
       assert.ok(!JSON.stringify(answer.sources).includes(falsehood));
       assert.notEqual(answer.replyOrigin, "records");
       f.assistant.excludeReply(viewer.id, { id: answer.id, version: answer.dialogue!.version });
@@ -237,7 +237,7 @@ for (const situation of ["named", "delivery", "control"] as const) {
     const proof = () => tool("finish_turn", { exchanges: [earlier.id] });
     f.enqueue(proof());
     const status = await f.send(focus);
-    assert.match(status.text, /没有向原会话发信/);
+    assert.match(status.text, situation === "control" ? /核对卡片回执/ : /没有向原会话发信/);
     assert.ok(!status.text.includes(falsehood));
     f.assistant.excludeReply(viewer.id, { id: earlier.id, version: earlier.dialogue.version });
     f.enqueue(proof(), finish());

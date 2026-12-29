@@ -180,10 +180,10 @@ test("a grounded suggestion keeps a link to the verified turn and never becomes 
     i === 5 ? call("recall_conversation",{id:reply,quote:"先确定旧存档保留数量。"}) : finish());
   grant(f.a,f.agents[0]!);
   const result = await f.text("只报结论");
-  assert.match(result.text,/我的建议是，先确定旧存档保留数量/);
+  assert.equal(result.text, "先确定旧存档保留数量。");
   assert.notEqual(result.replyOrigin,"records");
   assert.equal(result.sources?.[0]?.event,"as0");
-  assert.ok(result.text.includes(event));
+  assert.ok(result.dialogue?.records?.includes(event));
   reply = result.id;
   const spoken = await f.text(followup);
   assert.equal(spoken.replyOrigin,"quotation");

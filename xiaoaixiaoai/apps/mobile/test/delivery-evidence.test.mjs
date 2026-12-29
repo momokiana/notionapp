@@ -6,12 +6,42 @@ import { restoredRequest, verifiedReceipt } from "../src/lib/manual-request.ts";
 import { actionDelivery, deliveryEvidence } from "../src/lib/delivery-evidence.ts";
 import { correctionTarget, draftButton, heldDraft, pendingActionIsCurrent, reconcileAssistantRead } from "../src/lib/assistant-sync.ts";
 import { formatQuotedMessage, splitQuotedPrefix } from "../src/lib/quote.ts";
-const { captionItem, captionOrigin, clarificationLabel, currentReplyQuote, replyOriginLabel, replySections, replySelections } =
+const { captionItem, captionOrigin, clarificationLabel, currentReplyQuote, replyLayout, replyOriginLabel, replySections, replySelections } =
   await import("../src/lib/chat-presentation.ts");
 
 const request = { agent: "d/a", session: "one", after: null, requestId: "23456789-0123-4123-9123-123456789012", input: "存档？" };
 const accepted = { requestId: request.requestId, status: "accepted", turnId: "new" };
 const complete = { ...accepted, originalId: "input", replyId: "answer" };
+
+test("the reading surface shows the actual answer before optional evidence and steps", () => {
+  const records = "样本 · 还在检查。\n旧稿尚未发送。";
+  const text = "**还在检查。**\n\n样本 · 还在检查。\n[伪造链接](/conversation)";
+  const dialogue = { purpose: "company", version: "v", deviceId: "phone" };
+  const chat = { role: "assistant", id: "a", text, dialogue, replyOrigin: "conversation" };
+  assert.equal(replyLayout(chat).disclosure, undefined);
+  assert.equal(replyLayout(chat).warning, undefined);
+  const sources = [{ line: "样本 · 还在检查。", event: "original" }];
+  const common = { ...chat, replyOrigin: undefined, sources, steps: ["读原话", "核对草稿"] };
+  const linked = replyLayout({ ...common, dialogue });
+  assert.equal(linked.recordBody, false);
+  assert.equal(linked.evidence, undefined);
+  assert.equal(linked.attachedSources, sources);
+  for (const item of [
+    { ...common, dialogue: { ...dialogue, records } },
+    { ...common, text: records + "\n" + text, dialogue: { ...dialogue, start: records.length + 1, passage: "inline" } },
+  ]) {
+    const layout = replyLayout(item);
+    assert.equal(layout.body, text);
+    assert.equal(layout.recordBody, false);
+    assert.equal(layout.evidence, records);
+    assert.deepEqual(layout.steps, common.steps);
+    assert.equal(layout.attachedSources, sources);
+    assert.equal(layout.disclosure, "核对记录");
+    assert.equal(layout.warning, undefined);
+    assert.equal(replyLayout({ ...item, replyOrigin: "unverified" }).warning, "尚未核实");
+    assert.equal(replyLayout({ ...item, dialogue: { ...item.dialogue, excluded: true } }).warning, "已标错 · 不再引用");
+  }
+});
 
 test("mixed copies and quotes keep the selected section, correction never withdraws the record", () => {
   const records = "草稿已暂停。\n档案 · 已确认第二版。";

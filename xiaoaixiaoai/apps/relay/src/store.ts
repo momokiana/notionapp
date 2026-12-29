@@ -430,7 +430,13 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM assistant_reminders WHERE id = ?").run(id).changes) > 0;
   }
 
-  putSupervision(id: string, value: unknown): void {
+  putSupervision(id: string, value: unknown, replaced?: { id: string; value: unknown }): void {
+    if (replaced) {
+      // Both halves of a confirmed handoff change are one SQLite statement.
+      this.db.prepare("INSERT OR REPLACE INTO assistant_supervisions (id, json) VALUES (?, ?), (?, ?)")
+        .run(replaced.id, JSON.stringify(replaced.value), id, JSON.stringify(value));
+      return;
+    }
     this.db.prepare("INSERT OR REPLACE INTO assistant_supervisions (id, json) VALUES (?, ?)").run(id, JSON.stringify(value));
   }
 

@@ -61,6 +61,7 @@ interface AssistantStore {
   model: string | null;
   reminders: Reminder[];
   supervisions: Supervision[];
+  supervisionHistory: Supervision[];
   /** "voice": normal chat uses voice + text dual-track; "text": silent text bubbles only. */
   replyMode: AssistantReplyMode;
   loaded: boolean;
@@ -86,7 +87,7 @@ export const useAssistant = create<AssistantStore>()(() => ({
   chatVoice: false,
   model: null,
   reminders: [],
-  supervisions: [],
+  supervisions: [], supervisionHistory: [],
   replyMode: "text",
   loaded: false,
   error: null,
@@ -99,8 +100,8 @@ export const useAssistant = create<AssistantStore>()(() => ({
 
 let watching = false;
 
-/** The assistant screen is in view (or not): what arrives while it is counts as read. */
-export function setAssistantWatching(on: boolean): void {
+/** The activity feed is in view (or not): what arrives while it is counts as read. */
+export function setActivityWatching(on: boolean): void {
   watching = on;
   if (on && useAssistant.getState().unread) useAssistant.setState({ unread: 0 });
 }
@@ -137,7 +138,7 @@ export function applyAssistantState(s: AssistantState): void {
     chatVoice: s.settings?.replyMode !== undefined,
     model: s.model ?? null,
     reminders: s.reminders,
-    supervisions: s.supervisions ?? [],
+    supervisions: s.supervisions ?? [], supervisionHistory: s.supervisionHistory ?? [],
     grants: s.grants,
     replyMode: s.settings?.replyMode ?? "text",
     loaded: true,
@@ -149,7 +150,7 @@ export function applyAssistantState(s: AssistantState): void {
  * for the authenticated view. Keep shared conversation history intact. */
 export function resetWorkView() {
   readSequence++;
-  useAssistant.setState({ works: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
+  useAssistant.setState({ works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
 }
 
 function invalidateDrafts(ids: Set<string>) {
@@ -180,7 +181,13 @@ export function refreshDraftRecipients(device: string, previous: readonly Agent[
     if (a?.kind === "send" && !a.supervisionId && (visibleSends || a.state === "expired") && a.device === device &&
         hasDraftRecipient(item, previous) !== hasDraftRecipient(item, next)) affected.add(a.id);
   }
-  if (!affected.size) return;
+  const { supervisions, supervisionHistory } = useAssistant.getState();
+  const changedWatch = grants?.some(grant => grant.target.device === device &&
+    [...supervisions, ...supervisionHistory].some(w => w.grantVersion === grant.version && grant.target.agent === w.agent) &&
+    grantPresent(grant, previous) !== grantPresent(grant, next));
+  const reconnected = grants?.some(g => g.target.device === device && g.capabilities.includes("follow") &&
+    !grantPresent(g, previous) && grantPresent(g, next));
+  if (!affected.size && !changedWatch && !reconnected) return;
   invalidateDrafts(affected);
   return loadAssistant();
 }
@@ -351,7 +358,7 @@ export async function loadAssistant(): Promise<void> {
     if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before, useAssistant.getState(), state));
   } catch (e) {
     if (seq !== readSequence || server !== useSettings.getState().server) return;
-    useAssistant.setState({ loaded: true, error: (e as Error).message, works: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
+    useAssistant.setState({ loaded: true, error: (e as Error).message, works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
   }
 }
 
@@ -507,7 +514,7 @@ export async function clearAssistant(): Promise<void> {
   }
   await api("/v1/assistant/thread", { method: "DELETE" });
   readSequence++;
-  useAssistant.setState({ items: [], works: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
+  useAssistant.setState({ items: [], works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
   refreshWelcome();
 }
 
@@ -526,7 +533,7 @@ export async function stopSupervision(id: string): Promise<void> {
     return;
   }
   await api(`/v1/assistant/supervisions/${encodeURIComponent(id)}`, { method: "DELETE" });
-  useAssistant.setState((s) => ({ supervisions: s.supervisions.filter((x) => x.id !== id) }));
+  await loadAssistant();
 }
 
 

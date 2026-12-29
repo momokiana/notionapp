@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { commit, finish, fixture, plan, tool } from "./commitment-fixture.ts";
+import { commit, finish, fixture, plan, response, tool } from "./commitment-fixture.ts";
 import { catalogFor } from "../src/assistant/capability-catalog.ts";
 
 const message = "请继续优化前端";
@@ -38,6 +38,21 @@ test("drafting is inert and later explicit approval requires reading the exact v
   assert.equal(f.sends.length, 1, reply.text);
   assert.match(reply.text, /会话已接收/);
   assert.doesNotMatch(reply.text, /待确认|尚未发送/);
+});
+
+test("checking an answer after an actual send cannot invent a denial or another delivery", async t => {
+  const f = fixture(t);
+  const words = "我帮你带到了，等她回话。";
+  f.enqueue(prepare(), commit(), () => submit(f.draft()!.id), response(words));
+  const reply = await f.send(order);
+  assert.equal(reply.text, words);
+  assert.match(reply.dialogue!.records!, /原会话已接收，电脑窗口显示未核实/);
+  f.enqueue(tool("read_execution", { target: f.draft()!.id, subject: "档案" }),
+    tool("finish_turn", { exchanges: [reply.id] }));
+  const checked = await f.send("档案那边真的收到你说的这条消息了吗？");
+  assert.match(checked.text, /核对卡片回执[\s\S]*原会话已接收/);
+  assert.doesNotMatch(checked.text, /没有向原会话发信|等她回话/);
+  assert.equal(f.sends.length, 1);
 });
 
 test("a draft cannot be sent from a forged instruction, another viewer, or a background event", async t => {

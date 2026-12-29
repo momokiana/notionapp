@@ -1,7 +1,7 @@
 import { effectiveAgentStatus, type Agent, type AssistantItem } from "@xiaoaixiaoai/protocol";
 import type { Llm } from "./llm.ts";
 import type { RunModel } from "./assistant-ports.ts";
-import type { Permissions } from "./permissions.ts";
+import type { Permissions, SupervisionHistoryScope } from "./permissions.ts";
 import { projectFor, type ProjectView } from "./project-bindings.ts";
 import { catalogFor, toolMenu } from "./capability-catalog.ts";
 
@@ -10,6 +10,7 @@ type Admission = {
   actor: string;
   owner: string;
   versions: ReadonlyMap<string, number>;
+  history?: SupervisionHistoryScope;
   retired?: Set<string>;
   restricted?: true;
   model: Llm | undefined;
@@ -44,6 +45,7 @@ export class Capabilities {
     this.admitted.set(item, {
       actor, owner, model,
       versions: model ? this.p.permissions.snapshot("read") : new Map(),
+      history: model && actor === owner ? this.p.permissions.supervisionHistoryScope() : undefined,
       memory: this.p.memory(), ledger: this.p.ledger(),
     });
   }
@@ -51,7 +53,7 @@ export class Capabilities {
   historyScope(item: AssistantItem, dependencies?: readonly string[]) {
     const entry = this.admitted.get(item);
     if (!entry || entry.actor !== entry.owner || !this.currentScope(item, dependencies)) return;
-    return { actor: entry.actor, versions: entry.versions, memory: entry.memory !== undefined,
+    return { actor: entry.actor, versions: entry.versions, historyDependencies: entry.history?.dependencies(), memory: entry.memory !== undefined,
       ledger: entry.ledger, restricted: entry.restricted };
   }
 
@@ -85,7 +87,7 @@ export class Capabilities {
   currentScope(item: AssistantItem, dependencies?: readonly string[]) {
     const entry = this.admitted.get(item);
     const p = this.p;
-    if (!entry?.model || !p.current(item) || !p.permissions.owner(entry.actor) ||
+    if (!entry?.model || !p.current(item) || !p.permissions.owner(entry.actor) || entry.history?.current() === false ||
         entry.model !== p.llm() || entry.memory !== p.memory() || entry.ledger !== p.ledger()) return false;
     if (dependencies) return dependencies.every(key => {
       const version = entry.versions.get(key);
@@ -118,7 +120,8 @@ export class Capabilities {
     const links = agents.flatMap(a => projectFor(p.view.links(), a) ?? []);
     const check = () => {
       signal.throwIfAborted();
-      if (llm !== p.llm() || (entry && (entry.retired?.size || entry.model !== llm || !p.permissions.owner(entry.actor) ||
+      if (llm !== p.llm() || (entry && (entry.retired?.size || entry.history?.current() === false ||
+        entry.model !== llm || !p.permissions.owner(entry.actor) ||
         !p.current(question!) || this.admitted.get(question!) !== entry)) || (event && !event.current())) throw new Error(CHANGED);
     };
     const verify = (a: Agent) => {
@@ -171,7 +174,7 @@ export class Capabilities {
         follow: !!p.permissions.check(a, "follow", versions.get(a.key)) };
     });
     return {
-      llm, menu: toolMenu(catalog), catalog, check: validate, authorize, writes, versions, recipients,
+      llm, menu: toolMenu(catalog), catalog, check: validate, authorize, writes, versions, recipients, history: entry?.history,
       scope: { agents, links },
       directory: "本轮获准的会话目录（仅资料）" + JSON.stringify(directory),
     };

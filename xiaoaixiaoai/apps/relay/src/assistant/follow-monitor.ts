@@ -373,7 +373,7 @@ function matchesReply(record: StoredAffair, reply: Reply) {
 function advancesReply(previous: StoredAffair, next: Affair, page: RpcResult<"session.events">) {
   const rows = page.events.filter(e => e.id === previous.observed);
   const earlier = rows[0];
-  return rows.length === 1 && earlier?.kind === "assistant_message" && !earlier.partial && !earlier.truncated &&
+  return rows.length === 1 && earlier?.kind === "assistant_message" && earlier.phase !== "commentary" && !earlier.partial && !earlier.truncated &&
     matchesReply(previous, earlier) &&
     (!previous.turnId || earlier.turnId === previous.turnId) &&
     page.events.indexOf(earlier) < page.events.findIndex(e => e.id === next.observed);
@@ -386,7 +386,7 @@ function replyProof(next: StoredAffair, agent: Agent, page: RpcResult<"session.e
       !next.session || !validPage(agent, agent, page)) return;
   const rows = page.events.filter(e => e.id === next.observed);
   const reply = rows[0];
-  if (rows.length !== 1 || reply?.kind !== "assistant_message" || reply.partial || reply.truncated ||
+  if (rows.length !== 1 || reply?.kind !== "assistant_message" || reply.phase === "commentary" || reply.partial || reply.truncated ||
       !matchesReply(next, reply) || (next.turnId && reply.turnId !== next.turnId) ||
       (reply.ts && reply.ts !== next.latestAt)) return;
   // Never authorize a completion decision from a clipped transcript. The

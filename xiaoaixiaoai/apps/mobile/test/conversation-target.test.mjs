@@ -75,3 +75,13 @@ test("wait for a verified page, and never spin on a missing offline target", () 
   assert.equal(offline.question, true);
   assert.match(offline.hint, /没找到/);
 });
+
+test("the latest view skips a historical read marker without replacing explicit original evidence", () => {
+  const active = target({ preferLatest: true, event: undefined, hasQuestion: false, seekPages: 0 });
+  assert.equal(active.focus, "latest");
+  assert.equal(active.seeking, false);
+  const linked = target({ preferLatest: true, event: "old" });
+  assert.equal(linked.focus, "old");
+  assert.equal(linked.question, false);
+  assert.ok(target({ preferLatest: true, event: undefined }).question);
+});

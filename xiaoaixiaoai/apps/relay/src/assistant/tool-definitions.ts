@@ -3,6 +3,9 @@ import type { ToolDef } from "./llm.ts";
 
 const str = { type: "string", minLength: 1 };
 const num = { type: "number" };
+const reviewSchema = {
+  type: "object", properties: { assessment: str, next: str }, additionalProperties: false, required: ["assessment"],
+};
 function tool(name: string, description: string, properties = {}, required: string[] = []): ToolDef {
   return { name, description, input_schema: { type: "object", properties, required, additionalProperties: false } };
 }
@@ -16,14 +19,16 @@ export const READ_TOOLS = [
   }, ["agent"]),
 ];
 export const SUPERVISION_TOOLS = [
-  tool("start_supervision", "为已授权跟进的具体 Agent 准备托管交接卡，需本人确认。", {
-    agent: str, goal: str, acceptance: str, confirm_before: str, hours: num, check_minutes: num, max_turns: num,
+  tool("start_supervision", "为具体 Agent 准备托管交接卡。同一会话改口先核对原托管，用新目标重新交接，确认后才替换。未指定新期限时保留原截止时间。", {
+    agent: str, goal: str, acceptance: str, confirm_before: str, report_when: { type: "string", description: "本人对作息、交班时间或免打扰的要求。未提及就省略。" }, hours: num, check_minutes: num, max_turns: num,
   }, ["agent", "goal", "acceptance"]),
-  tool("list_supervisions", "查看授权仍有效的托管。"),
-  tool("stop_supervision", "停止指定编号的托管。", { id: str }, ["id"]),
+  tool("list_supervisions", "核对已确认的托管，包括已结束的交接。指定 id 看约定、实际读取、方向判断、漏查、跟进和结束原因。按 nextOffset 续查。", {
+    id: str, offset: { type: "integer", minimum: 0 },
+  }),
+  tool("stop_supervision", "停止指定编号的托管。后台结束前先核对原会话，提供 review。", { id: str, review: reviewSchema }, ["id"]),
 ];
 export const FOLLOW_UP = tool("follow_up_agent", "仅为当前托管会话拟跟进草稿，等本人确认。", {
-  agent: str, text: str,
+  agent: str, text: str, review: reviewSchema,
 }, ["agent", "text"]);
 export const PERSONAL_TOOLS = [
   tool("list_reminders", "查生活提醒。问某一天填本地 date，跨日期逐日查询并分别选择汇总，零条也有凭据。问生效总数时选汇总的 id，问全部生效时刻选 list，完整清单选 all（含暂停、已到时和范围内的 Agent 状态提醒，后三者不计入生效总数）。问某条只选相应资料，用 {id, topic:本人本轮所问对象原话}。", {

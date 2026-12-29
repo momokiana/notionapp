@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Keyboard, KeyboardAvoidingView, ScrollView, View } from "react-native";
-import { Button, Dialog, Portal, Text, TextInput } from "react-native-paper";
+import { useCallback, useRef, useState } from "react";
+import { Keyboard, KeyboardAvoidingView, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
+import { Button, Dialog, Portal, Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Stack, router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useHeaderHeight } from "expo-router/react-navigation";
+import { ConversationSheet } from "../components/conversation/ConversationSheet";
+import { OriginalMessage } from "../components/conversation/OriginalMessage";
+import { ReplyBox, type ReplyMode } from "../components/conversation/ReplyBox";
+import { DeskAction } from "../components/Secretary";
+import { useKeyboardVisible } from "../lib/useKeyboardVisible";
+import { useWatches } from "../lib/useActivity";
 import { useOriginalReader } from "../components/conversation/useOriginalReader";
 import * as Clipboard from "expo-clipboard";
 import { useManualDelivery } from "../components/conversation/useManualDelivery";
@@ -24,7 +29,7 @@ import {
   linkedFollow,
   pendingSendFingerprint,
 } from "../lib/inbox";
-import { compose, manage, useAssistant } from "../lib/assistant";
+import { compose, manage, stopSupervision, useAssistant } from "../lib/assistant";
 import { fonts, space } from "../theme/tokens";
 import { usePalette } from "../theme/theme";
 
@@ -58,16 +63,10 @@ function SessionThread({
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const headerHeight = useHeaderHeight();
-  const [typing, setTyping] = useState(false);
-  useEffect(() => {
-    const show = Keyboard.addListener("keyboardDidShow", () => setTyping(true));
-    const hide = Keyboard.addListener("keyboardDidHide", () => setTyping(false));
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
+  const { height } = useWindowDimensions();
+  const [menu, setMenu] = useState<"more" | "details">();
+  const [handoff, setHandoff] = useState<{ id: string; kind: "watch" | "follow" }>();
+  const typing = useKeyboardVisible();
   const [focused, setFocused] = useState(false);
   useFocusEffect(
     useCallback(() => {
@@ -84,17 +83,20 @@ function SessionThread({
   const affairs = useAssistant((s) => s.affairs);
   const link = useAssistant((s) => s.projects.find((l) => sameProjectTarget(l, agent)));
   const tracking = agent && linkedFollow(agent, affairs);
+  const { watches, now } = useWatches();
+  const watch = watches.find(s => s.agent === key && (s.session ?? s.assignment?.session) === session &&
+    !s.endedAt && !s.historyOnly && !s.legacyReceiptOnly && !s.grants?.release && s.expiresAt > now);
   const selfAction = items.findLast(
     (i) => i.action?.agent === key && i.agentSessionKey === session && i.action?.kind === "send",
   );
   const drafts = useRef<Record<string, { text: string; anchor?: string | null }>>({});
   const [draft, setDraft] = useState("");
   const [anchor, setAnchor] = useState<string | null>();
-  const [mode, setMode] = useState<"self" | "compose" | "follow">("self");
+  const [mode, setMode] = useState<ReplyMode>("self");
   const [note, setNote] = useState("");
   const [schedule, setSchedule] = useState<FollowTime>({ time: "", condition: "pending" });
   const [duplicate, setDuplicate] = useState<string>();
-  const [submitting, setSubmitting] = useState<typeof mode | "lookup">();
+  const [submitting, setSubmitting] = useState<typeof mode | "lookup" | "takeover">();
   const busy = !!submitting;
   const lock = useRef(false);
   const {
@@ -111,7 +113,7 @@ function SessionThread({
   const decision = agent?.status === "blocked" && !agent.errored;
   const decisionId = tracking?.state === "decision" ? tracking.observed : reply?.id;
   const mismatch = !!q.data && !page;
-  const pendingDraft = selfAction?.action?.state === "pending";
+  const pendingDraft = selfAction?.action?.state === "pending" && selfAction;
   const takenOver = tracking?.state === "paused" && tracking.takeover;
   // A deliberate second submission is a new request. Never carry its consent
   // across a different draft, receipt, message, or navigation.
@@ -183,54 +185,87 @@ function SessionThread({
       setSubmitting(undefined);
     }
   }
+
+  const select = (next: ReplyMode) => {
+    if (mode === next || busy) return;
+    drafts.current[mode] = { text: draft, anchor };
+    setMode(next);
+    setDraft(drafts.current[next]?.text ?? "");
+    setAnchor(drafts.current[next]?.anchor);
+    setNote("");
+  };
+  const copy = async () => {
+    try {
+      await Clipboard.setStringAsync(draft, { android: { isSensitive: true } });
+      setNote("已复制，可以到电脑原窗口粘贴。");
+    } catch { setNote("没能复制，请长按文字选择。"); }
+  };
+  const open = (which: typeof menu) => { Keyboard.dismiss(); setMenu(which); };
+  const activeFollow = tracking && tracking.state !== "paused" ? tracking : undefined;
+  const assignment = watch ? { id: watch.id, kind: "watch" as const } :
+    activeFollow ? { id: activeFollow.id, kind: "follow" as const } : undefined;
+  const taking = handoff && handoff.id === assignment?.id && handoff.kind === assignment.kind && online && focused && !busy;
+  if (handoff && !taking) setHandoff(undefined);
+  async function takeOver() {
+    if (!taking || !handoff || lock.current) return;
+    setHandoff(undefined);
+    lock.current = true;
+    setSubmitting("takeover");
+    try {
+      if (handoff.kind === "watch") await stopSupervision(handoff.id);
+      else await manage({ op: "pause", id: handoff.id });
+      select("self");
+      setNote(handoff.kind === "watch" ? "已停止巡查。" : "已暂停跟进。");
+    } catch (e) { setNote((e as Error).message); }
+    finally { lock.current = false; setSubmitting(undefined); }
+  }
+
+  const title = link ? link.project + " · " + link.role : agent ? agentTitle(agent) : "原会话";
+  const origin = agent && [harnessLook(agent.harness, false).label, shortPath(agent.cwd) || agent.where].filter(Boolean).join(" · ");
+  const hasDecision = decision || tracking?.state === "decision" || hasQuestion;
+  const reference = !!event && (rows.at(-1)?.id !== event || hasQuestion) && rows.some(r => r.id === event);
+  const copyOnly = mode === "self" && !canSend;
+  const message = stale ? "原话已更新。看过新消息再用这份草稿。" :
+    note || (mode === "compose" ? !reply || reply.truncated ? "还没有完整回信可以拟稿。" : "根据最新回信拟稿，等你确认再发。" :
+    mode === "follow" ? "只观察这段会话，有结果再告诉你。" :
+    takenOver ? "电脑上已开始新一轮，跟进已暂停。" :
+    copyOnly && !uncertain && !!page && !hasQuestion ? page.readOnlyReason || "此处只读，可以复制到电脑原窗口。" : "");
+  const disabled = busy || (copyOnly ? !draft.trim() :
+    !ready || stale || !page || q.isError || !online ||
+    (mode !== "follow" && !draft.trim()) || (mode === "self" && uncertain) ||
+    (mode === "follow" && (!head || !!tracking)) || (mode === "compose" && (!reply || !!reply.truncated)));
+
   return (
     <OrbitPage>
-      <Stack.Screen
-        options={{ title: link ? link.project + " · " + link.role : agent ? agentTitle(agent) : "原会话" }}
-      />
+      <Stack.Screen options={{ headerShown: false, title }} />
+      <View style={{ paddingTop: insets.top + 4, paddingHorizontal: 8, paddingBottom: 6,
+        borderBottomWidth: 1, borderBottomColor: p.divider, flexDirection: "row", gap: 4, alignItems: "center" }}>
+        <DeskAction icon="back" iconOnly label="返回" onPress={() => router.canGoBack() ? router.back() : router.replace("/messages")} />
+        <Pressable style={{ flex: 1, gap: 3, minHeight: 48, justifyContent: "center" }} disabled={!agent}
+          accessibilityRole="button" accessibilityLabel={title + "，会话信息"} onPress={() => open("details")}>
+          <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 21, color: p.ink }}>{title}</Text>
+          {origin ? <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 13, color: p.muted }}>{origin}</Text> : null}
+        </Pressable>
+        {assignment && !busy && online ? <Button compact onPress={() => { Keyboard.dismiss(); setHandoff(assignment); }}>接手</Button> : null}
+        {agent ? <DeskAction label="会话信息" icon="tune" iconOnly onPress={() => open("details")} /> : null}
+      </View>
       {!agent ? (
         <Text style={{ padding: 20 }}>原会话已关闭或切换，无法继续。</Text>
       ) : (
-        <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding" keyboardVerticalOffset={headerHeight}>
-          <View style={{ display: typing ? "none" : "flex", flexDirection: "row", paddingHorizontal: space.md, alignItems: "center", gap: 4 }}>
-            <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: p.muted, flex: 1, fontSize: 13 }}>
-              {harnessLook(agent.harness, false).label} · {shortPath(agent.cwd) || agent.where || agentTitle(agent)}
-            </Text>
-            <Button compact onPress={() => router.push({ pathname: "/projects", params: { agent: key, session } })}>
-              {link ? "分工" : "关联项目"}
-            </Button>
-            <Button compact onPress={() => router.push({ pathname: "/agent/[key]", params: { key } })}>
-              上下文
-            </Button>
-          </View>
-          {hint ? <Text style={{ color: p.muted, paddingHorizontal: space.md, paddingVertical: 4 }}>{hint}</Text> : null}
-          {decision || tracking?.state === "decision" || page?.pendingQuestions?.length ? (
-            <View
-              style={{
-                backgroundColor: p.errorContainer,
-                paddingHorizontal: 14,
-                minHeight: 42,
-                alignItems: "center",
-                flexDirection: "row",
-                gap: 8,
-              }}
-            >
-              <Text style={{ flex: 1, color: p.error, fontFamily: fonts.bodySemi }} numberOfLines={2}>
-                {hasQuestion
-                  ? page?.pendingQuestions?.[0]?.questions[0]?.question || "等你决定"
-                  : (decision && agent.statusNote) || tracking?.latest || "等你决定"}
+        <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
+          {hint ? <Text style={{ color: p.muted, paddingHorizontal: space.md, paddingVertical: 5 }}>{hint}</Text> : null}
+          {hasDecision ? (
+            <Pressable accessibilityRole="button" accessibilityHint="定位问题" onPress={() => locate(decisionId)}
+              style={{ backgroundColor: p.accentContainer, paddingHorizontal: 16, paddingVertical: 9, minHeight: 46,
+                alignItems: "center", flexDirection: "row", gap: 10 }}>
+              <Text style={{ flex: 1, color: p.ink, lineHeight: 21 }} numberOfLines={typing ? 1 : 2}>
+                {page?.pendingQuestions?.[0]?.questions[0]?.question || (decision && agent.statusNote) || tracking?.latest || "等你决定"}
               </Text>
-              <Button
-                compact
-                textColor={p.error}
-                onPress={() => locate(decisionId)}
-              >
-                定位问题
-              </Button>
-            </View>
+              <Text style={{ color: p.accentText, fontWeight: "600" }}>定位问题</Text>
+            </Pressable>
           ) : null}
           <ScrollView
-            ref={scroll}
+            ref={scroll} style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled"
             scrollEventThrottle={180}
             onLayout={({ nativeEvent }) => trackViewport({ height: nativeEvent.layout.height })}
             onContentSizeChange={(_, content) => trackViewport({ content })}
@@ -241,7 +276,7 @@ function SessionThread({
                 content: nativeEvent.contentSize.height,
               })
             }
-            contentContainerStyle={{ padding: space.md, gap: 12 }}
+            contentContainerStyle={{ paddingHorizontal: 18, paddingVertical: 21, gap: 22 }}
           >
             {!online || q.isError ? <Text style={{ color: p.error }}>未同步，当前仅供核对。</Text> : null}
             {q.isLoading ? <Text style={{ color: p.muted }}>正在核对原话…</Text> : null}
@@ -255,47 +290,11 @@ function SessionThread({
             {page && !rows.length && !page.pendingQuestions?.length ? (
               <Text style={{ color: p.muted }}>这个会话暂时没有可读原话。</Text>
             ) : null}
-            {rows.map((e) => {
-              if (e.kind !== "user_message" && e.kind !== "assistant_message") return null;
-              const mine = e.kind === "user_message";
-              const author = originalAuthor(agent, e, events, items, affairs, pending, receipt);
-              return (
-                <View
-                  key={e.id}
-                  onLayout={(ev) => {
-                    const { y, height } = ev.nativeEvent.layout;
-                    measure(e.id, y, height);
-                  }}
-                  style={{
-                    alignSelf: mine ? "flex-end" : "flex-start",
-                    maxWidth: "94%",
-                    backgroundColor: mine ? p.accentContainer : p.surface,
-                    padding: 14,
-                    borderRadius: 18,
-                    borderBottomLeftRadius: mine ? 18 : 5,
-                    borderBottomRightRadius: mine ? 5 : 18,
-                    borderWidth: event === e.id ? 1.5 : 0,
-                    borderColor: p.skyText,
-                    gap: 6,
-                  }}
-                >
-                  <Text style={{ color: mine ? p.accentText : p.skyText, fontSize: 12, fontFamily: fonts.bodySemi }}>
-                    {author} ·{" "}
-                    {new Date(e.ts).toLocaleString("zh-CN", {
-                      month: "numeric",
-                      day: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      hourCycle: "h23",
-                    })}
-                  </Text>
-                  <Text selectable style={{ color: p.ink, lineHeight: 23, fontSize: 16 }}>
-                    {e.text}
-                  </Text>
-                  {e.partial || e.truncated ? <Text style={{ color: p.error }}>原文不完整</Text> : null}
-                </View>
-              );
-            })}
+            {rows.map((row, index) => row.kind === "user_message" || row.kind === "assistant_message"
+              ? <OriginalMessage key={row.id} row={row}
+                  author={originalAuthor(agent, row, events, items, affairs, pending, receipt)}
+                  target={event === row.id} latest={!q.isError && online && index === rows.length - 1}
+                  measure={measure} /> : null)}
             {page?.pendingQuestions?.length ? (
               <View onLayout={({ nativeEvent }) => setQuestionY(nativeEvent.layout.y)}>
                 <RuntimeQuestionPrompt
@@ -309,141 +308,74 @@ function SessionThread({
               </View>
             ) : null}
           </ScrollView>
-          {latestOffscreen ? (
-            <Button compact onPress={jump} style={{ alignSelf: "flex-end", backgroundColor: p.surface, margin: 6 }}>
-              回到最新
-            </Button>
-          ) : null}
-          <View
-            style={{
-              paddingHorizontal: space.md,
-              paddingBottom: (typing ? 0 : insets.bottom) + 8,
-              paddingTop: 6,
-              gap: 5,
-              backgroundColor: p.surface,
-            }}
-          >
-            {takenOver ? (
-              <Text style={{ color: p.skyText, lineHeight: 21 }}>电脑上已开始新一轮。我暂停了跟进。</Text>
-            ) : null}
-            {pendingDraft ? (
-              <Button compact onPress={() => router.navigate("/")}>
-                有一份草稿等你核对
-              </Button>
-            ) : null}
-            {submitting === "self" || submitting === "lookup" ? (
-              <Text accessibilityLiveRegion="polite" style={{ color: p.muted }}>
-                {submitting === "self" ? "正在发送，等原会话回执…" : "正在核对原请求，不会重发…"}
-              </Text>
-            ) : receipt ? (
-              <DeliveryEvidence delivery={receipt} />
-            ) : null}
-            {uncertain && !busy ? (
-              <Button compact disabled={busy} onPress={() => void submit(true)}>
-                核对原请求 · 不重发
-              </Button>
-            ) : null}
-            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-              {(["self", "compose", "follow"] as const).map((id, i) => (
-                <Button
-                  key={id}
-                  compact
-                  mode={mode === id ? "contained-tonal" : "text"}
-                  onPress={() => {
-                    if (id === "follow" && tracking)
-                      return router.navigate({ pathname: "/affairs", params: { affair: tracking.id } });
-                    if (id === mode || busy) return;
-                    drafts.current[mode] = { text: draft, anchor };
-                    setMode(id);
-                    setDraft(drafts.current[id]?.text ?? "");
-                    setAnchor(drafts.current[id]?.anchor);
-                    setNote("");
-                  }}
-                >
-                  {["自己回复", "请她拟稿", tracking ? "查看跟进" : "交给她跟进"][i]}
-                </Button>
-              ))}
+          {reference || latestOffscreen ? (
+            <View style={{ paddingHorizontal: 16, flexDirection: "row", alignItems: "center", justifyContent: "space-between",
+              gap: 10, backgroundColor: p.surface, borderTopWidth: 1, borderTopColor: p.divider }}>
+              {reference ? <Pressable accessibilityRole="button" onPress={() => locate(event, true)}
+                style={{ minHeight: 46, justifyContent: "center", flexShrink: 1 }}>
+                <Text style={{ fontWeight: "600", color: p.skyText }}>当时原话</Text>
+              </Pressable> : <View />}
+              <Pressable accessibilityRole="button" onPress={jump}
+                style={{ minHeight: 46, justifyContent: "center", flexShrink: 1 }}>
+                <Text style={{ color: p.accentText, fontWeight: "600" }}>{hasQuestion ? "查看当前问题" : "回到最新"}</Text>
+              </Pressable>
             </View>
-            {!busy &&
-            (note ||
-              stale ||
-              (!canSend && !uncertain && mode === "self" && !!page && !page.pendingQuestions?.length &&
-                (!takenOver || !!page.readOnlyReason))) ? (
-              <Text style={{ color: p.muted }}>
-                {stale
-                  ? "原话已更新，请先核对再使用这份草稿。"
-                  : note || page?.readOnlyReason || "当前可复制草稿，请在电脑原窗口接手。"}
-              </Text>
-            ) : null}
-            {mode === "follow" && !tracking ? (
-              <FollowTimePicker disabled={busy} value={schedule} onChange={value => {
-                setSchedule(value);
-                if (value.time && anchor === undefined) setAnchor(head);
-                if (!value.time && !draft) setAnchor(undefined);
-              }} />
-            ) : null}
-            <TextInput
-              dense
-              multiline
-              editable={!busy}
-              mode="outlined"
-              value={draft}
-              maxLength={mode === "compose" ? 2000 : 4000}
-              style={{ maxHeight: 130 }}
-              placeholderTextColor={p.faint}
-              placeholder={
-                mode === "compose" ? "告诉她怎么回复" : mode === "follow" ? "等什么结果？默认仅观察" : "写下回复"
-              }
-              onChangeText={(v) => {
+          ) : null}
+          <View style={{ paddingHorizontal: 14, paddingBottom: (typing ? 0 : insets.bottom) + 9,
+            borderTopWidth: 1, borderTopColor: p.divider, backgroundColor: p.surface }}>
+            <ScrollView style={{ flexGrow: 0, maxHeight: Math.min(height * 0.24, typing ? 80 : 156) }}
+              keyboardShouldPersistTaps="handled">
+              {submitting === "self" || submitting === "lookup" ? (
+                <Text accessibilityLiveRegion="polite" style={{ color: p.muted }}>
+                  {submitting === "self" ? "正在发送，等原会话回执…" : "正在核对原请求，不会重发…"}
+                </Text>
+              ) : receipt ? <DeliveryEvidence delivery={receipt} /> : null}
+              {uncertain && !busy ? <Button compact onPress={() => void submit(true)}>核对原请求 · 不重发</Button> : null}
+              {pendingDraft ? <Button compact onPress={() => router.navigate("/")}>有一份草稿等你核对</Button> : null}
+              {message && !busy ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 8 }}>
+                  <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 14, lineHeight: 21, flex: 1 }}>{message}</Text>
+                  {stale ? <Button compact disabled={!page || !online || q.isError}
+                    onPress={() => { setAnchor(head); setNote("已按最新原话重新核对。"); }}>已核对新消息</Button> : null}
+                </View>
+              ) : null}
+              {mode === "follow" && !tracking ? (
+                <FollowTimePicker disabled={busy} value={schedule} onChange={value => {
+                  setSchedule(value);
+                  if (value.time && anchor === undefined) setAnchor(head);
+                  if (!value.time && !draft) setAnchor(undefined);
+                }} />
+              ) : null}
+            </ScrollView>
+            <ReplyBox value={draft} mode={mode} busy={busy} disabled={disabled} copyOnly={copyOnly}
+              changeMode={select} more={() => open("more")} submit={() => void (copyOnly ? copy() : submit())}
+              onChange={v => {
                 setDraft(v);
                 setAnchor(v || (mode === "follow" && schedule.time) ? (anchor === undefined ? head : anchor) : undefined);
-              }}
-            />
-            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-              {stale && !busy ? (
-                <Button
-                  compact
-                  disabled={busy || !page || !online}
-                  onPress={() => {
-                    setAnchor(head);
-                    setNote("已按最新原话重新核对。");
-                  }}
-                >
-                  已核对新消息
-                </Button>
-              ) : null}
-              <Button
-                compact
-                disabled={!draft}
-                onPress={() => void Clipboard.setStringAsync(draft, { android: { isSensitive: true } }).then(() => setNote("已复制"))}
-              >
-                复制
-              </Button>
-              {mode !== "self" || canSend ? (
-                <Button
-                  compact
-                  loading={busy}
-                  disabled={
-                    !ready ||
-                    busy ||
-                    stale ||
-                    !page ||
-                    q.isError ||
-                    !online ||
-                    (mode !== "follow" && !draft.trim()) ||
-                    (mode === "self" && !!uncertain) ||
-                    (mode === "follow" && (!head || !!tracking)) ||
-                    (mode === "compose" && (!reply || !!reply.truncated))
-                  }
-                  onPress={() => void submit()}
-                >
-                  {mode === "compose" ? "生成草稿" : mode === "follow" ? "开始观察" : "发送原文"}
-                </Button>
-              ) : null}
-            </View>
+              }} />
           </View>
         </KeyboardAvoidingView>
       )}
+      {menu && agent ? <ConversationSheet title={menu === "details" ? "会话信息" : "更多操作"} dismiss={() => setMenu(undefined)}
+        actions={menu === "details" ? [
+          { label: "查看完整上下文", detail: [title, origin].filter(Boolean).join("\n"), icon: "screens",
+            onPress: () => router.push({ pathname: "/agent/[key]", params: { key } }) },
+          { label: link ? "查看项目分工" : "关联项目", icon: "grid",
+            onPress: () => router.push({ pathname: "/projects", params: { agent: key, session } }) },
+        ] : [
+          ...(watch ? [{ label: "托管详情", detail: watch.goal, icon: "review" as const,
+            onPress: () => router.push({ pathname: "/progress", params: { kind: "watch", id: watch.id } }) }] : []),
+          { label: tracking ? "查看跟进" : "请她跟进", icon: "bell", detail: tracking ? undefined : "只观察原会话，可以约好汇报时间。",
+            onPress: () => tracking ? router.navigate({ pathname: "/affairs", params: { affair: tracking.id } }) : select("follow") },
+          ...(draft ? [{ label: "复制当前草稿", icon: "copy" as const, onPress: () => void copy() }] : []),
+          { label: "回到最新", icon: "chevronDown", onPress: jump },
+        ]} /> : null}
+      {taking ? <ConversationSheet title="现在接手吗？" dismiss={() => setHandoff(undefined)} actions={[
+        { label: watch ? "停止托管，自己接手" : "暂停跟进，自己接手", warning: true, icon: "pause",
+          detail: watch ? "爱弥斯将停止巡查。已提交的原话无法撤回。" : "暂停观察，之后可以在跟进详情里恢复。",
+          onPress: () => void takeOver() },
+        { label: "保持原来的安排", onPress: () => setHandoff(undefined) },
+      ]} /> : null}
       <Portal>
         <Dialog visible={!!duplicate} onDismiss={() => setDuplicate(undefined)} style={{ backgroundColor: p.surface }}>
           <Dialog.Title style={{ fontFamily: fonts.cute, color: p.ink }}>再发一次吗？</Dialog.Title>

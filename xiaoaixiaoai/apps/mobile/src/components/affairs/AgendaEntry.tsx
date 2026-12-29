@@ -26,6 +26,7 @@ export function AgendaEntry({
   edit,
   expanded,
   onToggle,
+  timed,
 }: {
   a: Affair;
   now: number;
@@ -34,6 +35,7 @@ export function AgendaEntry({
   edit: () => void;
   expanded: boolean;
   onToggle: () => void;
+  timed?: boolean;
 }) {
   const p = usePalette();
   const done = !openAffair(a),
@@ -48,13 +50,14 @@ export function AgendaEntry({
     const current = useAssistant.getState().affairs.find((f) => f.id === a.id);
     const live = useLive.getState().agents[device]?.find((row) => row.key === a.agent);
     const latest = current && followLink(current, live);
-    if (!latest || latest.params.event !== link?.params.event) {
+    if (!latest || latest.params.agent !== link?.params.agent || latest.params.session !== link.params.session ||
+        latest.params.event !== link.params.event) {
       Alert.alert("跟进有变化", "请先核对最新进展和原会话。");
       return;
     }
     router.push({ pathname: "/conversation", params: latest.params });
   };
-  const when = a.dueAt && !follow ? shortTime(a.dueAt, now) : "";
+  const when = a.dueAt && !follow && !timed ? shortTime(a.dueAt, now) : "";
   const sub = follow
     ? [a.target?.startsWith(a.project + " · ") ? undefined : a.project, a.target]
         .filter(Boolean)
@@ -74,6 +77,8 @@ export function AgendaEntry({
           : "提醒";
   const title = a.text === "观察原会话，等明确结论或需要决定的问题" && sub ? sub : a.text;
   const agreement = followSchedule(a, now);
+  const reached = timed && !!a.dueAt && a.dueAt <= now;
+  const showStatus = follow || paused || done || decision || !!when || (timed && (expanded || a.kind === "todo" || reached));
   const resume = () => {
     if (paused && a.takeover)
       Alert.alert("从现在继续观察？", "电脑上已有新一轮对话。我会从最新原话开始观察，只看以后的更新。", [
@@ -90,14 +95,17 @@ export function AgendaEntry({
     ]);
   };
   return (
-    <View style={{ paddingHorizontal: 4, paddingVertical: 5 }}>
+    <View>
       <Pressable
         onPress={onToggle}
         accessibilityRole="button"
         accessibilityState={{ expanded }}
-        style={({ pressed }) => ({ paddingVertical: 10, flexDirection: "row", gap: 11, opacity: pressed ? 0.62 : 1 })}
+        style={({ pressed }) => ({ minHeight: 52, paddingVertical: 14, flexDirection: "row", gap: 12, opacity: pressed ? 0.62 : 1 })}
       >
-        <View style={{ paddingTop: 2 }}>
+        {timed && a.dueAt ? (
+          <Text style={{ fontSize: 17, lineHeight: 24, color: p.accentText, fontFamily: fonts.bodyBold,
+            fontVariant: ["tabular-nums"] }}>{shortTime(a.dueAt, now)}</Text>
+        ) : <View style={{ paddingTop: 2 }}>
           <CuteIcon
             name={
               done
@@ -116,33 +124,30 @@ export function AgendaEntry({
             color={decision ? p.error : done ? p.faint : follow ? p.skyText : p.accentText}
             strokeWidth={1.8}
           />
-        </View>
-        <View style={{ flex: 1, gap: 6 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text
-              numberOfLines={expanded ? undefined : 1}
-              style={{
-                flex: 1,
-                color: decision ? p.error : follow ? p.skyText : p.accentText,
-                fontSize: 13,
-                fontFamily: fonts.bodySemi,
-              }}
-            >
-              {status}
-              {sub && title !== sub ? " · " + sub : ""}
-            </Text>
-            {!!when ? (
-              <Text style={{ fontSize: 13, fontFamily: fonts.bodySemi, color: p.muted }}>{when}</Text>
-            ) : null}
-            <CuteIcon name={expanded ? "chevronDown" : "chevronRight"} color={p.faint} size={15} />
-          </View>
+        </View>}
+        <View style={{ flex: 1, gap: 4 }}>
           <Text
             selectable={expanded}
-            numberOfLines={expanded ? undefined : 2}
-            style={{ fontSize: 16, fontFamily: fonts.bodySemi, color: done ? p.muted : p.ink, lineHeight: 23 }}
+            numberOfLines={expanded ? undefined : 3}
+            style={{ fontSize: 17, fontFamily: fonts.bodyBold, color: done ? p.muted : p.ink, lineHeight: 24 }}
           >
             {title}
           </Text>
+          {showStatus ? (
+            <Text
+              numberOfLines={expanded ? undefined : 2}
+              style={{
+                color: decision ? p.error : follow ? p.skyText : p.muted,
+                fontSize: 14,
+                lineHeight: 21,
+                fontFamily: fonts.bodySemi,
+              }}
+            >
+              {when ? when + " · " : ""}
+              {reached ? "已到时间 · " : ""}{status}
+              {sub && title !== sub ? " · " + sub : ""}
+            </Text>
+          ) : null}
           {agreement ? (
             <Text style={{ color: paused || done ? p.muted : p.skyText, fontSize: 14, lineHeight: 21 }}>{agreement}</Text>
           ) : null}
@@ -171,10 +176,13 @@ export function AgendaEntry({
             </Text>
           ) : null}
         </View>
+        <View style={{ paddingTop: 4 }}>
+          <CuteIcon name={expanded ? "chevronDown" : "chevronRight"} color={p.faint} size={16} />
+        </View>
       </Pressable>
       {expanded || decision ? (
         <View
-          style={{ marginLeft: 24, flexDirection: "row", flexWrap: "wrap", alignItems: "center", paddingBottom: 4 }}
+          style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", paddingBottom: 6 }}
         >
           {link ? (
             <Button compact onPress={detail} textColor={p.skyText}>
@@ -186,31 +194,27 @@ export function AgendaEntry({
           {!done && expanded ? (
             <>
               <Button compact onPress={edit} disabled={busy}>
-                  {a.dueAt ? "改期" : follow ? "约汇报" : "加提醒"}
+                {a.dueAt ? "改期" : follow ? "约汇报" : "加提醒"}
               </Button>
               <Button compact onPress={resume} disabled={busy}>
                 {paused ? a.takeover ? "继续观察" : "继续" : "暂停"}
               </Button>
-              {expanded ? (
-                <>
-                  <Button compact onPress={finish} disabled={busy}>
-                    {follow ? "结束跟进" : "完成"}
-                  </Button>
-                  <Button
-                    compact
-                    disabled={busy}
-                    textColor={p.muted}
-                    onPress={() =>
-                      Alert.alert("收回这件事？", checking ? "我会停止跟进。电脑上已经提交的请求仍可能送达。" : "收回后将停止这条事务的提醒。已经发出的原文会保留。", [
-                        { text: "返回", style: "cancel" },
-                        { text: "收回", onPress: () => act({ op: "cancel", id: a.id }) },
-                      ])
-                    }
-                  >
-                    收回
-                  </Button>
-                </>
-              ) : null}
+              <Button compact onPress={finish} disabled={busy}>
+                {follow ? "结束跟进" : "完成"}
+              </Button>
+              <Button
+                compact
+                disabled={busy}
+                textColor={p.muted}
+                onPress={() =>
+                  Alert.alert("收回这件事？", checking ? "我会停止跟进。电脑上已经提交的请求仍可能送达。" : "收回后将停止这条事务的提醒。已经发出的原文会保留。", [
+                    { text: "返回", style: "cancel" },
+                    { text: "收回", onPress: () => act({ op: "cancel", id: a.id }) },
+                  ])
+                }
+              >
+                收回
+              </Button>
             </>
           ) : a.state === "done" && a.kind === "reminder" ? (
             <>
@@ -221,7 +225,7 @@ export function AgendaEntry({
               >
                 10 分钟后再提醒
               </Button>
-              <Button compact onPress={edit}>
+              <Button compact onPress={edit} disabled={busy}>
                 改期
               </Button>
             </>

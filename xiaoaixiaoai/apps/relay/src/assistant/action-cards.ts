@@ -236,7 +236,9 @@ export class ActionCards {
     if (act.kind === "supervise") {
       const target = act.agent && this.ports.agentByKey(act.agent);
       const draft = act.supervisionDraft;
+      const previous = this.ports.supervisions().find(s => s.agent === act.agent && s.expiresAt > this.ports.now());
       if (!target || !draft || !act.grantVersion || draft.grantVersion !== act.grantVersion ||
+          previous?.id !== act.replacesSupervisionId ||
           this.drafts.get(act) !== JSON.stringify(act) || !this.ports.matchesSupervision(draft, target) ||
           !this.ports.permissions.check(target, "read", act.grantVersion) ||
           !this.ports.permissions.check(target, "notify", act.grantVersion))
