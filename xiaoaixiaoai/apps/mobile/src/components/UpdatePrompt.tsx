@@ -8,7 +8,6 @@ import { Button, Dialog, Portal, Text } from "react-native-paper";
 import { router } from "expo-router";
 import { checkForUpdate, currentVersion, downloadUpdate, useNewRelease, useUpdate } from "../lib/update";
 import { useSettings } from "../lib/store";
-import { checkForOta } from "../lib/ota";
 import { Mascot } from "./Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -19,18 +18,14 @@ export function UpdatePrompt() {
   const phase = useUpdate((s) => s.phase);
   const prompted = useSettings((s) => s.updatePrompted);
   const server = useSettings((s) => s.hydrated && s.deviceId ? s.server : null);
+  const device = useSettings((s) => s.deviceId);
 
   useEffect(() => {
-    void checkForOta();
-    const sub = AppState.addEventListener("change", (st) => st === "active" && void checkForOta());
-    return () => sub.remove();
-  }, [server]);
-
-  useEffect(() => {
+    if (!server || !device) return;
     void checkForUpdate();
     const sub = AppState.addEventListener("change", (st) => st === "active" && void checkForUpdate());
     return () => sub.remove();
-  }, []);
+  }, [server, device]);
 
   const visible = !!release && phase === "available" && prompted !== release.version;
   const close = () => release && useSettings.getState().set({ updatePrompted: release.version });
@@ -41,10 +36,10 @@ export function UpdatePrompt() {
         <View style={{ alignItems: "center", paddingTop: space.lg }}>
           <Mascot mood="hello" size={72} />
         </View>
-        <Dialog.Title style={{ fontFamily: fonts.cute, color: p.ink, textAlign: "center" }}>有新版本啦</Dialog.Title>
+        <Dialog.Title style={{ fontFamily: fonts.cute, color: p.ink, textAlign: "center" }}>需要更新安装包</Dialog.Title>
         <Dialog.Content style={{ gap: space.sm }}>
           <Text style={{ color: p.muted, lineHeight: 22, textAlign: "center" }}>
-            小爱小爱 v{release?.version} 已经发布，你现在用的是 v{currentVersion()}。
+            当前安装包 v{currentVersion()} 无法通过热更新获得这次的新功能，需要安装 v{release?.version}。
           </Text>
           {release?.notes ? (
             <Text numberOfLines={4} style={{ color: p.faint, fontSize: 13, lineHeight: 19, textAlign: "center" }}>
@@ -64,7 +59,7 @@ export function UpdatePrompt() {
               void downloadUpdate();
             }}
           >
-            现在更新
+            下载安装包
           </Button>
         </Dialog.Actions>
       </Dialog>

@@ -1,14 +1,8 @@
 import type { Affair, Agent, AssistantItem, ConvEvent, Delivery } from "@xiaoaixiaoai/protocol";
 import type { Pending } from "./manual-request";
 
-export function sameOrigin(a: Agent, origin: NonNullable<Affair["origin"]>) {
-  return (
-    origin.device === a.deviceId &&
-    origin.harness === a.harness &&
-    origin.cwd === a.cwd &&
-    origin.where === a.where
-  );
-}
+import { sameOrigin } from "../../../../packages/protocol/src/visibility.ts";
+export { sameOrigin };
 
 /** One exact, complete user turn. Repeated text, duplicate user records or
  * an unconfirmed submission never become evidence of who sent it. */

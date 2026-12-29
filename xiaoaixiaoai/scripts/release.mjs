@@ -37,7 +37,7 @@ Options:
   --prebuild            Force expo prebuild --platform android --no-install
   --ota                 Also sign and publish a compatible Expo update with the APK
   --ota-only            Sign JS/assets for an existing APK, without git, APK or service changes
-  --build-web           Rebuild apps/web/dist before packing the server tarball
+  --build-web           Build both Web entries (automatic with every server archive)
   --no-apk              Skip Android APK build and upload
   --no-tarball          Skip server/hostd tarball pack and upload
   --refresh-downloads <apk-sha256>
@@ -146,6 +146,7 @@ export function detectAutoTestScope(changedFiles) {
       f.startsWith("packages/") ||
       f.startsWith("apps/hostd/") ||
       f.startsWith("apps/relay/") ||
+      f.startsWith("apps/web/") ||
       f.startsWith("scripts/") ||
       f === "package.json" ||
       f === "pnpm-lock.yaml"
@@ -234,7 +235,7 @@ export function parseReleaseArgs(argv) {
     ota,
     otaOnly,
     prebuild: values.prebuild || values.ota,
-    buildWeb: values["build-web"],
+    buildWeb: values["build-web"] || (!otaOnly && !values["no-tarball"]),
     buildApk: !otaOnly && !values["no-apk"],
     buildTarball: !otaOnly && !values["no-tarball"],
     skipGit: otaOnly || values["skip-git"],
@@ -427,6 +428,7 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
       "XIAOAI_TEST_SCOPE/u",
       "XIAOAI_BUILD_APK/u",
       "XIAOAI_BUILD_OTA/u",
+      "XIAOAI_READ_RUNTIMES/u",
       "XIAOAI_OTA_ORIGIN/u",
       "XIAOAI_WSL_OTA_KEY/u",
       "XIAOAI_REFRESH_APK_SHA256/u",
@@ -458,6 +460,7 @@ function wslWorkerEnv(opts, env, resolvedTestScope, effectiveVersionCode) {
     XIAOAI_TEST_SCOPE: resolvedTestScope,
     XIAOAI_BUILD_APK: opts.buildApk ? "1" : "0",
     XIAOAI_BUILD_OTA: opts.ota ? "1" : "0",
+    XIAOAI_READ_RUNTIMES: opts.mode === "publish" && !opts.skipRelay && opts.ota ? "1" : "0",
     XIAOAI_OTA_ORIGIN: env.XIAOAI_OTA_ORIGIN ?? "",
     XIAOAI_WSL_OTA_KEY: env.XIAOAI_WSL_OTA_KEY ?? "",
     XIAOAI_REFRESH_APK_SHA256: opts.refresh ?? "",
@@ -514,7 +517,7 @@ function commitTagAndPush(opts, env, gitInfo) {
       console.log("==> No staged tracked changes to commit; tagging current HEAD");
     }
     const tag = `v${opts.version}`;
-    runSyncChecked("git", ["-C", REPO_ROOT, "tag", "-f", tag]);
+    runSyncChecked("git", ["-C", REPO_ROOT, "tag", tag]);
 
     const gitEnv = { ...process.env };
     if (env.XIAOAI_GIT_PROXY) {
@@ -522,7 +525,7 @@ function commitTagAndPush(opts, env, gitInfo) {
       gitEnv.HTTPS_PROXY = env.XIAOAI_GIT_PROXY;
     }
     runSyncChecked("git", ["-C", REPO_ROOT, "push", "origin", branch], { env: gitEnv });
-    runSyncChecked("git", ["-C", REPO_ROOT, "push", "-f", "origin", tag], { env: gitEnv });
+    runSyncChecked("git", ["-C", REPO_ROOT, "push", "origin", tag], { env: gitEnv });
   }
 }
 
@@ -552,7 +555,7 @@ async function upgradeWindowsHostd(opts, env, tarPath, log) {
     log(`Windows hostd CLI not found at ${cmdPath}; skipping Windows update.`);
     return;
   }
-  await runAsyncTagged("win-hostd", "cmd.exe", ["/c", cmdPath, "update", "--from", tarPath, "--no-restart"]);
+  await runAsyncTagged("win-hostd", "cmd.exe", ["/c", cmdPath, "update", "--from", tarPath]);
   await runAsyncTagged("win-hostd", "cmd.exe", ["/c", cmdPath, "version"]);
 
   const bridgeUrl = env.XIAOAI_LOCAL_BRIDGE_HEALTH_URL;
@@ -565,7 +568,7 @@ async function upgradeWindowsHostd(opts, env, tarPath, log) {
       log(`Local desktop bridge not reachable at ${bridgeUrl}`);
     }
   }
-  log(`Note: if an elevated background Windows hostd service is running, run 'xiaoaixiaoai service restart' in an admin shell when convenient.`);
+  await runAsyncTagged("win-hostd", "cmd.exe", ["/c", cmdPath, "service", "status"]);
 }
 
 /** Run the release pipeline according to parsed options. */
@@ -577,9 +580,25 @@ export async function main(argv = process.argv.slice(2)) {
   }
 
   const { env, loadedFiles } = loadReleaseEnv(PROJECT_ROOT, { envFile: opts.envFile });
+  // A regular stable APK release with a configured OTA origin must use the same
+  // runtime inventory as an OTA-only release, even without an explicit --ota.
+  if (env.XIAOAI_OTA_ORIGIN && opts.targetMode === "publish" && opts.buildApk &&
+      !opts.skipRelay && !opts.refresh && /^\d+\.\d+\.\d+$/.test(opts.version)) {
+    opts.ota = true;
+    opts.prebuild = true;
+  }
   const validation = validatePlan(opts, env);
   const effectiveVersionCode = readEffectiveVersionCode(opts);
   const gitInfo = readGitRepoInfo();
+  if (opts.otaOnly && opts.mode === "publish") {
+    // Compare committed changes too. A phone-only fix can reuse a published
+    // runtime, but shared changes must ship with their browser and relay peers.
+    const shared = ["apps/web", "apps/relay", "apps/hostd", "packages", "apps/mobile/assets/brand"];
+    const changes = runCapture("git", ["diff", "--quiet", "v" + opts.version, "--", ...shared], { cwd: PROJECT_ROOT });
+    const added = runCapture("git", ["ls-files", "--others", "--exclude-standard", "--", ...shared], { cwd: PROJECT_ROOT });
+    if (changes.status !== 0 || added.status !== 0 || added.stdout.trim())
+      throw Error("Cannot verify unchanged shared clients at this tag. Use a full release for cross-client changes.");
+  }
   const resolvedTestScope = opts.tests === "auto" ? (opts.ota ? "all" : detectAutoTestScope(gitInfo.changed)) : opts.tests;
 
   console.log(`Release plan: mode=${opts.mode} version=${opts.version} (versionCode=${effectiveVersionCode}) tests=${resolvedTestScope} (requested=${opts.tests})`);
@@ -596,6 +615,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (opts.mode === "dry-run") {
     console.log("Dry-run checks passed. Planned artifacts:");
+    if (opts.buildWeb) console.log("  - desktop + workbench + surfaces.json");
     if (opts.buildApk) console.log(`  - ${apkPath}`);
     if (opts.buildTarball) console.log(`  - ${tarPath}`);
     if (!opts.otaOnly) console.log(`  - ${sumsPath}`);

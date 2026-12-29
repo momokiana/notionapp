@@ -49,6 +49,7 @@ import { isAstraModel, makeLlm, type Llm, type LlmProvider, type LlmTarget } fro
 import { ModelConfigService } from "./assistant/model-config.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
 import { EventLog, levelsFrom, parseSince, redact, type EventInput } from "./eventlog.ts";
+import { workspace, WorkspaceChanges } from "./workspace.ts";
 import { adminPage } from "./admin.ts";
 import {
   buildDiagnosticsBundle,
@@ -165,6 +166,7 @@ export class Relay {
   private agents = new Map<string, Agent[]>();
   private pending = new Map<string, Pending>();
   private streams = new Map<string, StreamPending>();
+  private changes = new WorkspaceChanges();
   private seq = 0;
   private pairFails = new Map<string, { n: number; since: number }>();
   private joins = new Map<string, Join>();
@@ -262,6 +264,7 @@ export class Relay {
   private closing = false;
 
   async close(): Promise<void> {
+    this.changes.invalidate();
     // Sockets report their close after the store is gone; they have nothing left to record.
     this.closing = true;
     clearInterval(this.heartbeat);
@@ -347,7 +350,7 @@ export class Relay {
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'",
       });
       res.end(req.method === "HEAD" ? undefined : adminPage());
       return;
@@ -617,6 +620,12 @@ export class Relay {
       }
     }
 
+    if (req.method === "GET" && path === "/v1/admin/changes") {
+      if (auth !== "admin") return sendError(res, 401, "unauthorized", "需要管理员令牌");
+      this.changes.watch(res, url.searchParams.get("since"), revision => sendJson(res, 200, { revision, version: VERSION }));
+      return;
+    }
+
     if (req.method === "GET" && path === "/v1/admin/overview") {
       if (auth !== "admin") {
         sendError(res, 401, "unauthorized", "需要管理员令牌");
@@ -796,7 +805,7 @@ export class Relay {
     const headers: Record<string, string> = {
       "Content-Type": mime[ext] ?? "application/octet-stream",
       "Content-Length": String(st.size),
-      "Cache-Control": isHtml ? "no-store" : isHashedAsset ? "public, max-age=31536000, immutable" : "public, max-age=3600",
+      "Cache-Control": isHtml || cleanRel === "workbench.js" || cleanRel === "surfaces.json" ? "no-store" : isHashedAsset ? "public, max-age=31536000, immutable" : "public, max-age=3600",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
     };
@@ -976,6 +985,10 @@ export class Relay {
     // Pairing can be revoked during a slow body upload. Revalidate before dispatch.
     if (!this.assistant.permissions.owner(asker.id)) {
       sendError(res, 401, "unauthorized", "手机授权已失效。");
+      return;
+    }
+    if (req.method === "GET" && path === "/v1/assistant/workspace") {
+      sendJson(res, 200, { ...workspace(this.assistant.state(asker.id), this.devices(), this.allAgents(), Date.now()), release: VERSION });
       return;
     }
     if (req.method === "GET" && path === "/v1/assistant") {
@@ -1623,6 +1636,7 @@ export class Relay {
   }
 
   private toViewers(frame: ServerFrame): void {
+    if (frame.type !== "assistant_speech") this.changes.invalidate();
     const data = JSON.stringify(frame);
     for (const c of this.conns.values()) {
       if (c.device.kind === "viewer" && c.ws.readyState === WebSocket.OPEN) c.ws.send(data);
@@ -2107,6 +2121,7 @@ export class Relay {
   }
 
   private broadcast(frame: ServerFrame, exceptId?: string): void {
+    if (frame.type === "device" || frame.type === "device_removed" || frame.type === "agents") this.changes.invalidate();
     const data = JSON.stringify(frame);
     for (const c of this.conns.values()) {
       if (c.device.id !== exceptId && c.ws.readyState === WebSocket.OPEN) c.ws.send(data);

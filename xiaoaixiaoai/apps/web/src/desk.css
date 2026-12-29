@@ -1,0 +1,89 @@
+.embedded { background: var(--page); }
+.brand-group small,.desk small,.desk time { color:var(--faint); font-size:12px; font-variant-numeric:tabular-nums }
+.nav-tab b { border-radius:20px; background:var(--accent-text); color:var(--surface); padding:1px 6px; font-size:11px }
+.chat-pane { min-width:0; background:color-mix(in srgb,var(--surface) 35%,transparent) }
+.companion,.desk-intro {
+  display:flex; flex:none; align-items:center; position:relative; isolation:isolate; overflow:hidden;
+  background:linear-gradient(107deg,var(--sky-bg),var(--surface) 56%,var(--accent-bg)); gap:14px; padding:12px 24px;
+}
+.companion::before,.desk-intro::before {
+  content:""; position:absolute; inset:0; pointer-events:none; z-index:-1; opacity:.55;
+  background:radial-gradient(ellipse closest-side,transparent 97%,var(--surface) 98%,transparent 99%) 86% 35% / 460px 140px no-repeat,
+    radial-gradient(circle,var(--surface) 1px,transparent 1.5px) 0 0/17px 17px; mask-image:linear-gradient(to left,#000,transparent 65%);
+}
+.portrait { border:2px solid var(--surface); border-radius:50%; width:48px; height:48px; padding:0; overflow:hidden; flex:none; box-shadow:0 3px 9px var(--shadow) }
+.portrait img { object-fit:cover; width:100%; height:100%; display:block; object-position:center 26% }
+.signal { flex:1; min-width:0; font-size:14px }
+.signal p,.desk-intro p { margin:5px 0 0; color:var(--muted); font-size:14px }
+.signal strong::before { content:"✦"; color:var(--primary-strong); margin-right:6px }
+.expanded .portrait { width:clamp(80px,22%,160px); height:clamp(88px,19vh,168px); border-radius:32px 32px 32px 7px }
+.expanded strong { font-size:20px }
+.snow,.desk-intro img { width:66px; height:56px; object-fit:contain; flex:none }
+.lead { color:var(--ink); max-width:100%; display:flex; align-items:center; gap:9px; padding:6px 0 0; background:none; border:0; font-size:13px; text-align:left }
+.lead b { color:var(--accent-text); white-space:nowrap }
+.lead span:first-of-type { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.lead:hover span { text-decoration:underline }
+.desk { flex:1; min-height:0; overflow:auto; padding:clamp(12px,2vw,30px); background:linear-gradient(175deg,var(--page),var(--page-bottom)) }
+.paper { width:100%; max-width:875px; margin:0 auto 40px; line-height:1.65; font-size:14px; overflow-wrap:anywhere }
+.desk-intro { padding:22px 24px; justify-content:space-between; border-radius:22px 22px 22px 5px; border:1px solid var(--surface); margin-bottom:14px }
+.desk-intro h2 { font-size:23px; letter-spacing:.03em; margin:0; line-height:1.4 }
+.desk-intro img { width:100px; height:76px }
+.paper article { background:var(--surface); border:1px solid var(--divider); border-radius:18px; padding:17px 21px; margin:12px 0 }
+.paper article.attention { border-left:4px solid var(--primary-strong); padding-left:18px }
+.paper .byline { display:flex; flex-wrap:wrap; align-items:center; gap:10px; font-size:12px; color:var(--sky-text) }
+.byline strong,.decision,.paper .warning { color:var(--accent-text); background:var(--accent-bg); border-radius:8px; padding:3px 9px }
+.byline time { margin-left:auto }
+.paper h3 { margin:8px 0 4px; font-size:16px }
+.paper article p,.paper blockquote { white-space:pre-wrap; margin:6px 0 }
+.paper .warning { color:var(--warn); background:var(--warn-bg) }
+.paper details { margin:10px 0; font-size:13px; color:var(--muted) }
+.paper summary { cursor:pointer; color:var(--sky-text); font-weight:600 }
+.paper .trail { margin:14px 4px; padding-left:20px; border-left:1px dashed var(--outline) }
+.trail li { padding:0 0 8px; list-style-type:circle }
+.paper blockquote { border-left:3px solid var(--lavender); padding:6px 12px; background:var(--surface-2) }
+.desk-actions,.desk-actions form { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+.desk-actions:not(:empty) { margin-top:12px }
+.desk-actions button,.desk input,.sync-error button { background:var(--surface-2); border:1px solid var(--divider); padding:6px 13px; border-radius:12px; font-size:13px; min-height:34px; max-width:100% }
+.desk-actions [aria-pressed=true],.desk-actions button:hover { background:var(--accent-bg); color:var(--accent-text); border-color:var(--primary); font-weight:600 }
+.desk input[name=entry] { flex:1; min-width:min(222px,100%); background:var(--surface) }
+.desk input:focus,.desk-actions button:focus-visible { outline:2px solid var(--primary-strong) }
+.desk-actions.filters { margin-bottom:18px }
+.empty { padding:46px; text-align:center; color:var(--muted) }
+.sync-error { text-align:center; font-size:13px; padding:7px; color:var(--error); background:var(--error-bg) }
+.messages-scroll { overflow-anchor:none }
+.msg-row.assistant .bubble { background:var(--surface); border-radius:5px 20px 20px 20px; line-height:1.75 }
+.msg-row.user .bubble { border-radius:20px 5px 20px 20px; line-height:1.65 }
+.messages-scroll .bubble { overflow-wrap:anywhere }
+.composer-box { border-radius:22px; box-shadow:0 4px 24px var(--shadow) }
+.composer-box:focus-within { border-color:var(--primary-strong) }
+.side-switch.mini-btn { display:none }
+@media(max-width:1170px) {
+  .topbar { flex-wrap:wrap; height:auto; gap:8px; padding:9px 14px }
+  .nav-tabs { order:3; width:100%; overflow:auto; flex-shrink:0 }
+  .nav-tab { flex:none }
+}
+@media(max-width:840px) {
+  .sidebar:not(.shown) { display:none }
+  .sidebar.shown { width:100% }
+  .sidebar.shown + .main-split { display:none }
+  .side-switch.mini-btn { display:inline-flex }
+  .companion { padding:10px 14px; gap:10px }
+  .companion .snow,.desk-intro img,.pane-header .icon-btn.active[title*="已配对"] { display:none }
+  .topbar-actions { flex-wrap:wrap }
+  .desk { padding:10px }
+  .pane-header { flex-wrap:wrap; gap:6px; height:auto; padding:8px }
+  .desk-intro { padding:15px 18px }
+  .desk-intro h2 { font-size:20px }
+  .desk-actions button { padding:6px 10px }
+  .notice-card { flex-wrap:wrap }
+}
+
+.nav-tabs .nav-tab { white-space:nowrap; flex:0 0 auto }
+@media(max-width:600px) {
+  .nav-tabs .nav-tab { padding:7px 9px }
+  .topbar .brand-group small { display:none }
+  .topbar { padding:7px 10px }
+  .embedded .topbar .brand-group { display:none }
+  .embedded .nav-tabs { justify-content:center }
+  .companion .signal { font-size:13px }
+}

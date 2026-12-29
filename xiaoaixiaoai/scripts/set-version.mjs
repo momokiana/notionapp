@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Write one version everywhere it has to be spelled out:
 //   package.json (root)        what the relay and the host CLI report (the source of truth)
-//   packages/*, apps/relay, apps/hostd package.json   kept in step
+//   packages/*, apps/relay, apps/hostd, apps/web package.json   kept in step
 //   apps/mobile/app.json       expo.version; plugins/withAndroidBuild.js derives the Android
 //                              versionCode from it (1.2.3 -> 1002003) at prebuild
 // Usage: node scripts/set-version.mjs 1.2.3        (a leading "v" is dropped)
@@ -40,7 +40,7 @@ function stampPackage(file) {
 stampPackage(join(root, "package.json"));
 for (const dir of ["packages", "apps"]) {
   for (const name of readdirSync(join(root, dir))) {
-    if (dir === "apps" && name !== "relay" && name !== "hostd") continue;
+    if (dir === "apps" && !["relay", "hostd", "web"].includes(name)) continue;
     stampPackage(join(root, dir, name, "package.json"));
   }
 }

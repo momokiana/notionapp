@@ -68,7 +68,7 @@ export class RelaySocket {
         type: "hello",
         version: PROTOCOL_VERSION,
         platform: "web-desktop",
-        appVersion: "0.3.5",
+        appVersion: __RELEASE__,
       };
       ws.send(JSON.stringify(hello));
     };

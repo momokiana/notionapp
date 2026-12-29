@@ -53,9 +53,7 @@ interface SettingsState {
   alertFollow: boolean;
   /** Whether the notification permission was asked once already. */
   alertsAsked: boolean;
-  /** In-app update: last check, what it found, and the version the one-time prompt was shown for. */
-  updateCheckedAt: number;
-  updateRelease: ReleaseInfo | null;
+  /** Remember dismissals only. Installation eligibility must come from a fresh paired check. */
   updatePrompted: string | null;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
@@ -85,12 +83,10 @@ export const useSettings = create<SettingsState>()(
       alertProgress: false,
       alertFollow: true,
       alertsAsked: false,
-      updateCheckedAt: 0,
-      updateRelease: null,
       updatePrompted: null,
       hydrated: false,
       set: (patch) => set((s) => ({ ...patch, ...((patch.server !== undefined && patch.server !== s.server) ||
-        (patch.deviceId !== undefined && patch.deviceId !== s.deviceId) ? { dshFollows: null } : {}) })),
+        (patch.deviceId !== undefined && patch.deviceId !== s.deviceId) ? { dshFollows: null, updatePrompted: null } : {}) })),
       signOut: () =>
         set((s) => ({
           server: null,
@@ -98,17 +94,23 @@ export const useSettings = create<SettingsState>()(
           deviceName: null,
           hostFilter: null,
           dshFollows: null,
+          updatePrompted: null,
           lastServer: s.server && !s.server.startsWith("mock://") ? s.server : s.lastServer,
         })),
     }),
     {
       name: "xiaoaixiaoai.settings",
-      version: 2,
+      version: 3,
       migrate: (persisted: unknown, version) => {
         if (!persisted || typeof persisted !== "object") return persisted as SettingsState;
         const next = { ...(persisted as Record<string, unknown>) };
         // Prior versions defaulted alertProgress=true, flooding phones with step-by-step progress notices.
         if (version < 2) next.alertProgress = false;
+        if (version < 3) {
+          delete next.updateRelease;
+          delete next.updateCheckedAt;
+          next.updatePrompted = null;
+        }
         return next as unknown as SettingsState;
       },
       storage: createJSONStorage(() => AsyncStorage),

@@ -1,5 +1,6 @@
-import { assistantDraftPassage, type Agent, type AgentGrant, type AssistantDraftSuggestion, type AssistantItem, type AssistantState } from "@xiaoaixiaoai/protocol";
-import { sameOrigin } from "./original-author.ts";
+import { assistantDraftPassage, type AssistantDraftSuggestion, type AssistantItem, type AssistantState } from "@xiaoaixiaoai/protocol";
+import { grantPresent } from "../../../../packages/protocol/src/visibility.ts";
+export { grantPresent };
 import { viewerSends } from "./assistant-sync.ts";
 
 type Snapshot = Pick<AssistantState, "items" | "visibleSends" | "grants" | "draftSuggestions">;
@@ -56,14 +57,6 @@ export function currentSuggestions(s: Snapshot, deviceId: string | null) {
         !hasBasis(source, item, s)) return [marker];
     return [row];
   });
-}
-
-export function grantPresent(grant: AgentGrant, agents?: readonly Agent[]) {
-  const target = grant.target;
-  const matches = agents?.filter(agent => agent.key === target.agent);
-  const agent = matches?.[0];
-  return matches?.length === 1 && !!agent && !agent.isShell && agent.sessionKey === target.session &&
-    sameOrigin(agent, target);
 }
 
 /** A separate original session can also have supplied the suggestion.

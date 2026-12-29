@@ -1,8 +1,13 @@
+import { useWorkspace, type Workbench } from "./lib/workspace";
+import { ActivityCenter } from "./components/ActivityCenter";
+import { Companion } from "./components/Companion";
+import { Daybook } from "./components/Daybook";
+import { ChatHistory } from "./components/ChatHistory";
+import { currentReplyQuote } from "../../../packages/protocol/src/chat-presentation.ts";
+import { formatQuotedMessage, type ReplyQuote } from "../../../packages/protocol/src/quote.ts";
+import avatar from "../../mobile/assets/brand/aimisi-avatar.png";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  assistantPassageLabel,
-  assistantReplyLabel,
-  assistantReplyParts,
   effectiveAgentStatus,
   STATUS_ORDER,
   type Agent,
@@ -10,7 +15,6 @@ import {
   type AssistantItem,
   type AssistantMemoryItem,
   type AssistantPersonaConfig,
-  type AssistantState,
   type Device,
   type LedgerState,
   type PersonaPresetSummary,
@@ -22,7 +26,6 @@ import {
   BookHeart,
   Check,
   Copy,
-  CornerUpLeft,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -45,15 +48,13 @@ import { createRelayApi, loadAuth, saveAuth, type StoredAuth } from "./lib/api";
 import { base64ToBytes, PcmStreamPlayer, VoiceNoteRecorder, WebLiveCall, type LiveCallSnapshot } from "./lib/audio";
 import { RelaySocket, type WsStatus } from "./lib/relay-ws";
 import { AgentInspector } from "./components/AgentInspector";
-import { ArtworkGallery } from "./components/ArtworkGallery";
 import { CallOverlay } from "./components/CallOverlay";
 import { LedgerView } from "./components/LedgerView";
 import { LoginView } from "./components/LoginView";
-import { Markdown } from "./components/Markdown";
 import { MemoryProfileView } from "./components/MemoryProfileView";
 import { NewSessionModal } from "./components/NewSessionModal";
 
-type NavTab = "console" | "ledger" | "memory";
+type NavTab = "activity" | "agenda" | "console" | "ledger" | "memory";
 type StatusFilter = "all" | "blocked" | "working" | "done" | "idle";
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
@@ -63,41 +64,6 @@ const STATUS_LABEL: Record<AgentStatus, string> = {
   idle: "空闲",
   unknown: "未知",
 };
-
-const ACTION_STATE_LABEL: Record<string, string> = {
-  pending: "等你确认",
-  running: "正在执行",
-  done: "已完成",
-  cancelled: "已取消",
-  failed: "失败了",
-  expired: "已作废",
-};
-
-const VERDICT_LABELS: Record<string, string> = {
-  ok: "已跑通",
-  partial: "部分完成",
-  review: "待验收",
-  working: "阶段进展",
-  decide: "等你拍板",
-  failed: "报错卡住",
-  quota: "限流停机",
-  stopped: "中途停下",
-  reminder: "提醒",
-};
-
-function noticeVerdictMeta(n?: AssistantItem["notice"]): { key: string; label: string; subject: string } {
-  if (!n) return { key: "reminder", label: "进展汇报", subject: "进度通知" };
-  const key = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "progress" ? "working" : "reminder");
-  const label = n.stage?.trim() || (!n.verdict && n.kind === "done" ? "本轮结束" : VERDICT_LABELS[key]) || "进展汇报";
-  const parts = n.title.split(" · ");
-  const subject = parts.length > 1 ? parts[0]! : n.title || "进展汇报";
-  return { key, label, subject };
-}
-
-function fmtClock(ts: number): string {
-  const d = new Date(ts);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
 
 function fmtRel(ts: number): string {
   const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -155,8 +121,8 @@ class ViewErrorBoundary extends React.Component<
   }
 }
 
-export function App() {
-  const [auth, setAuth] = useState<StoredAuth | null>(() => loadAuth());
+export function App({ workbench }: { workbench?: Workbench } = {}) {
+  const [auth, setAuth] = useState<StoredAuth | null>(() => workbench?.auth ?? loadAuth());
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     const saved = localStorage.getItem("xiaoaixiaoai.web.theme");
     if (saved === "dark" || saved === "light") return saved;
@@ -166,14 +132,26 @@ export function App() {
   const [wsStatus, setWsStatus] = useState<WsStatus>("disconnected");
   const [devices, setDevices] = useState<Device[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [assistant, setAssistant] = useState<AssistantState | null>(null);
+  const [focus, setFocus] = useState<string>();
+  const [side, setSide] = useState(false);
+  const [jump, setJump] = useState<string>();
   const [busyLabel, setBusyLabel] = useState<string | undefined>(undefined);
   const [profile, setProfile] = useState<AssistantPersonaConfig | null>(null);
   const [presets, setPresets] = useState<PersonaPresetSummary[]>([]);
   const [memories, setMemories] = useState<AssistantMemoryItem[]>([]);
   const [ledger, setLedger] = useState<LedgerState | null>(null);
 
-  const [selectedAgentKey, setSelectedAgentKey] = useState<string | null>(null);
+  const [selection, selectAgent] = useState<{ key: string; session?: string } | null>(null);
+  const selectedAgentKey = selection?.key;
+  const setSelectedAgentKey = (key: string | null, session?: string) => {
+    if (!key) return selectAgent(null);
+    const matches = agents.filter(a => a.key === key);
+    if (matches.length > 1 || (session && matches[0]?.sessionKey !== session)) {
+      showToast("原会话已经变化，请重新核对");
+      return;
+    }
+    selectAgent({ key, session: session ?? matches[0]?.sessionKey });
+  };
   const [agentQuery, setAgentQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [showNewSession, setShowNewSession] = useState(false);
@@ -183,7 +161,8 @@ export function App() {
 
   // Chat composer
   const [draft, setDraft] = useState("");
-  const [quote, setQuote] = useState<AssistantItem | null>(null);
+  const [quoted, choose] = useState<{ item: AssistantItem; part?: ReplyQuote } | null>(null);
+  const setQuote = (item: AssistantItem | null, part?: ReplyQuote) => choose(item ? { item, part } : null);
   const [sending, setSending] = useState(false);
 
   // Voice in chat (TTS playback + PTT voice note)
@@ -207,6 +186,21 @@ export function App() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const api = useMemo(() => (auth ? createRelayApi(auth) : null), [auth]);
 
+  const view = useWorkspace(api);
+  const { assistant, refresh: refreshAssistant } = view;
+  const source = quoted && assistant?.items.find(i => i.id === quoted.item.id && i.text === quoted.item.text &&
+    quoted.item.dialogue?.version === i.dialogue?.version && !i.dialogue?.excluded);
+  const quote = source && quoted && assistant && (!quoted.part || currentReplyQuote(quoted.part, assistant.items))
+    ? quoted.part ?? { author: assistant.settings?.name || "爱弥斯", text: source.text } : null;
+  useEffect(() => { workbench?.badge(view.count); }, [workbench, view.count]);
+  const lock = useRef(false);
+  const execute = async (operation: () => Promise<unknown>) => {
+    if (lock.current) return false;
+    lock.current = true;
+    try { await operation(); return true; }
+    catch (e) { showToast((e as Error).message); return false; }
+    finally { lock.current = false; refreshAssistant(); }
+  };
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
@@ -214,17 +208,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (workbench) return;
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("xiaoaixiaoai.web.theme", theme);
   }, [theme]);
-
-  const refreshAssistant = useCallback(async () => {
-    if (!api) return;
-    try {
-      const state = await api.getAssistant();
-      setAssistant(state);
-    } catch {}
-  }, [api]);
 
   const refreshProfileAndMemories = useCallback(
     async (q?: string) => {
@@ -257,7 +244,12 @@ export function App() {
   useEffect(() => {
     if (!auth || !api) return;
     let alive = true;
-    void refreshAssistant();
+    if (workbench) {
+      return workbench.subscribe(online => {
+        setWsStatus(online ? "connected" : "disconnected");
+        refreshAssistant(!online, online);
+      });
+    }
     void refreshProfileAndMemories();
     void refreshLedger();
     void api.warmupVoice();
@@ -266,10 +258,12 @@ export function App() {
       if (!alive) return;
       switch (frame.type) {
         case "snapshot":
+          refreshAssistant();
           setDevices(frame.devices);
           setAgents(frame.agents.filter((a) => !a.isShell));
           break;
         case "device":
+          refreshAssistant();
           setDevices((prev) => {
             const idx = prev.findIndex((d) => d.id === frame.device.id);
             if (idx >= 0) {
@@ -281,22 +275,19 @@ export function App() {
           });
           break;
         case "device_removed":
+          refreshAssistant(true);
           setDevices((prev) => prev.filter((d) => d.id !== frame.id));
           setAgents((prev) => prev.filter((a) => a.deviceId !== frame.id));
           break;
         case "agents":
+          refreshAssistant();
           setAgents((prev) => {
             const others = prev.filter((a) => a.deviceId !== frame.deviceId);
             return [...others, ...frame.agents.filter((a) => !a.isShell)];
           });
           break;
         case "assistant_item":
-          setAssistant((prev) => {
-            if (!prev) return prev;
-            const idx = prev.items.findIndex((it) => it.id === frame.item.id);
-            const items = idx >= 0 ? prev.items.map((it, i) => (i === idx ? frame.item : it)) : [...prev.items, frame.item];
-            return { ...prev, items };
-          });
+          refreshAssistant();
           if (frame.item.role === "notice" && frame.item.notice && document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
             const n = new Notification(frame.item.notice.title || "小爱小爱提醒", {
               body: frame.item.notice.body || frame.item.text,
@@ -304,20 +295,18 @@ export function App() {
             });
             n.onclick = () => {
               window.focus();
-              if (frame.item.notice?.agent) {
-                setTab("console");
-                setSelectedAgentKey(frame.item.notice.agent);
-              }
+              setTab("activity");
+              setFocus(frame.item.supervisionId);
               n.close();
             };
           }
           break;
         case "assistant_busy":
-          setAssistant((prev) => (prev ? { ...prev, busy: frame.busy } : prev));
+          refreshAssistant();
           setBusyLabel(frame.busy ? frame.label : undefined);
           break;
         case "assistant_reset":
-          void refreshAssistant();
+          refreshAssistant(true);
           break;
         case "assistant_profile":
           setProfile(frame.profile);
@@ -354,6 +343,7 @@ export function App() {
     const sock = new RelaySocket(auth, handleFrame, (st) => {
       if (!alive) return;
       setWsStatus(st);
+      refreshAssistant(true, st === "connected");
       if (st === "unauthorized") {
         showToast("登录凭证已失效，请重新配对");
         saveAuth(null);
@@ -371,13 +361,17 @@ export function App() {
       liveCallRef.current?.hangup();
       recorderRef.current?.cancel();
     };
-  }, [auth, api, refreshAssistant, refreshProfileAndMemories, refreshLedger, getPlayer, showToast]);
+  }, [auth, workbench, api, refreshAssistant, refreshProfileAndMemories, refreshLedger, getPlayer, showToast]);
 
   // Auto-scroll chat when items grow
   const itemCount = assistant?.items.length ?? 0;
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [itemCount, assistant?.busy]);
+    const end = chatEndRef.current;
+    if (!end || !itemCount) return;
+    const target = Array.from(end.parentElement!.querySelectorAll<HTMLElement>("[data-card]")).find(el => el.dataset.card === jump);
+    if (target) { target.scrollIntoView({ block: "center" }); setJump(undefined); }
+    else if (!workbench || end.offsetParent) end.parentElement!.scrollTop = end.parentElement!.scrollHeight;
+  }, [itemCount, tab, assistant?.busy]);
 
   const hosts = useMemo(() => devices.filter((d) => d.kind === "host"), [devices]);
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
@@ -416,26 +410,29 @@ export function App() {
   }, [agents]);
 
   const selectedAgent = useMemo(
-    () => (selectedAgentKey ? agents.find((a) => a.key === selectedAgentKey) ?? null : null),
-    [agents, selectedAgentKey],
+    () => (selectedAgentKey ? agents.find((a) => a.key === selectedAgentKey && (!selection?.session || a.sessionKey === selection.session)) ?? null : null),
+    [agents, selectedAgentKey, selection],
   );
 
   const assistantName = profile?.name || assistant?.settings?.name || "爱弥斯";
   const replyMode = assistant?.settings?.replyMode ?? "text";
 
   const handleSendChat = async () => {
-    if (!api || sending) return;
+    if (!api || !assistant || sending) return;
     const raw = draft.trim();
     if (!raw) return;
-    getPlayer().unlock();
-    const text = quote ? `> 引用：${quote.text.slice(0, 140).replace(/\n+/g, " ")}\n\n${raw}` : raw;
+    if (!workbench) getPlayer().unlock();
+    if (quoted && !quote) { setQuote(null); showToast("引用已更新，请重新选择"); return; }
+    const text = formatQuotedMessage(quote, raw);
     setSending(true);
     setDraft("");
     setQuote(null);
     try {
       await api.sendMessage(text);
+      refreshAssistant();
     } catch (err) {
       setDraft(raw);
+      choose(quoted);
       showToast(`发送失败：${(err as Error).message}`);
     } finally {
       setSending(false);
@@ -548,7 +545,10 @@ export function App() {
     setAuth(null);
     setDevices([]);
     setAgents([]);
-    setAssistant(null);
+    refreshAssistant(true, false);
+    setQuote(null);
+    setDraft("");
+    setProfile(null); setLedger(null); setMemories([]); setAgents([]); setDevices([]); setTab("console");
     setSelectedAgentKey(null);
   };
 
@@ -564,12 +564,13 @@ export function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div className={workbench ? "app-shell embedded" : "app-shell"} data-release={__RELEASE__}>
       {/* Topbar */}
       <header className="topbar">
         <div className="brand-group">
-          <img src="./aimisi-avatar.jpg" alt={assistantName} className="brand-avatar" />
+          <img src={avatar} alt={assistantName} className="brand-avatar" />
           <span className="brand-title">{assistantName}</span>
+          <small>v{__RELEASE__}</small>
           <span className={`conn-pill ${wsStatus === "connected" ? "ok" : wsStatus === "disconnected" ? "err" : ""}`}>
             <span className="dot" />
             {wsStatus === "connected" ? "已连接" : wsStatus === "connecting" ? "连接中" : "已断开"}
@@ -578,17 +579,23 @@ export function App() {
 
         <nav className="nav-tabs" aria-label="主导航">
           <button type="button" className={`nav-tab ${tab === "console" ? "active" : ""}`} onClick={() => setTab("console")}>
-            <LayoutDashboard size={15} /> 总控台
+            <LayoutDashboard size={15} /> 聊天
           </button>
+          <button type="button" className={tab === "activity" ? "nav-tab active" : "nav-tab"} onClick={() => { setFocus(undefined); setTab("activity"); }}>
+            工作动态{view.count > 0 && <b>{view.count}</b>}
+          </button>
+          <button type="button" className={tab === "agenda" ? "nav-tab active" : "nav-tab"} onClick={() => { setFocus(undefined); setTab("agenda"); }}>生活事务</button>
+          {!workbench && <>
           <button type="button" className={`nav-tab ${tab === "ledger" ? "active" : ""}`} onClick={() => { setTab("ledger"); void refreshLedger(); }}>
             <Wallet size={15} /> 微信账单
           </button>
           <button type="button" className={`nav-tab ${tab === "memory" ? "active" : ""}`} onClick={() => { setTab("memory"); void refreshProfileAndMemories(); }}>
             <BookHeart size={15} /> 记忆与人设
           </button>
+          </>}
         </nav>
 
-        <div className="topbar-actions">
+        {!workbench && <div className="topbar-actions">
           <button
             type="button"
             className="icon-btn primary"
@@ -620,15 +627,30 @@ export function App() {
           <button type="button" className="icon-btn" onClick={handleLogout} title="退出当前桌面端登录">
             <LogOut size={14} />
           </button>
-        </div>
+        </div>}
       </header>
+      {assistant?.release && assistant.release !== __RELEASE__ &&
+        <div className="sync-error">新版本 v{assistant.release} 已上线，保存好草稿后可刷新。
+          <button onClick={() => location.reload()}>刷新</button></div>}
+      {view.error && <div className="sync-error" role="alert">{view.error}　<button onClick={() => refreshAssistant(true)}>重试</button></div>}
 
       {/* Main Content */}
       <ViewErrorBoundary resetKey={tab} onBack={() => setTab("console")}>
+      {tab === "activity" && <ActivityCenter view={view} api={api} execute={execute} focus={focus}
+        session={s => !workbench && s.session && agents.filter(a => a.key === s.agent && a.sessionKey === s.session).length === 1
+          ? () => { setSelectedAgentKey(s.agent!, s.session); setTab("console"); } : undefined}
+        agenda={id => { setFocus(id); setTab("agenda"); }}
+        talk={item => {
+          setQuote(item && !item.action ? item : null);
+          setJump(item?.action ? item.id : undefined);
+          setTab("console");
+        }} />}
+      {tab === "agenda" && <Daybook view={view} selected={focus} manage={cmd => execute(() => api.manage(cmd))} />}
       {tab === "console" && (
         <div className="workspace">
           {/* Left Sidebar: Devices + Agents */}
-          <aside className="sidebar">
+          {!workbench && <aside className={side ? "sidebar shown" : "sidebar"}>
+            <button className="mini-btn side-switch" onClick={() => setSide(false)}>返回聊天</button>
             <div className="sidebar-section">
               <div className="section-head">
                 <span>电脑主机 ({hosts.filter((h) => h.online).length}/{hosts.length})</span>
@@ -689,8 +711,8 @@ export function App() {
                   <button
                     key={a.key}
                     type="button"
-                    className={`agent-card ${selectedAgentKey === a.key ? "selected" : ""}`}
-                    onClick={() => setSelectedAgentKey((cur) => (cur === a.key ? null : a.key))}
+                    className={`agent-card ${selectedAgent?.key === a.key ? "selected" : ""}`}
+                    onClick={() => { setSide(false); setSelectedAgentKey(selectedAgent?.key === a.key ? null : a.key); }}
                   >
                     <div className="agent-card-top">
                       <span className="agent-title">{a.title || a.name || a.localId}</span>
@@ -711,13 +733,14 @@ export function App() {
                 );
               })}
             </div>
-          </aside>
+          </aside>}
 
           {/* Center Chat + Right Inspector */}
           <div className="main-split">
             <section className="chat-pane">
               <div className="pane-header">
                 <div className="pane-title">
+                  {!workbench && <button className="mini-btn side-switch" onClick={() => setSide(true)}>原会话</button>}
                   <span>与{assistantName}对话</span>
                   {assistant?.busy ? (
                     <span className="conn-pill ok">
@@ -728,6 +751,7 @@ export function App() {
                   ) : null}
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {!workbench && <>
                   <button
                     type="button"
                     className={`icon-btn ${replyMode === "voice" ? "active" : ""}`}
@@ -749,6 +773,7 @@ export function App() {
                   <span className="icon-btn active" title="已配对的会话自动可用。明确委托时可直发，拟稿和敏感操作留给你核对。">
                     <ShieldCheck size={14} /> 原会话投递
                   </span>
+                  </>}
                   <button
                     type="button"
                     className="icon-btn"
@@ -766,250 +791,13 @@ export function App() {
                 </div>
               </div>
 
-              {/* Active supervisions & reminders strip */}
-              {assistant && ((assistant.supervisions?.length ?? 0) > 0 || assistant.reminders.length > 0) && (
-                <div style={{ padding: "8px 16px", borderBottom: "1px solid var(--divider)", display: "flex", flexWrap: "wrap", gap: 6, background: "var(--surface-2)" }}>
-                  {(assistant.supervisions ?? []).map((s) => (
-                    <span
-                      key={s.id}
-                      className="tag"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 8px", borderColor: "var(--accent-border, var(--primary))", background: "var(--accent-container, var(--surface))" }}
-                      title={[
-                        s.goal,
-                        s.grants?.release && `发布授权：${s.grants.release.target}\n放行条件：${s.grants.release.condition}`,
-                        s.lastSummary && `最近：${s.lastSummary}`,
-                      ].filter(Boolean).join("\n")}
-                    >
-                      <span>
-                        托管[{s.scope || "目标"}]：{s.goal.slice(0, 32)}{s.goal.length > 32 ? "…" : ""}（{s.turns}/{s.maxTurns}轮）
-                        {s.grants?.release && (!s.grants.release.verification ? " · 旧版发布授权" :
-                          s.grants.release.requested ? " · 等待发布后验收" : " · 等待发布前校验")}
-                      </span>
-                      <button
-                        type="button"
-                        style={{ border: "none", background: "transparent", padding: 0, display: "inline-flex" }}
-                        onClick={() => void api.stopSupervision(s.id).then(() => refreshAssistant())}
-                        title="停止此自主托管"
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  ))}
-                  {assistant.reminders.map((r) => (
-                    <span key={r.id} className="tag" style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 8px" }}>
-                      <span>提醒：{r.text}</span>
-                      <button
-                        type="button"
-                        style={{ border: "none", background: "transparent", padding: 0, display: "inline-flex" }}
-                        onClick={() => void api.cancelReminder(r.id).then(() => refreshAssistant())}
-                        title="取消此提醒"
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {/* Messages */}
+              <Companion view={view} name={assistantName} speaking={!!speakingItemId} recording={recording} inCall={!!callSnap}
+                open={() => { setFocus(undefined); setTab("activity"); }} />
               <div className="messages-scroll">
-                {(!assistant || assistant.items.length === 0) && (
-                  <div style={{ margin: "auto", textAlign: "center", maxWidth: 420, color: "var(--muted)" }}>
-                    <img
-                      src="./aimisi-avatar.jpg"
-                      alt={assistantName}
-                      style={{ width: 72, height: 72, borderRadius: 24, objectFit: "cover", border: "2px solid var(--primary)", marginBottom: 10 }}
-                    />
-                    <div style={{ fontSize: 16, fontWeight: 700, color: "var(--ink)", marginBottom: 6 }}>
-                      你好，{profile?.userCall || "欢迎回来"}
-                    </div>
-                    <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-                      直接在这里发文字、按麦克风说一段语音，或者点右上角「语音通话」和我实时连麦；也可以在左侧点开任意一台电脑的 Agent 查看完整输出。
-                    </div>
-                  </div>
-                )}
-
-                {assistant?.items.map((item, idx) => {
-                  const prevTs = idx > 0 ? assistant.items[idx - 1]!.ts : 0;
-                  const showDivider = !prevTs || item.ts - prevTs > 15 * 60_000;
-
-                  if (item.role === "notice") {
-                    const n = item.notice;
-                    const meta = noticeVerdictMeta(n);
-                    return (
-                      <React.Fragment key={item.id}>
-                        {showDivider && <div className="time-divider">{fmtClock(item.ts)}</div>}
-                        <div className="msg-row notice">
-                          <div className={`notice-card verdict-${meta.key}`}>
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <div className="notice-head">
-                                <span className={`notice-badge verdict-${meta.key}`}>{meta.label}</span>
-                                <span className="notice-subject">{meta.subject}</span>
-                                <span className="notice-time">{fmtClock(item.ts)}</span>
-                              </div>
-                              <div className="notice-body">{n?.body || item.text}</div>
-                              {n?.highlights && n.highlights.length > 0 && (
-                                <div className="notice-highlights">
-                                  {n.highlights.map((h, hIdx) => (
-                                    <span key={`${h.label}-${hIdx}`} className={`highlight-pill tone-${h.tone ?? "info"}`}>
-                                      <span className="highlight-label">{h.label}</span>
-                                      <strong className="highlight-value">{h.value}</strong>
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                              {n?.details && (
-                                <div className="notice-details">
-                                  <Markdown text={n.details} />
-                                </div>
-                              )}
-                              {n?.images && n.images.length > 0 && (
-                                <ArtworkGallery images={n.images} server={auth.server} token={auth.token} />
-                              )}
-                            </div>
-                            <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
-                              {n?.agent && (
-                                <button
-                                  type="button"
-                                  className="icon-btn primary"
-                                  onClick={() => setSelectedAgentKey(n.agent!)}
-                                >
-                                  查看会话
-                                </button>
-                              )}
-                              <button type="button" className="mini-btn" onClick={() => void handleSpeakItem(item)}>
-                                {speakingItemId === item.id ? <Square size={11} /> : <Volume2 size={11} />}
-                                {speakingItemId === item.id ? "停止" : "朗读"}
-                              </button>
-                              <button
-                                type="button"
-                                className="mini-btn"
-                                onClick={() => setQuote(item)}
-                              >
-                                <CornerUpLeft size={11} /> 引用
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </React.Fragment>
-                    );
-                  }
-
-                  const isUser = item.role === "user";
-                  const parts = assistantReplyParts(item);
-                  const origin = assistantReplyLabel(item);
-                  return (
-                    <React.Fragment key={item.id}>
-                      {showDivider && <div className="time-divider">{fmtClock(item.ts)}</div>}
-                      <div className={`msg-row ${isUser ? "user" : "assistant"}`}>
-                        {!isUser && <img src="./aimisi-avatar.jpg" alt={assistantName} className="msg-avatar" />}
-                        <div className="bubble">
-                          {item.steps && item.steps.length > 0 && (
-                            <div className="steps-strip">
-                              <span className="steps-label">步骤</span>
-                              {item.steps.map((s, i) => (
-                                <span key={i} className="tag">
-                                  {s}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          {isUser ? (
-                            <div style={{ whiteSpace: "pre-wrap" }}>{item.text}</div>
-                          ) : parts && item.dialogue ? (
-                            <>
-                              <span className="steps-label">{parts.unverified ? "未核实" : "核对结果"}</span>
-                              <div style={{ whiteSpace: "pre-wrap" }}>{parts.records}</div>
-                              <div className="reply-passage">
-                                {parts.separate ? (
-                                  <details>
-                                    <summary>{assistantPassageLabel(item.dialogue)}</summary>
-                                    <Markdown text={parts.passage} />
-                                  </details>
-                                ) : (
-                                  <>
-                                    <span className="tag">{assistantPassageLabel(item.dialogue)}</span>
-                                    <Markdown text={parts.passage} />
-                                  </>
-                                )}
-                              </div>
-                            </>
-                          ) : (
-                            <>
-                              {origin && <span className="tag">{origin}</span>}
-                              <Markdown text={item.text} />
-                            </>
-                          )}
-
-                          {!isUser && item.images && item.images.length > 0 && (
-                            <ArtworkGallery images={item.images} server={auth.server} token={auth.token} />
-                          )}
-
-                          {item.action && (
-                            <div className="action-card">
-                              <div style={{ fontSize: 13, fontWeight: 700, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
-                                {item.action.summary}
-                              </div>
-                              {item.action.supervisionId && item.action.deviceName && (
-                                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{item.action.deviceName}</div>
-                              )}
-                              {item.action.text && (
-                                <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.action.text}</div>
-                              )}
-                              {item.action.result && (
-                                <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{item.action.result}</div>
-                              )}
-                              {item.action.state === "pending" ? (
-                                <div className="action-buttons">
-                                  <button
-                                    type="button"
-                                    className="icon-btn primary"
-                                    onClick={() => void api.decideAction(item.action!.id, "confirm").catch((e) => showToast((e as Error).message))}
-                                  >
-                                    <Check size={14} /> {item.action.replacesSupervisionId ? "确认更新" : item.action.kind === "supervise" ? "确认接班" : item.action.kind === "send" ? "确认发送" : "确认执行"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="icon-btn"
-                                    onClick={() => void api.decideAction(item.action!.id, "cancel").catch((e) => showToast((e as Error).message))}
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="tag" style={{ alignSelf: "flex-start" }}>
-                                  状态：{ACTION_STATE_LABEL[item.action.state] ?? item.action.state}
-                                </span>
-                              )}
-                            </div>
-                          )}
-
-                          <div className="bubble-tools" style={{ justifyContent: isUser ? "flex-end" : "flex-start" }}>
-                            <span>{fmtClock(item.ts)}</span>
-                            {item.via === "voice" && <span>· 语音</span>}
-                            {!isUser && (
-                              <button type="button" className="mini-btn" onClick={() => void handleSpeakItem(item)}>
-                                {speakingItemId === item.id ? <Square size={11} /> : <Volume2 size={11} />}
-                                {speakingItemId === item.id ? "停止" : "朗读"}
-                              </button>
-                            )}
-                            <button type="button" className="mini-btn" onClick={() => setQuote(item)}>
-                              <CornerUpLeft size={11} /> 引用
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              onClick={() => void navigator.clipboard.writeText(item.text).then(() => showToast("已复制"))}
-                            >
-                              <Copy size={11} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </React.Fragment>
-                  );
-                })}
+                <ChatHistory auth={auth} api={api} view={view} workbench={!!workbench}
+                  assistantName={assistantName} speakingItemId={speakingItemId} handleSpeakItem={handleSpeakItem}
+                  setQuote={setQuote} showToast={showToast} setSelectedAgentKey={setSelectedAgentKey} execute={execute}
+                  showWatch={id => { setFocus(id); setTab("activity"); }} />
                 <div ref={chatEndRef} />
               </div>
 
@@ -1049,7 +837,8 @@ export function App() {
                   </div>
                 ) : (
                   <div className="composer-box">
-                    <button
+                    {assistant?.activeQuestion && <button className="mini-btn" onClick={() => void execute(() => api.interrupt(assistant.activeQuestion!))}>停止</button>}
+                    {!workbench && <button
                       type="button"
                       className="icon-btn"
                       disabled={transcribing}
@@ -1057,24 +846,24 @@ export function App() {
                       title="点击开始录音，再点一次发送给爱弥斯"
                     >
                       {transcribing ? <Loader2 size={15} /> : <Mic size={15} />}
-                    </button>
+                    </button>}
                     <textarea
                       className="composer-textarea"
                       rows={1}
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
                           void handleSendChat();
                         }
                       }}
-                      placeholder={`和${assistantName}说点什么…（Enter 发送，Shift+Enter 换行）`}
+                      placeholder={`和${assistantName}说说吧…`} aria-label="消息"
                     />
                     <button
                       type="button"
                       className="icon-btn primary"
-                      disabled={sending || !draft.trim()}
+                      aria-label="发送" disabled={sending || !draft.trim() || !assistant}
                       onClick={() => void handleSendChat()}
                     >
                       {sending ? <Loader2 size={15} /> : <Send size={15} />}

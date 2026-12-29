@@ -1,52 +1,85 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createOtaCheck } from "../src/lib/ota-policy.ts";
+import { createUpdateCheck, requiresInstaller } from "../src/lib/ota-policy.ts";
 
+const base = "https://relay.example.test/app";
 function fixture() {
-  const phases = [];
-  const base = "https://relay.example.test/app";
+  const phases = [], offers = [];
+  let lookups = 0;
   const deps = {
-    paired: () => base, active: () => base, set: (phase) => phases.push(phase),
+    paired: () => ({ server: base, device: "phone" }), active: () => base,
+    set: (phase, release, manual) => { phases.push(phase); if (release) offers.push({ release, manual }); },
     available: async () => true, download: async () => true,
+    required: async () => { lookups++; return "2.0.0"; },
   };
-  return { phases, deps, check: createOtaCheck(deps) };
+  return { phases, offers, deps, lookups: () => lookups, ...createUpdateCheck(deps) };
 }
 
-test("a staged update never forces a reload or starts a concurrent/repeated download", async () => {
-  const { check, phases } = fixture();
-  await Promise.all([check(), check(true)]);
+test("foreground, startup and manual check share one download, a staged OTA blocks installer prompts", async () => {
+  const { check, phases, lookups } = fixture();
+  await Promise.all([check(), check(true), check()]);
   await check(true);
-  assert.deepEqual(phases, ["checking", "downloading", "ready", "ready"]);
+  assert.deepEqual(phases, ["checking", "fetching", "staged", "staged"]);
+  assert.equal(lookups(), 0);
 });
 
-test("unpaired, HTTP, switched or mid-check changed pairing never downloads from the previous relay", async () => {
-  const { check, deps, phases } = fixture();
-  const same = deps.paired;
+test("unpaired, HTTP and mismatched origins never look up an installer", async () => {
+  const { check, deps, phases, lookups } = fixture();
   deps.paired = () => null;
   await check();
-  deps.paired = () => "http://relay.example.test";
+  deps.paired = () => ({ server: "http://relay.example.test", device: "phone" });
   await check();
-  deps.paired = () => "https://new.example.test";
+  deps.paired = () => ({ server: "https://new.example.test", device: "phone" });
   await check();
-  deps.paired = same;
-  deps.available = async () => { deps.paired = () => null; return true; };
-  await check();
-  assert.deepEqual(phases, ["idle", "idle", "restart", "checking", "idle"]);
+  assert.deepEqual(phases, ["idle", "idle", "restart"]);
+  assert.equal(lookups(), 0);
 });
 
-test("network or signature failure preserves the running version, manual check bypasses cooldown", async () => {
-  const { check, deps, phases } = fixture();
-  deps.download = async () => { throw new Error("invalid signature"); };
-  await check();
-  await check();
+test("switching accounts invalidates both delayed OTA and APK results", async () => {
+  for (const step of ["available", "download", "required"]) {
+    const { deps, phases, check, offers, reset } = fixture();
+    if (step === "required") deps.available = async () => false;
+    deps[step] = async () => { deps.paired = () => null; reset(); return true; };
+    await check();
+    assert.equal(phases.at(-1), "idle");
+    assert.deepEqual(offers, []);
+  }
+});
+
+test("network, failed signature, missing bundle and lookup errors never authorize installation", async () => {
+  for (const step of ["available", "download", "empty", "required"]) {
+    const { deps, check, phases, offers } = fixture();
+    if (step === "required") deps.available = async () => false;
+    if (step === "empty") deps.download = async () => false;
+    else deps[step] = async () => { throw new Error("unavailable"); };
+    await check();
+    await check();
+    assert.equal(phases.at(-1), "failed");
+    assert.equal(phases.filter(x => x === "checking").length, 1);
+    assert.deepEqual(offers, []);
+  }
+});
+
+test("manual retries bypass cooldown and a compatible release supersedes a previous installer", async () => {
+  const { deps, check, phases, offers } = fixture();
   deps.available = async () => false;
   await check(true);
-  assert.deepEqual(phases, ["checking", "downloading", "failed", "checking", "current"]);
+  assert.deepEqual(offers, [{ release: "2.0.0", manual: true }]);
+  deps.required = async () => null;
+  await check(true);
+  assert.equal(phases.at(-1), "current");
+  assert.equal(offers.length, 1);
+  deps.available = async () => true;
+  await check(true);
+  assert.equal(phases.at(-1), "staged");
 });
 
-test("an available manifest without a downloaded update is never reported as ready", async () => {
-  const { check, deps, phases } = fixture();
-  deps.download = async () => false;
-  await check();
-  assert.deepEqual(phases, ["checking", "downloading", "failed"]);
+test("newer APK, old release listings and a different runtime cannot authorize an install", () => {
+  const list = "1".repeat(64) + "  xiaoaixiaoai-1.0.5-android-arm64.apk\n";
+  assert.equal(requiresInstaller(list, "1.0.4", "1.0.5"), false);
+  const policy = list + "# android-apk-required 1.0.5 1.0.3\r\n";
+  assert.equal(requiresInstaller(policy, "1.0.4", "1.0.5"), false);
+  assert.equal(requiresInstaller(policy, "1.0.3", "1.0.6"), false);
+  assert.equal(requiresInstaller(policy, "1.0.3", "1.0.5"), true);
+  assert.equal(requiresInstaller(policy, "1.0.3", "1.0.5-rc"), false);
 });

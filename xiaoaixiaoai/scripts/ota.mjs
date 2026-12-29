@@ -18,11 +18,19 @@ export function otaOrigin(raw) {
 
 // Deliberately conservative. A native module, dependency, config plugin or
 // embedded font change must ship with a new binary and runtime version.
-export function nativeDigest(mobile) {
+export function nativeDigest(mobile, runtime) {
   const hash = createHash("sha256");
   function add(name) {
     const file = join(mobile, name);
-    hash.update(name + "\0").update(createHash("sha256").update(readFileSync(file)).digest());
+    let bytes = readFileSync(file);
+    if (name === "app.json" && runtime) {
+      const app = json(file);
+      if (app.expo.version !== runtime) {
+        app.expo.version = runtime;
+        bytes = Buffer.from(JSON.stringify(app, null, 2) + "\n");
+      }
+    }
+    hash.update(name + "\0").update(createHash("sha256").update(bytes).digest());
   }
   function walk(folder) {
     for (const item of readdirSync(join(mobile, folder), { withFileTypes: true }).sort((a,b) => a.name < b.name ? -1 : 1)) {
@@ -37,11 +45,40 @@ export function nativeDigest(mobile) {
   return hash.digest("hex");
 }
 
-export function buildOta({ mobile, exported, output, version, origin, key }) {
+
+// Read only public, immutable native fingerprints recorded when each APK was
+// installed on the relay. Recompute with that APK's own appVersion. Keep the
+// same exact input checks for plugins, fonts, modules, certificate and lockfile.
+export function planRuntimes(mobile, version, inventory) {
+  const targets = [version], requiresApk = [];
+  const rows = new Map();
+  for (const line of inventory.trim().split(/\r?\n/)) {
+    if (!line) continue;
+    const match = /^(\d{1,6}\.\d{1,3}\.\d{1,3}) ([a-f0-9]{64})$/.exec(line);
+    if (!match || rows.has(match[1])) throw new Error("Invalid Android runtime inventory");
+    rows.set(match[1], match[2]);
+  }
+  for (const [old, previous] of rows) {
+    if (old === version) {
+      if (nativeDigest(mobile) !== previous) throw new Error("Native inputs changed for an existing APK");
+      continue;
+    }
+    const a = old.split(".").map(Number), b = version.split(".").map(Number);
+    const first = a.findIndex((n, i) => n !== b[i]);
+    if (first === -1 || a[first] > b[first]) continue;
+    if (nativeDigest(mobile, old) === previous) targets.push(old);
+    else requiresApk.push(old);
+  }
+  return { targets, requiresApk };
+}
+
+export function buildOta({ mobile, exported, output, version, runtime = version, origin, key }) {
   const base = otaOrigin(origin);
   const { expo } = json(join(mobile, "app.json"));
   if (expo.version !== version || expo.runtimeVersion?.policy !== "appVersion" ||
       !/^\d{1,6}\.\d{1,3}\.\d{1,3}$/.test(version)) throw new Error("APK runtime version mismatch");
+  if (!/^\d{1,6}\.\d{1,3}\.\d{1,3}$/.test(runtime)) throw new Error("Invalid Android runtime");
+  expo.version = runtime;
   const { bundle, assets } = json(join(exported, "metadata.json")).fileMetadata.android;
   const id = randomUUID();
   const dir = join(output, id);
@@ -58,7 +95,7 @@ export function buildOta({ mobile, exported, output, version, origin, key }) {
     };
   }
   const body = JSON.stringify({
-    id, createdAt: new Date().toISOString(), runtimeVersion: version,
+    id, createdAt: new Date().toISOString(), runtimeVersion: runtime,
     launchAsset: asset(bundle, bundle.split(".").at(-1), true),
     assets: assets.map(({ path, ext }) => asset(path, ext)),
     metadata: {}, extra: { expoClient: expo },
@@ -70,11 +107,20 @@ export function buildOta({ mobile, exported, output, version, origin, key }) {
     throw new Error("OTA signing certificate mismatch or outside validity period");
   }
   writeFileSync(join(dir, "packet.json"), JSON.stringify({ body, signature: signature.toString("base64") }));
-  writeFileSync(join(dir, "native.sha256"), nativeDigest(mobile) + "\n");
+  writeFileSync(join(dir, "native.sha256"), nativeDigest(mobile, runtime) + "\n");
   return id;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [mobile, exported, output, version, key] = process.argv.slice(2);
-  console.log(buildOta({ mobile, exported, output, version, key, origin: process.env.XIAOAI_OTA_ORIGIN }));
+  const [mobile, exported, output, version, key, inventoryFile] = process.argv.slice(2);
+  const opts = { mobile, exported, output, version, key, origin: process.env.XIAOAI_OTA_ORIGIN };
+  if (!inventoryFile) console.log(buildOta(opts));
+  else {
+    const plan = planRuntimes(mobile, version, readFileSync(inventoryFile, "utf8"));
+    for (const runtime of plan.targets) {
+      const id = buildOta({ ...opts, runtime });
+      console.log("ota", runtime, id);
+    }
+    for (const old of plan.requiresApk) console.log("apk", version, old);
+  }
 }

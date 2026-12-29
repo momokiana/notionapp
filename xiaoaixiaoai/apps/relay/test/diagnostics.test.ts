@@ -94,6 +94,25 @@ test("diagnostics endpoints enforce auth boundaries, probe models, capture tri-t
   assert.equal((await req("/v1/admin/agents", host.token)).status, 401);
   assert.equal((await req("/v1/admin/probe", phone.token, { method: "POST", body: {} })).status, 401);
 
+  for (const key of [undefined, host.token, phone.token])
+    assert.equal((await req("/v1/admin/changes", key)).status, 401);
+  assert.equal((await req("/v1/assistant/workspace", host.token)).status, 401);
+  const before = await req("/v1/admin/changes", ADMIN);
+  assert.deepEqual(Object.keys(before.json).sort(), ["revision", "version"]);
+  const next = req("/v1/admin/changes?since=" + before.json.revision, ADMIN);
+  assert.equal((await req("/v1/assistant/affairs", phone.token, { body: {
+    op: "create", kind: "todo", text: "shared appointment",
+  } })).status, 200);
+  const wake = await next;
+  assert.notEqual(wake.json.revision, before.json.revision);
+  assert.deepEqual(Object.keys(wake.json).sort(), ["revision", "version"]);
+  for (const key of [phone.token, ADMIN]) {
+    const desk = await req("/v1/assistant/workspace", key);
+    assert.equal(desk.status, 200);
+    assert.equal(desk.json.release, wake.json.version);
+    assert.ok(desk.json.affairs.some((f: { text: string }) => f.text === "shared appointment"));
+  }
+
   // Connect fake host WS and publish an agent transitioning working -> done quickly (not a grant to wake the model).
   const ws = new WebSocket(`${base.replace("http", "ws")}/v1/ws?token=${encodeURIComponent(host.token)}`);
   await new Promise<void>((resolve, reject) => {

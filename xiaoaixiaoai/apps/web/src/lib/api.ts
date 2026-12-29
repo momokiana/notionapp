@@ -145,7 +145,15 @@ export const createRelayApi = (auth: StoredAuth) => ({
     }),
 
   // Assistant
-  getAssistant: () => apiFetch<AssistantState>(auth.server, "/v1/assistant", { token: auth.token }),
+  getAssistant: () => apiFetch<AssistantState & { refreshAfter?: number; release: string }>(auth.server, "/v1/assistant/workspace", { token: auth.token }),
+  manage: (body: import("@xiaoaixiaoai/protocol").AffairCommand) =>
+    apiFetch<AssistantState>(auth.server, "/v1/assistant/affairs", { token: auth.token, body }),
+  work: (body: import("@xiaoaixiaoai/protocol").AssistantWorkCommand) =>
+    apiFetch<AssistantState>(auth.server, "/v1/assistant/work", { token: auth.token, body }),
+  excludeReply: (id: string, version: string) =>
+    apiFetch<AssistantState>(auth.server, "/v1/assistant/exclude-reply", { token: auth.token, body: { id, version } }),
+  interrupt: (id: string) =>
+    apiFetch<AssistantState>(auth.server, "/v1/assistant/interrupt", { token: auth.token, body: { id } }),
   sendMessage: (text: string) =>
     apiFetch<{ item: AssistantItem }>(auth.server, "/v1/assistant/messages", { token: auth.token, body: { text } }),
   decideAction: (id: string, decision: "confirm" | "cancel") =>

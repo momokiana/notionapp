@@ -1,4 +1,5 @@
-:root {
+:root, :host {
+  color-scheme: light;
   --page-top: #e5f5ff;
   --page: #f5f6fe;
   --page-bottom: #fdeaf4;
@@ -37,7 +38,8 @@
   --code-ink: #e8eefc;
 }
 
-[data-theme="dark"] {
+[data-theme="dark"], :host([data-theme="dark"]) {
+  color-scheme: dark;
   --page-top: #111f33;
   --page: #1b2236;
   --page-bottom: #2c2034;

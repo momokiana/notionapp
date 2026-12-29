@@ -11,13 +11,12 @@ import { Card, PageBackground, SectionHeader } from "../components/ui";
 import { Mascot, Sparkle } from "../components/Mascot";
 import { StarTrail } from "../components/Starlight";
 import { useLive, useSettings, type ThemeMode } from "../lib/store";
-import { applyOta, checkForOta, otaStatus, useOta } from "../lib/ota";
 import { signOut } from "../lib/session";
 import { isMockServer } from "../lib/mock";
 import { loadAssistant, loadAssistantProfile, setAssistantReplyMode, useAssistant } from "../lib/assistant";
 import { alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../lib/alerts";
 import { useLedger } from "../lib/ledger";
-import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, resumeInstallIfAllowed, useNewRelease, useUpdate } from "../lib/update";
+import { applyOta, checkForUpdate, currentVersion, downloadUpdate, installUpdate, resumeInstallIfAllowed, useUpdate } from "../lib/update";
 import { XiaoaiNative } from "../../modules/xiaoaixiaoai-native";
 import { usePalette } from "../theme/theme";
 import { fonts, makePalette, motion, radius, space } from "../theme/tokens";
@@ -356,7 +355,7 @@ export default function SettingsScreen() {
             <View style={{ width: 44, height: 1, backgroundColor: p.divider }} />
           </View>
           <Text style={{ color: p.faint, fontSize: 12.5 }}>
-            版本 {currentVersion()} · 协议 v{PROTOCOL_VERSION}
+            安装包 {currentVersion()} · 协议 v{PROTOCOL_VERSION}
           </Text>
         </View>
       </ScrollView>
@@ -381,60 +380,35 @@ export default function SettingsScreen() {
   );
 }
 
-/** Check for a new version, download it with progress, then install. */
+/** The row always describes the one next action for the current installation. */
 function UpdateRow({ demo }: { demo: boolean }) {
   const p = usePalette();
-  const { phase, progress, note } = useUpdate();
-  const ota = useOta((s) => s.phase);
-  const status = demo ? null : otaStatus(ota);
-  const release = useNewRelease();
-  const version = currentVersion();
-  const mb = release?.size ? ` · ${(release.size / 1048576).toFixed(0)} MB` : "";
-  const sub =
-    demo && phase === "idle"
-      ? "演示模式不检查更新"
-      : phase === "checking"
-        ? "正在看有没有新版本…"
-        : phase === "downloading"
-          ? `正在下载 v${release?.version ?? ""}，${Math.round(progress * 100)}%`
-          : phase === "permission"
-            ? "先在系统设置里允许 小爱小爱 安装应用，回来就会接着装"
-            : phase === "ready"
-              ? (note ?? "下载好了，点这里安装")
-              : release
-                ? (note ?? `有新版本 v${release.version}${mb}，点这里更新`)
-                : (note ?? (phase === "latest" ? `已经是最新版 v${version}` : `当前 v${version}，点一下看看有没有新版本`));
-  const onPress =
-    phase === "checking" || phase === "downloading"
-      ? undefined
-      : phase === "ready" || phase === "permission"
-        ? installUpdate
-        : release
-          ? () => void downloadUpdate()
-          : () => { void checkForUpdate(true); void checkForOta(true); };
-  const badge = release && phase === "available" ? "更新" : phase === "ready" ? "安装" : null;
-  const right =
-    phase === "checking" || phase === "downloading" ? (
-      <ActivityIndicator size={18} />
-    ) : badge ? (
-      <View style={{ backgroundColor: p.primary, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 5 }}>
-        <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{badge}</Text>
-      </View>
-    ) : undefined;
+  const { phase, progress, note, release } = useUpdate();
+  const checking = phase === "checking" || phase === "fetching" || phase === "downloading";
+  const sub = demo ? "演示模式不检查更新" : note ?? ({
+    idle: "连接中转后自动检查更新",
+    checking: "正在检查更新…",
+    fetching: "正在后台下载热更新…",
+    staged: "热更新已就绪，下次打开时生效",
+    current: "已是最新内容",
+    restart: "请完全退出应用再打开，以启用热更新",
+    failed: "检查或下载未完成，轻点重试",
+    available: "当前安装包不支持这次更新，需安装 v" + release?.version,
+    downloading: "正在下载安装包 " + Math.round(progress * 100) + "%",
+    permission: "允许小爱小爱安装应用后，回到这里继续",
+    ready: "安装包已就绪，点这里安装",
+  })[phase];
+  const label = phase === "staged" ? "立即重启" : phase === "available" ? "下载安装包"
+    : phase === "ready" || phase === "permission" ? "安装" : null;
+  const act = phase === "staged" ? applyOta : phase === "available" ? downloadUpdate
+    : phase === "ready" || phase === "permission" ? installUpdate : () => checkForUpdate(true);
+  const right = demo ? undefined : checking ? <ActivityIndicator size={18} />
+    : label ? <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold }}>{label}</Text> : undefined;
   return (
-    <Row icon={release ? "cellphone-arrow-down" : "update"} title={release ? "有新版本" : "检查更新"} sub={sub} right={right} onPress={onPress}>
-      {status ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <Text style={{ flex: 1, color: p.muted, fontSize: 12.5 }}>{status}</Text>
-          {ota === "ready" ? <Button compact onPress={() => void applyOta()}>立即重启</Button> : null}
-        </View>
-      ) : null}
+    <Row icon={release ? "cellphone-arrow-down" : "update"} title={release ? "需要更新安装包" : "检查更新"}
+      sub={sub} right={right} onPress={demo || checking ? undefined : () => void act()}>
       {phase === "downloading" ? (
-        <ProgressBar progress={progress} color={p.primary} style={{ height: 6, borderRadius: 3, marginTop: space.sm, backgroundColor: p.surface3 }} />
-      ) : release?.notes && phase === "available" ? (
-        <Text numberOfLines={4} style={{ color: p.faint, fontSize: 12.5, lineHeight: 18, paddingTop: space.xs }}>
-          {release.notes}
-        </Text>
+        <ProgressBar progress={progress} color={p.primary} style={{ height: 6, borderRadius: 3, marginTop: space.sm }} />
       ) : null}
     </Row>
   );

@@ -215,6 +215,7 @@ build_web_if_requested() {
     fi
     ./node_modules/.bin/tsc --noEmit
     ./node_modules/.bin/vite build
+    (cd "$dst" && node --no-warnings scripts/surfaces.mjs)
   )
   rsync -a --delete "$dst/apps/web/dist/" "$src/apps/web/dist/"
 }
@@ -300,6 +301,19 @@ PY
   apksigner verify --print-certs "$apk_dst"
 }
 
+setup_deploy_ssh() {
+  local key_tmp="$RUN_TMP/ssh_key"
+  cp -f "$XIAOAI_RELAY_SSH_KEY_WSL" "$key_tmp"
+  chmod 600 "$key_tmp"
+
+  ssh_args=(-i "$key_tmp" -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+  if [ -n "${XIAOAI_RELAY_SSH_CONFIG_WSL:-}" ]; then
+    ssh_args+=(-F "$XIAOAI_RELAY_SSH_CONFIG_WSL")
+  else
+    ssh_args+=(-o StrictHostKeyChecking=accept-new)
+  fi
+}
+
 cmd_build() {
   require_env XIAOAI_SRC_WSL XIAOAI_WSL_BUILD_DIR XIAOAI_RELEASE_VERSION XIAOAI_RELEASE_VERSION_CODE
   setup_tmp
@@ -313,6 +327,7 @@ cmd_build() {
   local do_apk="${XIAOAI_BUILD_APK:-1}"
   local do_tarball="${XIAOAI_BUILD_TARBALL:-1}"
   local do_web="${XIAOAI_BUILD_WEB:-0}"
+  if [ "$do_tarball" = "1" ]; then do_web=1; fi
   local force_prebuild="${XIAOAI_FORCE_PREBUILD:-0}"
 
   echo "==> Syncing source tree to ext4 build dir"
@@ -341,11 +356,37 @@ cmd_build() {
     echo "==> Exporting production Android update"
     (cd "$dst/apps/mobile" && CI=1 EXPO_OFFLINE=1 ./node_modules/.bin/expo export \
       --platform android --max-workers 3 --output-dir "$RUN_TMP/export")
-    ota_id=$(node "$dst/scripts/ota.mjs" "$src/apps/mobile" "$RUN_TMP/export" "$ota_out" "$version" "$ota_key")
-    [[ "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
-    (cd "$ota_out/$ota_id" && sha256sum packet.json native.sha256 assets/* > SHA256SUMS)
-    printf '%s\n' "$ota_id" > "$ota_out/$version.latest"
-    echo "==> Signed Android OTA $ota_id"
+    local inventory="$RUN_TMP/runtimes" plan="$ota_out/$version.plan"
+    mkdir -p "$ota_out"
+    : > "$inventory"
+    if [ "${XIAOAI_READ_RUNTIMES:-0}" = "1" ]; then
+      setup_deploy_ssh
+      ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- "$XIAOAI_RELAY_STORAGE_DIR" <<'ENDRUNTIMES' > "$inventory"
+set -euo pipefail
+for path in "$1"/ota/*.native; do
+  [ -f "$path" ] || continue
+  name=${path##*/}
+  runtime=${name%.native}
+  [[ "$runtime" =~ ^[0-9]{1,6}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || exit 1
+  [ -f "$1/xiaoaixiaoai-$runtime-android-arm64.apk" ] || continue
+  printf '%s %s\n' "$runtime" "$(cat "$path")"
+done
+ENDRUNTIMES
+      if [ "$do_apk" = "0" ] && ! grep -Fq "$version " "$inventory"; then
+        echo "Missing native baseline for OTA runtime" >&2
+        return 1
+      fi
+    fi
+    node "$dst/scripts/ota.mjs" "$src/apps/mobile" "$RUN_TMP/export" "$ota_out" "$version" "$ota_key" "$inventory" > "$RUN_TMP/plan"
+    local kind runtime
+    while read -r kind runtime ota_id; do
+      [ "$kind" = ota ] || continue
+      [[ "$runtime" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
+      (cd "$ota_out/$ota_id" && sha256sum packet.json native.sha256 assets/* > SHA256SUMS)
+      printf '%s\n' "$ota_id" > "$ota_out/$runtime.latest"
+      echo "==> Signed Android OTA $runtime $ota_id"
+    done < "$RUN_TMP/plan"
+    cp "$RUN_TMP/plan" "$plan"
   fi
 
   if [ "$do_tarball" = "1" ]; then
@@ -354,6 +395,9 @@ cmd_build() {
     (cd "$dst" && bash scripts/pack-release.sh "$src/dist")
     local tar_file="$src/dist/xiaoaixiaoai-$version.tar.gz"
     tar -tzf "$tar_file" > "$RUN_TMP/contents"
+    for entry in index.html workbench.js surfaces.json surfaces.sha256; do
+      grep -Fqx "xiaoaixiaoai-$version/apps/web/dist/$entry" "$RUN_TMP/contents" || { echo "Missing Web entry $entry"; exit 1; }
+    done
     if grep -qE '(^|/)(\.env(\.|$)|__pycache__/)|\.py[co]$' "$RUN_TMP/contents"; then
       echo "ERROR: local state in $tar_file" >&2
       exit 1
@@ -366,6 +410,9 @@ cmd_build() {
     (
       cd "$src/dist"
       sha256sum "${sum_files[@]}" > SHA256SUMS
+      if [ "${XIAOAI_BUILD_OTA:-0}" = "1" ]; then
+        awk '$1 == "apk" { print "# android-apk-required", $2, $3 }' "ota/$version.plan" >> SHA256SUMS
+      fi
       sha256sum -c SHA256SUMS
       cat SHA256SUMS
     )
@@ -381,28 +428,22 @@ cmd_deploy_relay() {
   local version="$XIAOAI_RELEASE_VERSION"
   local apk_name="xiaoaixiaoai-$version-android-arm64.apk"
   local tar_name="xiaoaixiaoai-$version.tar.gz"
-  local key_tmp="$RUN_TMP/ssh_key"
-  cp -f "$XIAOAI_RELAY_SSH_KEY_WSL" "$key_tmp"
-  chmod 600 "$key_tmp"
-
-  local ssh_args=(-i "$key_tmp" -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-  if [ -n "${XIAOAI_RELAY_SSH_CONFIG_WSL:-}" ]; then
-    ssh_args+=(-F "$XIAOAI_RELAY_SSH_CONFIG_WSL")
-  else
-    ssh_args+=(-o StrictHostKeyChecking=accept-new)
-  fi
+  setup_deploy_ssh
   local ssh_cmd
   printf -v ssh_cmd '%q ' ssh "${ssh_args[@]}"
   local remote_stage="/root/rel-$version"
 
   publish_ota() {
-    local ota_id
-    ota_id=$(cat "$dist/ota/$version.latest")
-    [[ "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
-    echo "==> Uploading signed OTA $ota_id"
-    rsync -a -e "$ssh_cmd" "$dist/ota/$ota_id/" "$XIAOAI_RELAY_SSH_TARGET:/root/ota-$ota_id/"
-    ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
-      "$ota_id" "$version" "$XIAOAI_RELAY_STORAGE_DIR" "${XIAOAI_BUILD_APK:-0}" <<'ENDOTA'
+    local kind runtime ota_id with_apk
+    while read -r kind runtime ota_id; do
+      [ "$kind" = ota ] || continue
+      [[ "$runtime" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$ota_id" =~ ^[a-f0-9-]{36}$ ]]
+      with_apk=0
+      if [ "$runtime" = "$version" ]; then with_apk="${XIAOAI_BUILD_APK:-0}"; fi
+      echo "==> Uploading signed OTA $runtime $ota_id"
+      rsync -a -e "$ssh_cmd" "$dist/ota/$ota_id/" "$XIAOAI_RELAY_SSH_TARGET:/root/ota-$ota_id/"
+      ssh "${ssh_args[@]}" "$XIAOAI_RELAY_SSH_TARGET" bash -s -- \
+        "$ota_id" "$runtime" "$XIAOAI_RELAY_STORAGE_DIR" "$with_apk" <<'ENDOTA'
 set -euo pipefail
 id="$1"
 version="$2"
@@ -433,6 +474,7 @@ echo "OTA_ACTIVE=$id"
 cd /root
 rm -rf -- "/root/ota-$id"
 ENDOTA
+    done < "$dist/ota/$version.plan"
   }
   if [ "${XIAOAI_BUILD_OTA:-0}" = "1" ] && [ "${XIAOAI_BUILD_APK:-1}" = "0" ]; then
     publish_ota
@@ -569,6 +611,16 @@ ok=0
 for _ in $(seq 1 20); do
   if state=$(systemctl is-active "$service_name") && body=$(curl -fsS --max-time 5 "$health_url" 2>/dev/null) &&
     { [ "$want_tar" != "1" ] || grep -Fq "\"version\":\"$version\"" <<< "$body"; }; then
+    if [ "$want_tar" = "1" ]; then
+      base_url="${health_url%/v1/health}"
+      web_dir="$app_dir/$version/apps/web/dist"
+      curl -fsS --max-time 6 "$base_url/app/surfaces.json" | cmp - "$web_dir/surfaces.json"
+      while read -r digest path; do
+        actual=$(curl -fsS --max-time 8 "$base_url/$path" | sha256sum)
+        [ "${actual%% *}" = "$digest" ] || { echo "Web verification failed for $path"; exit 1; }
+      done < "$web_dir/surfaces.sha256"
+      echo "WEB_ACTIVE=desktop+workbench v$version"
+    fi
     echo "SYSTEMD=$state"
     echo "HEALTH=$body"
     trap - EXIT

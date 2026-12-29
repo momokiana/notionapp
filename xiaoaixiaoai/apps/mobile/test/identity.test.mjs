@@ -99,6 +99,9 @@ test("all mobile updater entry points reject disabled updates before reading cac
     const body = source.slice(source.indexOf("{", start) + 1).trimStart();
     assert.ok(body.startsWith("if (applyDisabledPolicy()) return;"), `${name} must gate cached data and native calls`);
   }
-  assert.ok(source.includes("updateRelease: null, updatePrompted: null, updateCheckedAt: 0"));
+  assert.doesNotMatch(source, /\.updateRelease|\.updateCheckedAt/);
+  const store = await text("src/lib/store.ts");
+  assert.match(store, /delete next\.updateRelease/);
+  assert.match(store, /delete next\.updateCheckedAt/);
   assert.equal(source.includes("/^herdr-pocket-"), false);
 });

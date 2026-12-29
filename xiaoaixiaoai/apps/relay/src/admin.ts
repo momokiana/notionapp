@@ -1,7 +1,7 @@
 /**
  * GET /admin: unified tri-tier control workbench & AI diagnostics console for
  * whoever runs the relay. Plain HTML + inline CSS + inline script (CSP `self`,
- * zero build step, works cleanly under reverse-proxy subpaths such as /xiaoaixiaoai).
+ * management works independently; assistant uses the shared Web build).
  */
 import { LOGO_SVG } from "./logo.ts";
 
@@ -24,6 +24,7 @@ export function adminPage(): string {
     --shadow:0 6px 20px rgba(96, 40, 68, 0.05);
   }
   [data-theme="dark"] {
+    color-scheme:dark;
     --pink:#FF79A8; --pink-dark:#FF5B93; --pink-soft:rgba(255,121,168,0.16); --pink-line:rgba(255,121,168,0.38);
     --ink:#F4EAF0; --muted:#AA96A2; --bg:#161116; --sidebar:#1D161C; --card:#221A21;
     --subcard:#2B212A; --line:#352933; --chip:#312530; --chip-ink:#DECBD6;
@@ -76,7 +77,11 @@ export function adminPage(): string {
   .topbar-greet { font-size:15px; font-weight:600; margin-right:auto; }
   .topbar-greet small { font-weight:400; color:var(--muted); margin-left:8px; font-size:13px; }
   main { padding:18px 20px 64px; max-width:1360px; width:100%; margin:0 auto; display:grid; gap:16px; }
-  .tab-view { display:grid; gap:14px; }
+  .tab-view { display:grid; min-width:0; gap:14px; }
+  #view-desk { display:block; height:max(520px,calc(100dvh - 108px)); border-radius:20px; overflow:hidden; border:1px solid var(--line); background:var(--card); }
+  #desk-root { height:100%; }
+  #desk-status { margin:16px; color:var(--muted); }
+  main { grid-template-columns:minmax(0,1fr) }
 
   .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:12px; }
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:15px; padding:14px 16px; box-shadow:var(--shadow); cursor:pointer; transition:transform .12s; }
@@ -133,10 +138,19 @@ export function adminPage(): string {
   .modal { background:var(--card); border:1px solid var(--line); border-radius:16px; width:min(900px, 100%); max-height:86vh; display:flex; flex-direction:column; padding:16px 18px; box-shadow:var(--shadow); gap:10px; }
   .modal pre { margin:0; padding:12px; background:var(--subcard); border:1px solid var(--line); border-radius:10px; overflow:auto; max-height:56vh; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:pre-wrap; word-break:break-word; }
 
+  #menu { display:none }
+  main:has(#view-desk:not([hidden])) { padding-bottom:10px }
   @media (max-width: 860px) {
     .shell { flex-direction:column; }
     .side { width:100%; height:auto; position:static; flex-direction:row; flex-wrap:wrap; align-items:center; padding:10px 12px; }
-    nav { flex-direction:row; flex-wrap:wrap; }
+    #menu { display:inline-flex; margin-left:auto }
+    .side:not(.open) nav,.side:not(.open) .side-actions { display:none }
+    .side { justify-content:space-between; padding:6px 12px; gap:6px }
+    nav { width:100%; flex-direction:row; flex-wrap:wrap; }
+    .nav-btn { width:auto; gap:6px }
+    .content:has(#view-desk:not([hidden])) > .topbar { display:none }
+    main:has(#view-desk:not([hidden])) { padding:4px }
+    #view-desk { height:calc(100dvh - 70px); min-height:380px; border-radius:12px }
     .guard-box, .side-spacer { display:none; }
   }
 </style>
@@ -163,8 +177,10 @@ export function adminPage(): string {
           <span id="sideVer">加载中…</span>
         </div>
       </div>
+      <button class="ghost sm" id="menu" aria-expanded="false" aria-controls="nav">工作台菜单</button>
       <nav id="nav">
-        <button class="nav-btn active" data-tab="overview"><span>概览与智能体</span><span class="nav-badge" id="nb-agents">0</span></button>
+        <button class="nav-btn active" data-tab="desk"><span>爱弥斯 · 助理</span><span id="nb-desk" class="nav-badge">…</span></button>
+        <button class="nav-btn" data-tab="overview"><span>概览与智能体</span><span class="nav-badge" id="nb-agents">0</span></button>
         <button class="nav-btn" data-tab="devices"><span>设备与配对</span><span class="nav-badge" id="nb-devices">0/0</span></button>
         <button class="nav-btn" data-tab="models"><span>模型与语音</span><span class="nav-badge" id="nb-voice">-</span></button>
         <button class="nav-btn" data-tab="data"><span>人设记忆与账单</span><span class="nav-badge" id="nb-mem">0</span></button>
@@ -193,7 +209,10 @@ export function adminPage(): string {
       </header>
 
       <main>
-        <section id="view-overview" class="tab-view">
+        <section id="view-desk" class="tab-view">
+          <p id="desk-status" role="status">正在接入爱弥斯…</p><div id="desk-root"></div>
+        </section>
+        <section id="view-overview" class="tab-view" hidden>
           <div class="kpi-grid" id="kpis"></div>
           <div class="card">
             <h2>
@@ -405,11 +424,18 @@ export function adminPage(): string {
   const base = location.pathname.replace(/\\/admin\\/?$/, "");
   const $ = (id) => document.getElementById(id);
   let token = sessionStorage.getItem(KEY) || "";
-  let activeTab = "overview";
+  let activeTab = "desk";
   let boardStatusFilter = "";
   let lastId = 0;
   let followTimer = null;
-  let pollTimer = null;
+  let connection = null, unmount = null, notify = null;
+  function disconnect() {
+    connection?.abort();
+    connection = null;
+    unmount?.();
+    notify = unmount = null;
+    $("nb-desk").textContent = "…";
+  }
   let lastOverview = null;
   let lastAgents = [];
   let names = {};
@@ -418,6 +444,7 @@ export function adminPage(): string {
   const savedTheme = localStorage.getItem(THEME_KEY) || "light";
   document.documentElement.setAttribute("data-theme", savedTheme);
   const updateThemeBtn = () => {
+    $("desk-root").dataset.theme = document.documentElement.dataset.theme;
     $("themeBtn").textContent = document.documentElement.getAttribute("data-theme") === "dark" ? "切换到日间模式" : "切换到暗夜模式";
   };
   updateThemeBtn();
@@ -468,17 +495,26 @@ export function adminPage(): string {
     sessionStorage.removeItem(KEY);
     token = "";
     stopFollow();
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    disconnect();
     $("app").hidden = true;
     $("login").hidden = false;
     $("loginError").textContent = msg || "";
   }
 
+  function menu(open) {
+    $("menu").setAttribute("aria-expanded", String(open));
+    $("menu").parentElement.classList.toggle("open", open);
+  }
+  $("menu").onclick = () => menu($("menu").getAttribute("aria-expanded") !== "true");
   function switchTab(tab) {
+    menu(false);
     activeTab = tab;
     for (const b of document.querySelectorAll("[data-tab]")) b.classList.toggle("active", b.dataset.tab === tab);
     for (const s of document.querySelectorAll(".tab-view")) s.hidden = s.id !== "view-" + tab;
     window.scrollTo(0, 0);
+    if (tab === "desk") notify?.(true);
+    if (tab === "overview") loadAgents().catch(() => {});
+    if (tab === "devices") loadDevices().catch(() => {});
     if (tab === "logs") loadLogs().catch(() => {});
     else if (tab === "data") loadDataTab().catch(() => {});
     else if (tab === "models") loadModelsConfig().catch(() => {});
@@ -496,7 +532,7 @@ export function adminPage(): string {
       $("login").hidden = true;
       $("app").hidden = false;
       await loadAll();
-      startPoll();
+      connect();
     } catch (e) {
       if (e.message !== "unauthorized") $("loginError").textContent = e.message;
     }
@@ -1199,6 +1235,7 @@ export function adminPage(): string {
   function renderQuickList() {
     const q = $("quickInput").value.trim().toLowerCase();
     const tabs = [
+      { label: "页签 · 爱弥斯、交班与生活事务", run: () => switchTab("desk") },
       { label: "页签 · 概览与智能体看板", run: () => switchTab("overview") },
       { label: "页签 · 设备与配对", run: () => switchTab("devices") },
       { label: "页签 · 模型与语音诊断", run: () => switchTab("models") },
@@ -1237,21 +1274,67 @@ export function adminPage(): string {
   $("enter").onclick = enter;
   $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") enter(); });
   $("logout").onclick = () => showLogin("");
-  $("refreshBtn").onclick = () => loadAll().catch(() => {});
+  $("refreshBtn").onclick = () => loadAll().then(() => unmount ? notify?.(true) : connect()).catch(() => {});
 
-  const startPoll = () => {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(() => {
-      if (token && !document.hidden) {
-        loadOverview().catch(() => {});
-        if (activeTab === "overview") loadAgents().catch(() => {});
+  async function connect() {
+    disconnect();
+    if (!token) return;
+    connection = new AbortController();
+    const { signal } = connection;
+    const status = $("desk-status");
+    status.hidden = false;
+    status.textContent = "正在接入爱弥斯…";
+    let revision = "";
+    let version = lastOverview?.version;
+    try {
+      const ui = await import(base + "/app/workbench.js?v=" + encodeURIComponent(version));
+      if (signal.aborted) return;
+      if (ui.version !== version) throw Error("version");
+      unmount = ui.mount($("desk-root"), {
+        auth: { server: location.origin + base, token, deviceId: "admin", deviceName: "工作台" },
+        subscribe(fn) { notify = fn; fn(true); return () => { if (notify === fn) notify = null; }; },
+        badge(count) { $("nb-desk").textContent = count ? count + " 待办" : "在线"; },
+      });
+      status.hidden = true;
+    } catch {
+      if (signal.aborted) return;
+      status.textContent = "助理页面未就绪，请刷新或检查桌面端版本。设备与诊断仍可使用。";
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) { notify?.(true); loadOverview().catch(() => {}); }
+    }, { signal });
+    while (!signal.aborted) {
+      try {
+        const update = await api("/v1/admin/changes?since=" + encodeURIComponent(revision), {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(32000)])
+        });
+        if (signal.aborted) break;
+        if (update.version !== version) {
+          notify?.(true);
+          status.hidden = false;
+          status.textContent = "工作台已更新，请保留草稿后刷新页面。";
+          return;
+        }
+        if (!update.revision) throw Error("missing revision");
+        const changed = revision !== update.revision;
+        revision = update.revision;
+        if (changed) notify?.(true);
+        if (!document.hidden) {
+          await Promise.all([loadOverview(), activeTab === "overview" && loadAgents(), activeTab === "devices" && loadDevices()]);
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+      } catch {
+        if (signal.aborted) break;
+        notify?.(false);
+        revision = "";
+        await new Promise(resolve => setTimeout(resolve, 3000));
       }
-    }, 20000);
-  };
+    }
+  }
 
   if (token) {
     $("app").hidden = false;
-    loadAll().then(startPoll).catch((e) => { if (e.message !== "unauthorized") $("greetSub").textContent = e.message; });
+    loadAll().then(connect).catch((e) => { if (e.message !== "unauthorized") $("greetSub").textContent = e.message; });
   } else {
     showLogin("");
   }
