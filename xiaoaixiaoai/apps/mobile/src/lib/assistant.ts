@@ -7,6 +7,7 @@ import { exchange } from "./response";
 import { create } from "zustand";
 import {
   effectiveAgentStatus,
+  type ImageSource,
   type Agent,
   type AssistantItem,
   type AssistantReplyDraft,
@@ -180,7 +181,7 @@ export function resetWorkView() {
   clearTimeout(expiryTimer);
   pendingNotices.clear();
   useAssistant.setState(s => ({
-    items: s.items.filter(i => i.role !== "notice"), unread: 0,
+    items: s.items.filter(i => i.role !== "notice" && !i.imageSources?.length && !i.images?.some(image => image.source)), unread: 0,
     grants: undefined, projects: [], projectDirectory: [], briefing: undefined,
     works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined,
     draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined,
@@ -283,6 +284,11 @@ export function upsertItem(item: AssistantItem): void {
 export function onAssistantFrame(f: ServerFrame): boolean {
   switch (f.type) {
     case "assistant_item": {
+      // An image-dependent answer needs the current authenticated view too.
+      if (f.item.imageSources?.length || f.item.images?.some(image => image.source)) {
+        void loadAssistant();
+        return true;
+      }
       if (f.item.role === "notice") {
         if (!watching && !useAssistant.getState().items.some(i => i.id === f.item.id))
           pendingNotices.add(f.item.id);
@@ -473,13 +479,14 @@ export async function excludeReply({ id, version }: AssistantReplyCorrection) {
   await submitControl("exclude-reply", command);
 }
 
-export async function sendToAssistant(text: string): Promise<void> {
+export async function sendToAssistant(text: string, imageRef?: ImageSource): Promise<void> {
   const server = useSettings.getState().server;
   if (isMockServer(server)) {
-    mockAssistant.say(text);
+    mockAssistant.say(text, "text", imageRef);
     return;
   }
-  const r = await api<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text } });
+  const r = await api<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text, imageRef } });
+  if (imageRef) { void loadAssistant(); return; }
   admitItem(r.item);
 }
 

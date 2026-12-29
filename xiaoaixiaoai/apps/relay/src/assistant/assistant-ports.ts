@@ -1,5 +1,7 @@
 import type {
   BriefSource,
+  ImageSource,
+  ArtworkImage,
   Agent,
   AssistantAction,
   AssistantItem,
@@ -44,6 +46,8 @@ export interface AssistantHost {
   event?(e: EventInput): void;
   /** Reads the event log, for the `read_logs` tool. */
   logs?(q: EventQuery): LogEntry[];
+  /** The host verifies the exact event and its content-addressed output. */
+  image?(agent: Agent, event: string, id: string, version: number): Promise<{ image: ArtworkImage; data: string }>;
   /** Optional WeChat bill & savings budget planning plugin. */
   ledger?: LedgerService;
 }
@@ -135,6 +139,7 @@ export interface Turn {
   /** Clickable references seen in this foreground read. Not send receipts. */
   sources?: BriefSource[];
   consulted?: Map<string, Consultation>;
+  vision?: import('./image-scope.ts').ImageScope;
   noticeReplies?: Map<string, NoticeReply>;
   occasion: Occasion;
   actions: Pick<AssistantAction, "kind" | "state">[];
@@ -153,6 +158,7 @@ export type RunModel = (
   opts: {
     occasion: Occasion;
     question?: AssistantItem;
+    imageRef?: ImageSource;
     userText?: string;
     owner?: string;
     presentation?: Pick<AssistantItem, "draftNote">;
@@ -179,6 +185,8 @@ export type RunModel = (
   steps: string[];
   tools: string[];
   sources?: BriefSource[];
+  images?: ArtworkImage[];
+  imageSources?: ImageSource[];
   notice?: ReviewedNotice;
   revisitMinutes?: number;
   replyOrigin?: AssistantItem["replyOrigin"];

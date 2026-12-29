@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   effectiveAgentStatus, conversationHead, deliveryText,
   type Agent,
+  type AgentGrant,
   type ConvEvent,
   type Device,
   type RuntimePendingQuestion,
@@ -24,9 +25,15 @@ import {
   X,
 } from "lucide-react";
 import type { RelaySocket } from "../lib/relay-ws";
+import type { StoredAuth } from "../lib/api";
+import { originalImages, type ImageQuote } from "../../../../packages/protocol/src/artwork-view.ts";
+import { ArtworkGallery } from "./ArtworkGallery";
 import { Markdown } from "./Markdown";
 
 interface Props {
+  auth: StoredAuth;
+  grants?: AgentGrant[];
+  onImage: (quote: ImageQuote) => void;
   agent: Agent;
   device?: Device;
   socket: RelaySocket | null;
@@ -206,7 +213,7 @@ function PendingQuestionCard({
   );
 }
 
-export function AgentInspector({ agent, device, socket, onClose, onToast }: Props) {
+export function AgentInspector({ auth, grants, onImage, agent, device, socket, onClose, onToast }: Props) {
   const [viewMode, setViewMode] = useState<"chat" | "terminal">("chat");
   const [events, setEvents] = useState<ConvEvent[]>([]);
   const [more, setMore] = useState(false);
@@ -245,6 +252,7 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
           });
           if (sequence.current !== current) return;
           if (!activeSub && agent.sessionKey && res.sessionKey !== agent.sessionKey) throw new Error("原会话已改变。");
+          if (res.events.some(e => e.session !== res.sessionKey)) throw new Error("原会话已改变。");
           setEvents(res.events);
           setMore(res.more);
           setNextBefore(res.nextBefore ?? null);
@@ -307,6 +315,7 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
 
   const loadOlder = async () => {
     if (!socket || !nextBefore || loadingOlder) return;
+    const revision = sequence.current;
     setLoadingOlder(true);
     try {
       const res = await socket.rpc(agent.deviceId, "session.events", {
@@ -315,6 +324,9 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
         limit: 60,
         before: nextBefore,
       });
+      if (sequence.current !== revision) return;
+      if ((!activeSub && agent.sessionKey && res.sessionKey !== agent.sessionKey) ||
+          res.events.some(e => e.session !== res.sessionKey)) throw new Error("原会话已改变。");
       setEvents((prev) => [...res.events, ...prev]);
       setMore(res.more);
       setNextBefore(res.nextBefore ?? null);
@@ -579,9 +591,11 @@ export function AgentInspector({ agent, device, socket, onClose, onToast }: Prop
                 );
               }
               if (ev.kind === "assistant_message") {
+                const images = activeSub || error ? [] : originalImages(agent.key, agent.sessionKey, ev, grants);
                 return (
                   <div key={ev.id} className="msg-row assistant" style={{ maxWidth: "98%" }}>
                     <div className="bubble" style={{ fontSize: 13.5, width: "100%" }}>
+                      {!!images.length && <ArtworkGallery images={images} server={auth.server} token={auth.token} onQuote={onImage} />}
                       <Markdown text={ev.text} />
                       <div className="bubble-tools">
                         <span>{fmtTime(ev.ts)}</span>

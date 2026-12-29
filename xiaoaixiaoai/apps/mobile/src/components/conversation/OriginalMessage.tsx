@@ -3,6 +3,9 @@ import { Pressable, View } from "react-native";
 import Markdown, { type RenderRules } from "react-native-markdown-display";
 import { Text } from "react-native-paper";
 import type { ConvEvent } from "@xiaoaixiaoai/protocol";
+import { originalImages } from "../../../../../packages/protocol/src/artwork-view.ts";
+import { ArtworkGallery, GalleryVisible } from "../media";
+import { useAssistant } from "../../lib/assistant";
 import { usePalette } from "../../theme/theme";
 import { messageTime } from "../../lib/inbox";
 import { useSettings } from "../../lib/store";
@@ -21,7 +24,8 @@ function Formatted({ text, scale }: { text: string; scale: number }) {
   return <Markdown style={styles} rules={rules} onLinkPress={() => false}>{fixCjkEmphasis(text)}</Markdown>;
 }
 
-export function OriginalMessage({ row, author, target, latest, measure }: {
+export function OriginalMessage({ row, author, target, latest, measure, agentKey, session, showImage, onToast }: {
+  agentKey: string; session: string; showImage: boolean; onToast: (text: string) => void;
   row: Extract<ConvEvent, { kind: "user_message" | "assistant_message" }>;
   author: string;
   target: boolean;
@@ -30,9 +34,11 @@ export function OriginalMessage({ row, author, target, latest, measure }: {
 }) {
   const p = usePalette();
   const scale = useSettings(s => s.textScale);
+  const grants = useAssistant(s => s.grants);
+  const images = originalImages(agentKey, session, row, grants);
   const mine = row.kind === "user_message";
   const progress = !mine && row.phase === "commentary";
-  const role = progress ? "公开进度" : !mine && row.phase === "final_answer" ? "本轮答复" : author;
+  const role = row.partial && images.length ? "本轮中断 · 已出图" : progress ? "公开进度" : !mine && row.phase === "final_answer" ? "本轮答复" : author;
   const accent = mine ? p.accentText : p.skyText;
   const incomplete = row.truncated || (row.partial && !progress);
   const [literal, setLiteral] = useState(false);
@@ -54,9 +60,12 @@ export function OriginalMessage({ row, author, target, latest, measure }: {
           <Text style={{ color: p.accentText, fontSize: 13, textAlign: "right" }}>{literal ? "看排版" : "看原文"}</Text>
         </Pressable> : null}
       </View>
+      {images.length ? <GalleryVisible.Provider value={showImage}>
+        <ArtworkGallery images={images} onSaved={onToast} onError={onToast} />
+      </GalleryVisible.Provider> : null}
       {formatted && !literal ? <Formatted text={row.text} scale={scale} /> :
         <Text selectable style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 26 * scale }}>{row.text}</Text>}
-      {incomplete ? <Text style={{ color: p.error }}>原文不完整</Text> : null}
+      {incomplete && (!images.length || row.truncated) ? <Text style={{ color: p.error }}>原文不完整</Text> : null}
     </View>
   );
 }

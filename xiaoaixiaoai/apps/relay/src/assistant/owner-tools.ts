@@ -130,6 +130,7 @@ const order = {
     separate: { type: "object", additionalProperties: false, required: ["snapshot", "request"],
       description: "同一原会话已有待确认稿，且本人明确要求保留并独立另拟时填写。snapshot 来自本轮 draft_target_required，request 逐字摘录本轮另拟要求，不能只抄待发正文。不清楚时先核对。",
       properties: { snapshot: { type: "string" }, request: { type: "string", minLength: 1, maxLength: 2000 } } },
+    image: { type: "string", description: "本人要求用原图续作时，传本轮已查看的图片编号。与 message 一起传给该图的原会话。" },
     message, ...drafting, report, source: sourceChoice, reference: conversationReference,
   },
 };
@@ -201,6 +202,8 @@ export const finish: ToolDef = {
   name: "finish_turn",
   description: "用 text 直接回答，选择所依据的记录和原话供展开核对。没查到确切依据的每一项放入 unverified。不会提交计划。未提交的提案会丢弃，未办事项继续保留。",
   input_schema: { type: "object", additionalProperties: false, properties: {
+    images: { type: "array", maxItems: 6, uniqueItems: true, items: { type: "string" },
+      description: "附上这次真正看过的图片编号，按展示顺序排列，空数组不附图。" },
     text: { type: "string", minLength: 1, maxLength: 4000, description: "答复正文，通话只会念这段。说清实际结果和不确定处。仅展示或朗读原记录、选用已有建议时省略。" },
     unverified: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 80 },
       description: "逐项摘录未能核实的目标，只能取本轮本人原话中的连续短语，不写结论。" },
@@ -365,9 +368,10 @@ export function proposal(input: Record<string, unknown>): PersonalProposal | und
   const orders = Array.isArray(work) ? work : work === undefined ? [] : [work];
   if ((work !== undefined && !orders.length) || orders.length > 4) return;
   for (const order of orders) {
-    if (revision !== undefined || !object(order) || !fields(order, "ref", "message", "instruction", "apart", "resume", "report", "source", "reference", "separate") ||
+    if (revision !== undefined || !object(order) || !fields(order, "ref", "image", "message", "instruction", "apart", "resume", "report", "source", "reference", "separate") ||
       (order.separate !== undefined && ((!order.message && !order.instruction) || !object(order.separate) ||
         !fields(order.separate, "snapshot", "request") || !value(order.separate.snapshot) || !value(order.separate.request, 2000))) ||
+      (order.image !== undefined && (!order.message || !value(order.image, 24))) ||
       (order.reference !== undefined && (!order.instruction || !isConversationReference(order.reference))) ||
       (order.source !== undefined && (!isSourceChoice(order.source) || (!order.message && !order.instruction))) ||
       !value(order.ref, 240) || (order.message !== undefined && !value(order.message, 4000)) ||

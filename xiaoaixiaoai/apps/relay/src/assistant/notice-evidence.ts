@@ -1,11 +1,11 @@
-import { effectiveAgentStatus, observationLabel, type Agent, type BriefSource, type NoticeVerdict } from "@xiaoaixiaoai/protocol";
+import { effectiveAgentStatus, observationLabel, type Agent, type ImageArtifact, type ArtworkImage, type BriefSource, type NoticeVerdict } from "@xiaoaixiaoai/protocol";
 import { headTail, STATUS_ZH } from "./assistant-format.ts";
 import { isCredential } from "./memory.ts";
 import { clip, noEmoji, oneLine } from "./speech.ts";
 
 /** Ephemeral original used to verify the exact reply again at publication.
  * Never store this object in a notice, a pending job or the event log. */
-export type NoticeReply = { source: BriefSource; text: string; progress?: true };
+export type NoticeReply = { source: BriefSource; text: string; progress?: true; artifacts?: ImageArtifact[]; images?: ArtworkImage[] };
 export type NoticeHeading = { subject: string } | { title: string; stage?: string };
 export function headingFor(heading: NoticeHeading | undefined, stage: string) {
   if (!heading) return { title: stage, stage };
@@ -19,6 +19,7 @@ export type ReviewedNotice = {
   body: string;
   details?: string;
   replies: NoticeReply[];
+  images?: ArtworkImage[];
 };
 
 function subjectOf(a: Agent) {
@@ -49,7 +50,8 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
     remaining -= reply.text.length;
     const id = "r" + (originals.size + 1);
     originals.set(id, reply);
-    const citation = { id, at: reply.source.at, text: reply.text };
+    const citation = { id, at: reply.source.at, text: reply.text,
+      ...(reply.artifacts?.length && { imagesAvailable: reply.artifacts.length, imagesSeen: reply.images?.length ?? 0 }) };
     return reply.progress ? { ...subject, progress: citation } : { ...subject, reply: citation };
   });
   const review = { ...labels, subjects };
@@ -73,7 +75,8 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
     const body = speech || (line.length <= 220 ? line : clip(lifecycle, 220));
     const details = [grounded ? vote.details : undefined, ...(body === line ? [] : quotes)]
       .filter(Boolean).join("\n");
-    return { ...labels, verdict: grounded && vote.needsDecision ? "decide" : verdict,
+    const images = selected.flatMap(r => r.images ?? []);
+    return { ...labels, ...(images.length && { images }), verdict: grounded && vote.needsDecision ? "decide" : verdict,
       body, details: details || undefined, replies: selected };
   }
   return { review, publish };

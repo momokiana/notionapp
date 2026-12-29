@@ -50,6 +50,7 @@ import { ModelConfigService } from "./assistant/model-config.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
 import { EventLog, levelsFrom, parseSince, redact, type EventInput } from "./eventlog.ts";
 import { workspace, WorkspaceChanges } from "./workspace.ts";
+import { Artifacts, imageSource, imageQuery, sendImage } from "./artifacts.ts";
 import { adminPage } from "./admin.ts";
 import {
   buildDiagnosticsBundle,
@@ -179,6 +180,7 @@ export class Relay {
   private liveCall?: { ws: WebSocket; deviceId: string };
   private runtimeTaskUploadRate = new RuntimeTaskUploadRate();
   readonly ledger: LedgerService;
+  private readonly artifacts: Artifacts;
   readonly assistant: Assistant;
   readonly modelConfig: ModelConfigService;
 
@@ -216,6 +218,12 @@ export class Relay {
         ? this.buildLlm(initialTargets)
         : undefined);
     const hasVoice = opts.live?.provider === "local";
+    this.artifacts = new Artifacts({
+      agents: () => this.allAgents(),
+      connection: id => this.conns.get(id),
+      permissions: () => this.assistant.permissions,
+      read: (id, params) => this.callHost(id, "artifact.get", params, 25_000),
+    });
     this.assistant = new Assistant({
       store: this.store,
       llm,
@@ -230,6 +238,7 @@ export class Relay {
       host: {
         devices: () => this.devices(),
         agents: () => this.allAgents(),
+        image: this.artifacts.forModel.bind(this.artifacts),
         call: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs),
         toViewers: (frame) => this.toViewers(frame),
         log: this.log,
@@ -692,6 +701,27 @@ export class Relay {
       return;
     }
 
+    if (path === "/v1/artifacts" && (req.method === "GET" || req.method === "HEAD")) {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
+        sendError(res, 401, "unauthorized", "请先连接到小爱。");
+        return;
+      }
+      const actor = auth === "admin" ? auth : auth.id;
+      const source = imageQuery(url.searchParams);
+      if (!source) return sendError(res, 400, "bad_request", "需要原会话里的图片。");
+      const pinned = this.artifacts.pin(source, actor);
+      if (!pinned) return sendError(res, 403, "forbidden", "图片来源已变化或不在可见范围内。");
+      try {
+        const { image, data } = await this.artifacts.read(pinned, actor, () => res.destroyed);
+        if (!this.artifacts.pin(pinned, actor)) throw new Error();
+        sendImage(res, image, data, url.searchParams.get("download") === "1", req.method === "HEAD");
+      } catch {
+        if (!res.destroyed && !res.headersSent) sendError(res, 404, "not_found", "原图暂时不可用，请在原会话重新查看。");
+      }
+      return;
+    }
+
     const mediaMatch = /^\/v1\/media\/([A-Za-z0-9_-]{6,48})$/.exec(path);
     if (mediaMatch && (req.method === "GET" || req.method === "HEAD")) {
       if (!auth || (auth !== "admin" && auth.kind !== "viewer")) {
@@ -703,19 +733,7 @@ export class Relay {
         sendError(res, 404, "not_found", "图片不存在或已过期");
         return;
       }
-      const download = url.searchParams.get("download") === "1";
-      const name = media.name.replace(/[/\\\x00-\x1f\x7f]/g, "_");
-      const fallback = name.replace(/[^\x20-\x7e]|["%]/g, "_");
-      const encoded = encodeURIComponent(Buffer.from(name).toString("utf8"))
-        .replace(/['()*]/g, (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
-      res.writeHead(200, {
-        "Content-Type": media.mime,
-        "Content-Length": String(media.bytes),
-        "Cache-Control": "private, max-age=86400",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${fallback}"; filename*=UTF-8''${encoded}`,
-      });
-      res.end(req.method === "HEAD" ? undefined : media.data);
+      sendImage(res, media, media.data, url.searchParams.get("download") === "1", req.method === "HEAD");
       return;
     }
 
@@ -1037,7 +1055,16 @@ export class Relay {
         sendError(res, 400, "bad_request", "消息是空的");
         return;
       }
-      sendJson(res, 200, { item: this.assistant.say(text, asker) });
+      const raw = payload?.imageRef;
+      const ref = imageSource(raw);
+      if (raw !== undefined && !ref) return sendError(res, 400, "bad_request", "图片引用无效，请重新选择。");
+      const pinned = ref && this.artifacts.pin(ref, asker.id);
+      if (ref && !pinned) return sendError(res, 403, "forbidden", "请重新核对引用图片的原会话和授权。");
+      try {
+        sendJson(res, 200, { item: this.assistant.say(text, asker, "text", pinned) });
+      } catch {
+        sendError(res, 409, "bad_request", "会话状态已变化，请刷新后再试。");
+      }
       return;
     }
     if (req.method === "POST" && path === "/v1/assistant/reply-drafts") {
@@ -1329,7 +1356,7 @@ export class Relay {
     const from = p.from === "relay" ? "assistant" : (this.store.getDevice(p.from)?.name ?? p.from);
     const to = this.store.getDevice(p.target)?.name ?? p.target;
     // Don't let a runtime-supplied dispatch error accidentally put private task data in the log.
-    const outcome = error ? (p.method.startsWith("runtimeSessions.") ? "failed" : `${error.code}: ${error.message.slice(0, 200)}`) : "ok";
+    const outcome = error ? ((p.method.startsWith("runtimeSessions.") || p.method === "artifact.get") ? "failed" : `${error.code}: ${error.message.slice(0, 200)}`) : "ok";
     this.events.record({
       kind: "rpc",
       level: error ? (error.code === "internal" || error.code === "timeout" || error.code === "offline" ? "warn" : "info") : "info",
@@ -2018,6 +2045,10 @@ export class Relay {
       fail({ code: "bad_request", message: "rpc needs id, to and method" });
       return;
     }
+    if (method === "artifact.get") {
+      fail({ code: "forbidden", message: "请通过已授权的图片入口查看。" });
+      return;
+    }
     const from = caller.device.id;
     if (to === from) {
       fail({ code: "bad_request", message: "cannot call yourself through the relay" });
@@ -2158,7 +2189,7 @@ function plainEvent(m: string): EventInput {
 /** What a mutating call was about, short; message text clipped. */
 function rpcSummary(method: string, params: unknown): Record<string, unknown> | undefined {
   // Runtime operations are manual and private; never retain their inputs or target IDs.
-  if (method.startsWith("runtimeSessions.")) return undefined;
+  if (method.startsWith("runtimeSessions.") || method === "artifact.get") return undefined;
   if (!params || typeof params !== "object") return undefined;
   const p = params as Record<string, unknown>;
   const out: Record<string, unknown> = {};

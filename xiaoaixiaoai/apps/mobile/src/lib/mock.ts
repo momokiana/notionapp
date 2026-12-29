@@ -14,6 +14,7 @@ import {
   rowsChange,
   sameProjectTarget,
   type Agent,
+  type ImageSource,
   type AssistantItem,
   type AssistantMemoryItem,
   type AssistantPersonaConfig,
@@ -37,6 +38,7 @@ import {
   type TerminalRowsEvent,
   type TerminalStreamParams,
 } from "@xiaoaixiaoai/protocol";
+import { originalImages } from "../../../../packages/protocol/src/artwork-view.ts";
 import { useLive } from "./store";
 import { correctionTarget } from "./assistant-sync.ts";
 import { currentWorkCommand } from "./assistant-work.ts";
@@ -403,6 +405,11 @@ const samples:Record<string,[string,string,number]>={
   "dsh:demo-export":["今天能导出和弦清单吗？","示例文件已经导出，还在核对变调夹的位置。",17],
   "antigravity:demo-view":["手机上还有文字被截断吗？","小屏布局已经改好，长标题会自动换行。",8],
 };
+const sampleSession = "claude:demo-2";
+const sampleArt = [
+  { id: "sample-pet", name: "雪绒.png", mime: "image/png", bytes: 263333 },
+  { id: "sample-portrait", name: "头像.png", mime: "image/png", bytes: 548042 },
+];
 function baseConversation(session: string): ConvEvent[] {
   if(session==="claude:demo-1") return [...history(session),...conversation(session)];
   const sample=samples[session];
@@ -411,7 +418,8 @@ function baseConversation(session: string): ConvEvent[] {
   const ts=demoEpoch-minutes*MIN;
   return [
     {id:session+"-ask",session,turnId:"turn-"+session,ts:ts-MIN,kind:"user_message",text:request},
-    {id:session+"-reply",session,turnId:"turn-"+session,ts,kind:"assistant_message",text:response},
+    {id:session+"-reply",session,turnId:"turn-"+session,ts,kind:"assistant_message",text:response,
+      ...(session === sampleSession && { artifacts: sampleArt }) },
   ];
 }
 
@@ -934,6 +942,12 @@ function seedDesk() {
           records: "值守已到期。实际读取 2 次，审查 1 次，失败 1 次，漏查 5 次。" } },
     );
   }
+  const sample = agents.find(a => a.sessionKey === sampleSession);
+  const reply = baseConversation(sampleSession).at(-1);
+  if (sample && reply) {
+    assistantItems.push({ id: "demo-illustrations", ts: demoEpoch - MIN, role: "assistant",
+      text: "桌宠的两张参考图在这里，点开就能看大图。", images: originalImages(sample.key, sampleSession, reply, demoScopes()) });
+  }
   demoAffairs.push({id:"demo-parcel",kind:"reminder",text:"回家前取快递",createdAt:now(),dueAt:now()+35*MIN,state:"waiting"},
     {id:"demo-photo",kind:"todo",text:"把周末拍的照片挑几张洗出来",createdAt:now(),state:"waiting"});
 }
@@ -1044,10 +1058,10 @@ export const mockAssistant = {
     }
     return demoState();
   },
-  say(text: string, via: "text" | "voice" = "text") {
-    aput({ id: aid("u"), ts: now(), role: "user", text, via });
+  say(text: string, via: "text" | "voice" = "text", imageRef?: ImageSource) {
+    aput({ id: aid("u"), ts: now(), role: "user", text, via, ...(imageRef && { imageSources: [imageRef] }) });
     aput({ id: aid("a"), ts: now(), role: "assistant", error: true,
-      text: "演示模式没有连接 Astra。我还不能处理这条消息，你可以手动查看会话和管理事务。" });
+      text: imageRef ? "演示模式只展示图片和引用操作，没有把图片发给 Astra 或电脑。" : "演示模式没有连接 Astra。我还不能处理这条消息，你可以手动查看会话和管理事务。" });
   },
   edit: noAstra,
   compose: noAstra,

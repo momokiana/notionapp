@@ -1,195 +1,137 @@
-import { useEffect, useState } from "react";
-import type { ArtworkImage } from "@xiaoaixiaoai/protocol";
-import { ChevronLeft, ChevronRight, Download, Image as ImageIcon, Loader2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { MEDIA_LIMITS } from "@xiaoaixiaoai/protocol";
+import { type GalleryImage, formatBytes, imagePath, imageQuote, type ImageQuote } from "../../../../packages/protocol/src/artwork-view.ts";
+import { ChevronLeft, ChevronRight, Download, Image as ImageIcon, Loader2, X, ZoomIn, ZoomOut } from "lucide-react";
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
+type Access = { server: string; token: string };
+type Props = Access & { images: GalleryImage[]; onQuote?: (selection: ImageQuote) => void };
 
-function useAuthedBlobUrl(server: string, token: string, mediaId: string): { url: string | null; failed: boolean } {
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-
+/** Only fetch near the viewport. Object URLs belong to the exact URL and
+ * viewer, and are revoked on scroll-out, session replacement and logout. */
+function usePhoto({ server, token }: Access, image: GalleryImage, visible: boolean) {
+  const uri = server.replace(/\/+$/, "") + imagePath(image);
+  const [attempt, reload] = useState(0);
+  const [photo, set] = useState<{ uri: string; token: string; attempt: number; url?: string }>();
   useEffect(() => {
-    let alive = true;
-    let created: string | null = null;
-    setUrl(null);
-    setFailed(false);
+    if (!visible || !token) { set(undefined); return; }
     const ac = new AbortController();
-    fetch(`${server}/v1/media/${encodeURIComponent(mediaId)}`, {
-      signal: ac.signal,
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let created: string | undefined;
+    fetch(uri, { signal: ac.signal, cache: "no-store", redirect: "error",
+      headers: { Authorization: "Bearer " + token } })
+      .then(res => {
+        if (!res.ok) throw Error();
         return res.blob();
-      })
-      .then((blob) => {
-        if (!alive) return;
+      }).then(blob => {
+        if (ac.signal.aborted) return;
+        if (!blob.size || !MEDIA_LIMITS.mimes.some(m => m === blob.type) || (image.mime && blob.type !== image.mime)) throw Error();
         created = URL.createObjectURL(blob);
-        setUrl(created);
-      })
-      .catch(() => {
-        if (alive && !ac.signal.aborted) setFailed(true);
-      });
-
+        set({ uri, token, attempt, url: created });
+      }).catch(() => { if (!ac.signal.aborted) set({ uri, token, attempt }); });
     return () => {
-      alive = false;
       ac.abort();
       if (created) URL.revokeObjectURL(created);
     };
-  }, [server, token, mediaId]);
-
-  return { url, failed };
+  }, [uri, token, attempt, visible, image.mime]);
+  const entry = visible && photo?.uri === uri && photo.token === token && photo.attempt === attempt ? photo : undefined;
+  return { url: entry?.url, failed: !!entry && !entry.url, retry: () => reload(n => n + 1),
+    invalid: () => set({ uri, token, attempt }) };
 }
 
-function ArtworkThumb({
-  image,
-  server,
-  token,
-  single,
-  onOpen,
-}: {
-  image: ArtworkImage;
-  server: string;
-  token: string;
-  single: boolean;
-  onOpen: (blobUrl: string | null) => void;
+function Thumb({ image, access, single, index, open }: {
+  image: GalleryImage; access: Access; single: boolean; index: number; open: () => void;
 }) {
-  const { url, failed } = useAuthedBlobUrl(server, token, image.id);
-
+  const element = useRef<HTMLButtonElement>(null);
+  const [visible, show] = useState(false);
+  useEffect(() => {
+    if (!element.current || typeof IntersectionObserver === "undefined") { show(true); return; }
+    const observer = new IntersectionObserver(([row]) => show(!!row?.isIntersecting), { rootMargin: "160px" });
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, []);
+  const { url, failed, retry, invalid } = usePhoto(access, image, visible);
   return (
-    <button
-      type="button"
-      className={`artwork-card ${single ? "single" : ""}`}
-      onClick={() => onOpen(url)}
-      title={`查看大图 ${image.name}`}
-    >
+    <button ref={element} type="button" className={single ? "artwork-card single" : "artwork-card"}
+      onClick={failed ? retry : open} title={(failed ? "重试 " : "查看大图 ") + image.name}>
       <div className="artwork-media">
-        {url ? (
-          <img src={url} alt={image.name} />
-        ) : failed ? (
-          <div className="artwork-placeholder">
-            <ImageIcon size={20} />
-            <span>加载失败</span>
-          </div>
-        ) : (
-          <div className="artwork-placeholder">
-            <Loader2 size={18} className="spin" />
-          </div>
-        )}
+        {url ? <img src={url} alt={image.name} onError={invalid} /> :
+          <div className="artwork-placeholder">{failed ? <><ImageIcon size={20} />点按重试</> : <Loader2 size={18} className="spin" />}</div>}
       </div>
       <div className="artwork-meta">
+        {!single && <span>图 {index + 1}</span>}
         <span className="artwork-name">{image.name}</span>
-        <span className="artwork-size">{formatBytes(image.bytes)}</span>
+        {image.bytes && <span className="artwork-size">{formatBytes(image.bytes)}</span>}
       </div>
     </button>
   );
 }
 
-export function ArtworkGallery({
-  images,
-  server,
-  token,
-}: {
-  images: ArtworkImage[];
-  server: string;
-  token: string;
-}) {
-  const [activeIdx, setActiveIdx] = useState<number | null>(null);
-  const current = activeIdx !== null ? images[activeIdx] : undefined;
-  const { url: activeUrl } = useAuthedBlobUrl(server, token, current?.id ?? "__none__");
+export function ArtworkGallery(props: Props) {
+  if (!props.images.length) return null;
+  return <Gallery key={JSON.stringify([props.server, props.images.map(imagePath)])} {...props} />;
+}
 
-  useEffect(() => {
-    if (activeIdx === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setActiveIdx(null);
-      else if (e.key === "ArrowLeft") setActiveIdx((i) => (i !== null && i > 0 ? i - 1 : i));
-      else if (e.key === "ArrowRight") setActiveIdx((i) => (i !== null && i < images.length - 1 ? i + 1 : i));
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [activeIdx, images.length]);
-
-  if (!images.length) return null;
+function Gallery({ images, onQuote, ...access }: Props) {
+  const [index, select] = useState<number>();
   const single = images.length === 1;
+  const current = index !== undefined ? images[index] : undefined;
+  return <>
+    <div className={single ? "artwork-grid single" : "artwork-grid"}>
+      {images.map((image, i) => <Thumb key={imagePath(image)} image={image} access={access}
+        single={single} index={i} open={() => select(i)} />)}
+    </div>
+    {current && index !== undefined && <Lightbox access={access} image={current} key={imagePath(current)}
+      count={images.length} index={index} onQuote={onQuote} close={() => select(undefined)}
+      step={d => select(Math.min(images.length - 1, Math.max(0, index + d)))} />}
+  </>;
+}
 
-  return (
-    <>
-      <div className={`artwork-grid ${single ? "single" : ""}`}>
-        {images.map((img, idx) => (
-          <ArtworkThumb
-            key={img.id}
-            image={img}
-            server={server}
-            token={token}
-            single={single}
-            onOpen={() => setActiveIdx(idx)}
-          />
-        ))}
+/** Native modal layer works in the workbench's shadow root too. */
+function Lightbox({ access, image, count, index, onQuote, close, step }: {
+  access: Access; image: GalleryImage; index: number; count: number; onQuote?: Props["onQuote"];
+  close: () => void; step: (delta: number) => void;
+}) {
+  const element = useRef<HTMLDialogElement>(null);
+  const [zoom, enlarge] = useState(false);
+  const { url, failed, retry, invalid } = usePhoto(access, image, true);
+  const quote = imageQuote(image, index);
+  useEffect(() => {
+    const dialog = element.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={element} className="lightbox-backdrop" aria-label="图片预览"
+    onClick={e => { if (e.target === e.currentTarget) close(); }}
+    onCancel={close} onKeyDown={e => {
+      if (e.key === "ArrowLeft") step(-1);
+      if (e.key === "ArrowRight") step(1);
+    }}>
+    <div className="lightbox-panel">
+      <div className="lightbox-head">
+        <strong title={image.name}>{image.name}</strong>
+        <span>{index + 1} / {count}{image.bytes && " · " + formatBytes(image.bytes)}</span>
+        <button type="button" className="lightbox-nav" onClick={close} aria-label="关闭预览"><X size={17} /></button>
       </div>
-
-      {current && (
-        <div className="lightbox-backdrop" onClick={() => setActiveIdx(null)}>
-          <div className="lightbox-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="lightbox-head">
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>{current.name}</div>
-                <div style={{ fontSize: 12, color: "rgba(255,255,255,0.68)" }}>
-                  {formatBytes(current.bytes)}
-                  {images.length > 1 && activeIdx !== null ? ` · ${activeIdx + 1} / ${images.length}` : ""}
-                </div>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {activeUrl && (
-                  <a
-                    href={activeUrl}
-                    download={current.name}
-                    className="icon-btn primary"
-                    style={{ textDecoration: "none" }}
-                  >
-                    <Download size={14} /> 下载原图
-                  </a>
-                )}
-                <button type="button" className="icon-btn" onClick={() => setActiveIdx(null)} title="关闭">
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-            <div className="lightbox-stage">
-              {images.length > 1 && activeIdx !== null && (
-                <button
-                  type="button"
-                  className="lightbox-nav"
-                  disabled={activeIdx === 0}
-                  onClick={() => setActiveIdx((i) => (i !== null && i > 0 ? i - 1 : i))}
-                  title="上一张"
-                >
-                  <ChevronLeft size={20} />
-                </button>
-              )}
-              {activeUrl ? (
-                <img src={activeUrl} alt={current.name} className="lightbox-img" />
-              ) : (
-                <Loader2 size={28} style={{ color: "#fff" }} />
-              )}
-              {images.length > 1 && activeIdx !== null && (
-                <button
-                  type="button"
-                  className="lightbox-nav"
-                  disabled={activeIdx >= images.length - 1}
-                  onClick={() => setActiveIdx((i) => (i !== null && i < images.length - 1 ? i + 1 : i))}
-                  title="下一张"
-                >
-                  <ChevronRight size={20} />
-                </button>
-              )}
-            </div>
-          </div>
+      <div className="lightbox-stage">
+        {count > 1 && <button type="button" className="lightbox-nav" disabled={index === 0}
+          onClick={() => step(-1)} aria-label="上一张"><ChevronLeft size={20} /></button>}
+        <div className={"lightbox-canvas" + (zoom ? " enlarged" : "")}>
+          {url ? <img src={url} alt={image.name} onError={invalid} onClick={() => enlarge(!zoom)} /> :
+            failed ? <button type="button" className="icon-btn" onClick={retry}>暂时看不到图片 · 重试</button> :
+              <Loader2 size={26} className="spin" />}
         </div>
-      )}
-    </>
-  );
+        {count > 1 && <button type="button" className="lightbox-nav" disabled={index === count - 1}
+          onClick={() => step(1)} aria-label="下一张"><ChevronRight size={20} /></button>}
+      </div>
+      <div className="lightbox-actions">
+        {url && <>
+          <button type="button" className="icon-btn" onClick={() => enlarge(!zoom)}>
+            {zoom ? <ZoomOut size={15} /> : <ZoomIn size={15} />}{zoom ? "适应窗口" : "放大"}
+          </button>
+          <a href={url} download={image.name} className="icon-btn"><Download size={15} />保存原图</a>
+          {quote && onQuote && <button type="button" className="icon-btn primary"
+            onClick={() => { close(); onQuote(quote); }}>引用这张</button>}
+        </>}
+      </div>
+    </div>
+  </dialog>;
 }

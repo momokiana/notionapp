@@ -2,6 +2,11 @@
 
 Base: the complete Crosery/herdr-pocket `v0.1.5` source at `3b7d070e37ae6c8dc65547e77f983b95dae957f6`. Original copyright, license and notices remain intact. This is not a new official upstream release.
 
+## v0.3.20
+
+- Shared event-bound image references across the Android app, desktop, workbench and Astra. Codex generation events and explicit exports in configured output directories can be previewed and quoted in place.
+- Added authenticated, chunked image delivery with content verification. Visual analysis and proactive reports use bounded image inputs. Follow-up work verifies the selected image in the original session before dispatch.
+
 ## v0.3.19
 
 - The phone, desktop and workbench share the same permission-checked chat reports and live project groups. Manual assignments take precedence over host project identifiers and workspace paths. Automatic grouping does not change permissions.

@@ -629,7 +629,7 @@ export class Host {
           ? ["runtimeSessions.submit", "runtimeSessions.receipt", "session.events", "session.children", "agent.seen", "terminal.read", "terminal.send", "terminal.interrupt", "spaces.list", "agent.create"]
           : [];
         const assistantAllowed = f.from === "relay" && runtime?.allowAssistant === true
-          ? ["sessions.list", "sessions.search", "sessions.read", "sessions.usage", "spaces.list", "agent.create", "terminal.interrupt"]
+          ? ["sessions.list", "sessions.search", "sessions.read", "sessions.usage", "spaces.list", "agent.create", "terminal.interrupt", "artifact.get"]
           : [];
         const voiceAllowed = f.from === "relay" && runtime?.localVoice?.enabled === true
           ? ["voice.warmup", "voice.transcribe", "voice.synthesize", "voice.cancel", "voice.release"]
@@ -717,7 +717,7 @@ export class Host {
             }
             let added = false;
             for (const e of events) {
-              const sig = JSON.stringify({ kind: e.kind, text: "text" in e ? e.text : undefined, output: "output" in e ? e.output : undefined, is_error: "is_error" in e ? e.is_error : undefined });
+              const sig = JSON.stringify({ kind: e.kind, artifacts: e.artifacts, text: "text" in e ? e.text : undefined, output: "output" in e ? e.output : undefined, is_error: "is_error" in e ? e.is_error : undefined });
               if (seen.get(e.id) === sig) continue;
               seen.set(e.id, sig);
               if (seen.size > 2000) seen.delete(seen.keys().next().value!);
@@ -1166,6 +1166,26 @@ export class Host {
         if (/unrecognized subcommand|unknown command/i.test(msg)) throw new RpcFailure("unsupported", "这台电脑的 herdr 太旧，还不能收图片（没有 hc put），更新 herdr 后再试");
         throw new RpcFailure("internal", `图片没能放到这台电脑上：${msg}`);
       }
+    },
+    "artifact.get": async (p, from) => {
+      if (from !== "relay") throw new RpcFailure("forbidden", "请通过助理核对原会话的图片。");
+      const runtime = this.runtimeAccess(from);
+      if (!runtime.allowAssistant || !runtime.publishAgents ||
+          Object.keys(p).some(k => !["agent", "session", "event", "artifact", "offset"].includes(k))) {
+        throw new RpcFailure("forbidden", "当前会话不共享图片。");
+      }
+      const current = () => {
+        const matches = this.agents.filter(a => a.key === p.agent);
+        const a = matches[0];
+        if (matches.length !== 1 || !a || a.isShell || a.source !== "runtime" || !a.sessionKey || a.sessionKey !== p.session ||
+            a.sessionKey !== "runtime~" + a.localId || a.deviceId !== this.deviceId)
+          throw new RpcFailure("not_found", "找不到原会话，请刷新后查看。");
+      };
+      current();
+      const result = await runtime.imageChunk(p.session, p.event, p.artifact, p.offset ?? 0)
+        .catch(() => { throw new RpcFailure("not_found", "无法核实原会话图片，请刷新后查看。"); });
+      current();
+      return result;
     },
     "media.get": async (p, from) => {
       if (typeof p?.path !== "string" || !p.path.trim()) {

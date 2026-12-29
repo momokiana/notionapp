@@ -78,6 +78,12 @@ export function makeGptLoginDriver(deps: Dependencies = {}) {
         flush();
       }
     }
+    if (req.images?.length) {
+      const content = req.images.flatMap(({ label, mime, data }) => [
+        { type: "text" as const, text: label }, { type: "image" as const, data, mimeType: mime },
+      ]);
+      messages.push({ role: "user", content, timestamp: Date.now() });
+    }
     if (req.tools.some((t, i) => !t.name || req.tools.findIndex((x) => x.name === t.name) !== i)) throw new GptLoginError("invalid tools");
     const tools = req.tools.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) as Tool[];
     return { systemPrompt: req.system, messages, tools };

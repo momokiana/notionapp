@@ -27,7 +27,11 @@ export interface ToolDef {
   input_schema: Record<string, unknown>;
 }
 
+/** Binary inputs are request-local. Never copy them into chat history, tool results or event logs. */
+export type ModelImage = { label: string; mime: string; data: string };
+
 export interface LlmRequest {
+  images?: readonly ModelImage[];
   /** Only the primary personal assistant receives an owner planning turn.
    * This local transport policy is never included in a provider payload. */
   audience?: "owner";
@@ -222,7 +226,11 @@ function anthropicBody(t: HttpLlmTarget, req: LlmRequest): Record<string, unknow
     max_tokens: req.maxTokens ?? 1200,
     stream: true,
     system: req.system,
-    messages: req.messages,
+    messages: !req.images?.length ? req.messages : [...req.messages, {
+      role: "user", content: req.images.flatMap(({ label, mime, data }) => [
+        { type: "text", text: label }, { type: "image", source: { type: "base64", media_type: mime, data } },
+      ]),
+    }],
     ...(req.tools.length ? { tools: req.tools } : {}),
   };
 }
@@ -298,7 +306,10 @@ function openaiBody(t: HttpLlmTarget, req: LlmRequest): Record<string, unknown> 
     model: t.model,
     stream: true,
     [t.maxTokensField === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens"]: req.maxTokens ?? 1200,
-    messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages)],
+    messages: [{ role: "system", content: req.system }, ...toOpenaiMessages(req.messages),
+      ...(!req.images?.length ? [] : [{ role: "user", content: req.images.flatMap(({ label, mime, data }) => [
+        { type: "text", text: label }, { type: "image_url", image_url: { url: "data:" + mime + ";base64," + data } },
+      ]) }])],
     ...(req.tools.length
       ? { tools: req.tools.map((x) => ({ type: "function", function: { name: x.name, description: x.description, parameters: x.input_schema } })) }
       : {}),

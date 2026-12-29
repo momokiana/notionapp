@@ -312,7 +312,7 @@ export class AgentWatches {
     }
     await p.emit({
       projectReport: true, kind: working ? "progress" : blocked ? "blocked" : "done", grantVersions: result.grantVersions,
-      title: result.title,
+      title: result.title, images: result.images,
       body: result.body, details: result.details, verdict: result.verdict, stage: result.stage,
       agent: single ? a.key : undefined, eventId: single ? result.sources[0]?.event : undefined,
     }, single ? a.sessionKey : undefined, result.sources);

@@ -265,7 +265,7 @@ export class FollowMonitor {
       if (next.state === "replied" && !next.problem &&
           !currentReply(agent, page, reply ? reply.turnId : undefined)) throw new Error("changed");
       if (next.observed !== a.observed) {
-        next.replyFingerprint = reply && reply.kind === "assistant_message" && reply.text.length > 2000
+        next.replyFingerprint = reply && reply.kind === "assistant_message" && (reply.text.length > 2000 || reply.artifacts?.length)
           ? fingerprint(reply) : undefined;
       }
       if (a.onCompletion && a.state === "replied" && next.state === "replied" && next.observed !== a.observed &&
@@ -335,7 +335,7 @@ export class FollowMonitor {
     const result = await this.ports.wake.assess({
       kind: "reply", targets: [target], current, evidence: next.onCompletion ? proof : undefined,
       heading: { subject: affairSubject(next) },
-      reply: proof ? { source: proof.sources.at(-1)!, text: proof.reply } : undefined,
+      reply: proof ? { source: proof.sources.at(-1)!, text: proof.reply, artifacts: proof.artifacts } : undefined,
       facts: {
         state: next.state, problem: next.problem, event: next.observed,
         instruction: next.onCompletion ?
@@ -350,7 +350,7 @@ export class FollowMonitor {
     await this.ports.emit({
       kind: "progress", service: "reply", agent: next.agent, affairId: next.id,
       eventId: result.reviewed ? result.sources[0]?.event : next.observed,
-      title: result.title, body: result.body, details: result.details,
+      title: result.title, body: result.body, details: result.details, images: result.images,
       stage: result.stage, verdict: result.verdict, grantVersions: result.grantVersions,
     }, next.session, result.reviewed ? result.sources : proof?.sources ?? result.sources);
     if (next.onCompletion && result.verdict !== "decide" && result.current() &&
@@ -363,7 +363,7 @@ export class FollowMonitor {
 
 type Reply = Extract<ConvEvent, { kind: "assistant_message" }>;
 const fingerprint = (r: Reply) => createHash("sha256")
-  .update(JSON.stringify([r.session, r.turnId, r.id, r.ts, r.text])).digest("hex");
+  .update(JSON.stringify([r.session, r.turnId, r.id, r.ts, r.text, ...(r.artifacts ?? []).map(a => [a.id, a.name, a.mime, a.bytes])])).digest("hex");
 
 function matchesReply(record: StoredAffair, reply: Reply) {
   if (record.replyFingerprint) return record.replyFingerprint === fingerprint(reply);
@@ -422,7 +422,7 @@ function replyProof(next: StoredAffair, agent: Agent, page: RpcResult<"session.e
     "节选「" + chars.slice(0, 60).join("") + "」…「" + chars.slice(-85).join("") + "」";
   return {
     objective: { source: next.actionId ? "confirmed_message" : "follow", text: next.text, ownerConditions },
-    reply: reply.text,
+    reply: reply.text, artifacts: reply.artifacts,
     text: clip(title, 40) + "的原会话回信" + excerpt, sources,
   };
 }

@@ -2,6 +2,7 @@ import { useWorkspace, type Workbench } from "./lib/workspace";
 import { ActivityCenter } from "./components/ActivityCenter";
 import { Companion } from "./components/Companion";
 import { Daybook } from "./components/Daybook";
+import { canReadImage, type ImageQuote } from "../../../packages/protocol/src/artwork-view.ts";
 import { ChatHistory } from "./components/ChatHistory";
 import { currentReplyQuote } from "../../../packages/protocol/src/chat-presentation.ts";
 import { formatQuotedMessage, type ReplyQuote } from "../../../packages/protocol/src/quote.ts";
@@ -161,6 +162,12 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
 
   // Chat composer
   const [draft, setDraft] = useState("");
+  const [image, selectImage] = useState<ImageQuote>();
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const reference = (quote: ImageQuote) => {
+    selectImage(quote);
+    window.requestAnimationFrame(() => composer.current?.focus());
+  };
   const [quoted, choose] = useState<{ item: AssistantItem; part?: ReplyQuote } | null>(null);
   const setQuote = (item: AssistantItem | null, part?: ReplyQuote) => choose(item ? { item, part } : null);
   const [sending, setSending] = useState(false);
@@ -203,6 +210,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
   }, []);
   const view = useWorkspace(api, presentReport);
   const { assistant, refresh: refreshAssistant } = view;
+  const readableImage = image && canReadImage(image.source, assistant?.grants);
   const source = quoted && assistant?.items.find(i => i.id === quoted.item.id && i.text === quoted.item.text &&
     quoted.item.dialogue?.version === i.dialogue?.version && !i.dialogue?.excluded);
   const quote = source && quoted && assistant && (!quoted.part || currentReplyQuote(quoted.part, assistant.items))
@@ -427,12 +435,14 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
     if (!raw) return;
     if (!workbench) getPlayer().unlock();
     if (quoted && !quote) { setQuote(null); showToast("引用已更新，请重新选择"); return; }
+    if (image && !readableImage) return showToast("图片授权已变化，请重新选图或移除引用");
     const text = formatQuotedMessage(quote, raw);
     setSending(true);
     setDraft("");
     setQuote(null);
     try {
-      await api.sendMessage(text);
+      await api.sendMessage(text, image?.source);
+      selectImage(current => current === image ? undefined : current);
       refreshAssistant();
     } catch (err) {
       setDraft(raw);
@@ -551,6 +561,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
     setAgents([]);
     refreshAssistant(true, false);
     setQuote(null);
+    selectImage(undefined);
     setDraft("");
     setProfile(null); setLedger(null); setMemories([]); setAgents([]); setDevices([]); setTab("console");
     setSelectedAgentKey(null);
@@ -784,6 +795,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
                     onClick={() => {
                       if (!window.confirm("确定开启新对话并清空当前聊天窗口吗？（长期记忆会保留）")) return;
                       void api.clearThread().then(() => {
+                        selectImage(undefined);
                         showToast("已开启新对话");
                         void refreshAssistant();
                       });
@@ -800,13 +812,20 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
               <div className="messages-scroll">
                 <ChatHistory auth={auth} api={api} view={view} workbench={!!workbench}
                   assistantName={assistantName} speakingItemId={speakingItemId} handleSpeakItem={handleSpeakItem}
-                  setQuote={setQuote} showToast={showToast} setSelectedAgentKey={setSelectedAgentKey} execute={execute}
+                  setQuote={setQuote} onImage={reference} showToast={showToast} setSelectedAgentKey={setSelectedAgentKey} execute={execute}
                   showWatch={id => { setFocus(id); setTab("activity"); }} />
                 <div ref={chatEndRef} />
               </div>
 
               {/* Composer */}
               <div className="composer-wrap">
+                {image && <div className="quote-bar">
+                  <span className="artwork-name">{readableImage
+                    ? "引用第 " + image.number + " 张 · " + image.name : "暂时无法核对图片，请重新选择"}</span>
+                  <button type="button" className="mini-btn" aria-label="移除图片引用" onClick={() => selectImage(undefined)}>
+                    <X size={12} />
+                  </button>
+                </div>}
                 {quote && (
                   <div className="quote-bar">
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -842,7 +861,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
                 ) : (
                   <div className="composer-box">
                     {assistant?.activeQuestion && <button className="mini-btn" onClick={() => void execute(() => api.interrupt(assistant.activeQuestion!))}>停止</button>}
-                    {!workbench && <button
+                    {!workbench && !image && <button
                       type="button"
                       className="icon-btn"
                       disabled={transcribing}
@@ -851,7 +870,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
                     >
                       {transcribing ? <Loader2 size={15} /> : <Mic size={15} />}
                     </button>}
-                    <textarea
+                    <textarea ref={composer}
                       className="composer-textarea"
                       rows={1}
                       value={draft}
@@ -880,6 +899,12 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
             {/* Right Split Pane: Agent Inspector */}
             {selectedAgent && (
               <AgentInspector
+                key={JSON.stringify([selectedAgent.key, selectedAgent.sessionKey])}
+                auth={auth} grants={assistant?.grants}
+                onImage={pic => {
+                  if (window.matchMedia("(max-width: 960px)").matches) setSelectedAgentKey(null);
+                  reference(pic);
+                }}
                 agent={selectedAgent}
                 device={deviceById.get(selectedAgent.deviceId)}
                 socket={socketRef.current}

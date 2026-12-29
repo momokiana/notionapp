@@ -48,6 +48,7 @@ export class RuntimeEventSeqTracker {
         events.push({ id: msg.id, session: sessionKey, ts: meta.ts, pos: meta.pos,
           ...(msg.turnId ? { turnId: msg.turnId } : {}), ...(msg.truncated ? { truncated: true } : {}),
           ...(msg.phase ? { phase: msg.phase } : {}),
+          ...(msg.artifacts?.length ? { artifacts: msg.artifacts } : {}),
           ...(msg.partial || msg.phase === "commentary" ? { partial: true } : {}), kind: "assistant_message", text: msg.text });
       } else if (msg.role === "tool") {
         const callMeta = assign(`${msg.id}:call`);

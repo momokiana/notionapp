@@ -7,6 +7,7 @@ import { assistantPassageName, assistantPlaybackText, type AssistantItem, type S
 import { BriefBody } from "../Secretary";
 import { CuteIcon } from "../icons";
 import { mdStyles, useChatMarkdownRules } from "../chat-ui";
+import { chatImages } from "../../../../../packages/protocol/src/artwork-view.ts";
 import { ArtworkGallery } from "../media";
 import { NoticeBubble } from "../notice";
 import { MessageMeta } from "./MessageMeta";
@@ -108,11 +109,15 @@ export const Bubble = memo(function Bubble({
   }
 
   if (item.role === "user") {
+    const images = chatImages(item);
     const parsed = splitQuotedPrefix(item.text);
     const bodyText = parsed.body || item.text;
     return (
       <View style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}>
         <View style={{ backgroundColor: p.bubble, borderRadius: 21, borderBottomRightRadius: 5, paddingHorizontal: 16, paddingVertical: 12 }}>
+          {images.length ? <View style={{ width: 176, marginBottom: 8 }}>
+            <ArtworkGallery images={images} onSaved={onSaved} onError={onError} />
+          </View> : null}
           {parsed.quote ? <QuoteSnippet author={parsed.quote.author} text={parsed.quote.text} /> : null}
           <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{bodyText}</Text>
         </View>
@@ -133,7 +138,7 @@ export const Bubble = memo(function Bubble({
   const version = item.dialogue?.version;
   const expanded = !!attachment?.passage;
   const excluded = item.dialogue?.excluded;
-  const wide = hasList(body) || body.includes("\n") || !!layout.disclosure || !!attachment || !!onDetail;
+  const wide = !!item.images?.length || hasList(body) || body.includes("\n") || !!layout.disclosure || !!attachment || !!onDetail;
   const canSpeak = voice && !item.error && !!assistantPlaybackText(item);
   const selections = item.error || !item.text.trim() ? [] : replySelections(item, assistantName);
   function markIncorrect() {
@@ -165,7 +170,7 @@ export const Bubble = memo(function Bubble({
         ) : (
           <Markdown style={styles} rules={rules} onLinkPress={url => /^https?:\/\//i.test(url)}>{fixCjkEmphasis(body || "…")}</Markdown>
         )}
-        {item.images?.length ? <ArtworkGallery images={item.images} onSaved={onSaved} onError={onError} /> : null}
+        {!excluded && item.images?.length ? <ArtworkGallery images={item.images} onSaved={onSaved} onError={onError} /> : null}
         <ReplyEvidence key={version ?? item.id} layout={layout} scale={scale} onDetail={onDetail && (() => onDetail(item))} />
       </View>
       {attachment ? (

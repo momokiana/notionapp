@@ -10,6 +10,7 @@ import {
   type Agent,
   type AssistantConfirm,
   type AssistantItem,
+  type ImageSource,
   type AssistantReplyMode,
   type AssistantReplyCorrection,
   type AssistantReplyDraft,
@@ -399,6 +400,8 @@ export class Assistant {
     });
     this.modelTurn = new ModelTurn({
       capabilities: this.capabilities,
+      image: this.host.image?.bind(this.host),
+      recentItems: () => this.recentItems(),
       timeoutMs: opts.turnTimeoutMs,
       open: (...args) => this.ownerTurn.open(...args),
       event: this.event.bind(this),
@@ -763,8 +766,16 @@ export class Assistant {
   // -------------------------------------------------------------------------
 
   /** A typed (or voice-note transcribed) message: stored at once, answered in the background. */
-  say(text: string, from: Asker, via: "text" | "voice" = "text"): AssistantItem {
+  say(text: string, from: Asker, via: "text" | "voice" = "text", imageRef?: ImageSource): AssistantItem {
     if (!this.permissions.owner(from?.id)) throw new Error("无法核实本人身份。");
+    if (imageRef) {
+      const a = this.agentByKey(imageRef.agent);
+      if (!this.host.image || !a || a.sessionKey !== imageRef.session || !imageRef.event || !imageRef.artifact)
+        throw new Error("所选原图已不可用，请重新选择。");
+      const version = this.permissions.require(a, "read");
+      if (imageRef.version !== undefined && imageRef.version !== version) throw new Error("图片授权已变化，请重新选择。");
+      imageRef = { ...imageRef, version };
+    }
     this.stopChatSpeech(false);
     if (text.length > 4000) throw new Error("消息超过四千字，请缩短后再发。");
     const item = this.put({
@@ -772,6 +783,7 @@ export class Assistant {
       ts: this.now(),
       role: "user",
       text,
+      ...(imageRef && { imageSources: [imageRef] }),
       via,
     });
     const owner = from.id;
@@ -783,7 +795,7 @@ export class Assistant {
       if (signal.aborted || this.closed || !this.items.includes(item)) return;
       if (this.llm) this.setBusy(true, "在想");
       try {
-        await this.answer(item, from.name, owner, signal);
+        await this.answer(item, from.name, owner, signal, imageRef);
       } finally {
         this.thread.finish(item);
         if (this.busy) this.setBusy(false);
@@ -835,7 +847,7 @@ export class Assistant {
   voiceLine(...args: Parameters<VoiceTurns["voiceLine"]>) {
     return this.voiceTurns.voiceLine(...args);
   }
-  private async answer(last: AssistantItem, who: string, owner: string, signal: AbortSignal): Promise<void> {
+  private async answer(last: AssistantItem, who: string, owner: string, signal: AbortSignal, imageRef?: ImageSource): Promise<void> {
     const current = () => !signal.aborted && !this.closed && this.items.includes(last);
     if (!current()) return;
     const draftId = newId("a");
@@ -854,6 +866,7 @@ export class Assistant {
     try {
       const run = await this.modelTurn.run(this.context.messagesFromThread(owner, last), {
         question: last,
+        imageRef,
         owner,
         presentation,
         occasion: "text",
@@ -879,6 +892,8 @@ export class Assistant {
         ...presentation,
         ...(run.replyOrigin ? { replyOrigin: run.replyOrigin } : {}),
         ...(run.dialogue ? { dialogue: run.dialogue } : {}),
+        ...(run.images?.length ? { images: run.images } : {}),
+        ...(run.imageSources?.length ? { imageSources: run.imageSources } : {}),
         ...(run.supervisionId ? { supervisionId: run.supervisionId } : {}),
         ...(last.memoryOnly
           ? { memoryOnly: true }
@@ -915,12 +930,12 @@ export class Assistant {
   }
   speakItem(id: string, text?: string, mood?: VoiceMood, adviceVersion?: string) {
     const item = this.items.find(i => i.id === id);
-    if (item?.notice && !this.notices.visible(item, this.readScope().readable)) return null;
+    if (item && !this.notices.visible(item, this.readScope().readable)) return null;
     return this.speech.speakItem(id, text, mood, adviceVersion);
   }
   playbackText(id: string, requested?: string, adviceVersion?: string) {
     const item = this.items.find(i => i.id === id);
-    if (item?.notice && !this.notices.visible(item, this.readScope().readable)) return;
+    if (item && !this.notices.visible(item, this.readScope().readable)) return;
     const text = item && assistantPlaybackText(item, adviceVersion);
     if (!item || !text) return;
     const lines = [text];

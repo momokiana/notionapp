@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
 import { setImmediate as yieldIO } from "node:timers/promises";
-import { isCurrentObservation, RUNTIME_DETAIL_LIMIT, type RuntimeObservation } from "@xiaoaixiaoai/protocol";
+import { IMAGE_ARTIFACT_MAX_BYTES, isCurrentObservation, RUNTIME_DETAIL_LIMIT, type RuntimeObservation } from "@xiaoaixiaoai/protocol";
+import { readGeneration, type Generation } from "./codex-image.ts";
 import {
   DesktopProjection, recordText, unknownTranscript, type DesktopRecord, type LogPosition, type Transcript,
 } from "./codex-desktop-transcript.ts";
@@ -18,6 +19,7 @@ export interface DesktopPage extends Transcript {
   records: readonly DesktopRecord[];
   readPage(limit: number, before?: string): ReturnType<typeof historyPage>;
   locate(id: string): (DesktopRecord & { text: string }) | undefined;
+  image(ref: Generation): ReturnType<typeof readGeneration>;
   verifiable(turnId: string): boolean;
 }
 
@@ -100,7 +102,7 @@ function publicContent(event: Record<string, unknown>) {
   if (event.type !== "event_msg") return false;
   const p = row(event.payload);
   if (!p) return false;
-  if (p.type === "task_complete" || p.type === "user_message") return true;
+  if (p.type === "task_complete" || p.type === "turn_aborted" || p.type === "user_message") return true;
   const item = row(p.item);
   return p.type === "item_completed" && (item?.type === "UserMessage" ||
     (item?.type === "FunctionCallOutput" && item.namespace === "codex_app" && item.kind === "delegation"));
@@ -225,7 +227,7 @@ function empty(stamp: Stats): DesktopPage {
       if (before !== undefined) throw historyChanged();
       return { messages: [], positions: new Map<string, string>(), nextBefore: null };
     },
-    records: [], locate: () => undefined, verifiable: () => false };
+    records: [], image: () => undefined, locate: () => undefined, verifiable: () => false };
 }
 
 export class DesktopLog {
@@ -350,6 +352,16 @@ export class DesktopLog {
         } finally { if (fd !== undefined) closeSync(fd); }
       },
       verifiable: turnId => current() && index.projection.verifiable(turnId),
+      image: ref => {
+        if (!current() || ref.length > IMAGE_ARTIFACT_MAX_BYTES * 2) return;
+        const fd = openSync(file, "r");
+        try {
+          if (!unchanged(stamp, fstatSync(fd))) return;
+          const event = decode(readAt(fd, ref.offset, ref.length));
+          if (!unchanged(stamp, statSync(file))) return;
+          return readGeneration(event, thread, ref);
+        } finally { closeSync(fd); }
+      },
       locate: id => {
         const ref = records.find(m => m.id === id);
         if (!ref || !current()) return;

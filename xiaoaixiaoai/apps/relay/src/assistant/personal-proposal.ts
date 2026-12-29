@@ -40,6 +40,9 @@ export type LifeOperation =
 export type DraftContent = DraftScope & { source?: SourceChoice; message?: string; instruction?: string; reference?: ConversationReference };
 export type WorkOrder = DraftContent & {
   ref: string; report?: Report;
+  image?: string;
+  /** Set only by the turn's authorized image reader, never accepted as a tool argument. */
+  attachment?: import("@xiaoaixiaoai/protocol").ArtworkImage;
   separate?: { snapshot: string; request: string };
 };
 export interface PersonalProposal {

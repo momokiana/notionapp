@@ -3,6 +3,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MEDIA_LIMITS } from "@xiaoaixiaoai/protocol";
+import { detectImageMime } from "../../../packages/protocol/src/image-mime.ts";
+export { detectImageMime };
 
 export interface ReadImageResult {
   name: string;
@@ -11,16 +13,7 @@ export interface ReadImageResult {
   data: string;
 }
 
-/** Detects real image MIME from magic bytes; never trusts the filename extension. */
-export function detectImageMime(b: Buffer): (typeof MEDIA_LIMITS.mimes)[number] | null {
-  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
-  if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (b.length > 6 && (b.toString("latin1", 0, 6) === "GIF87a" || b.toString("latin1", 0, 6) === "GIF89a")) return "image/gif";
-  if (b.length > 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
-  return null;
-}
-
-function normalizeCandidatePath(rawPath: string, cwd?: string): string {
+export function normalizeCandidatePath(rawPath: string, cwd?: string): string {
   let p = rawPath.trim();
   if (!p || p.includes("\0")) throw new Error("图片路径无效");
   if (/^https?:\/\//i.test(p)) throw new Error("不支持直接读取网络链接");
@@ -41,7 +34,7 @@ function normalizeCandidatePath(rawPath: string, cwd?: string): string {
   return p;
 }
 
-function isInsideRoot(filePath: string, rootPath: string): boolean {
+export function isInsideRoot(filePath: string, rootPath: string): boolean {
   const norm = (s: string) => (process.platform === "win32" ? s.toLowerCase() : s);
   const f = norm(filePath);
   const r = norm(rootPath).replace(/[\\/]+$/, "");

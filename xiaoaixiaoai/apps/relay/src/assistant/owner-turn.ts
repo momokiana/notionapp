@@ -1,3 +1,4 @@
+import type { ImageScope } from "./image-scope.ts";
 import type { AssistantItem } from "@xiaoaixiaoai/protocol";
 import type { PersonalRequests } from "./personal-requests.ts";
 import type { ProjectView } from "./project-bindings.ts";
@@ -37,7 +38,7 @@ export class OwnerTurn {
   open(
     raw: string, current: AssistantItem, owner: string,
     presentation: Pick<AssistantItem, "draftNote"> | undefined, signal: AbortSignal,
-    versions: ReadonlyMap<string,number>, check: () => void, projects: ProjectCatalog, history?: SupervisionHistoryScope,
+    versions: ReadonlyMap<string,number>, check: () => void, projects: ProjectCatalog, history?: SupervisionHistoryScope, vision?: ImageScope,
   ) {
     const { requests, view } = this.ports;
     const now = this.ports.now();
@@ -105,6 +106,18 @@ export class OwnerTurn {
       pause: input => requests.control(current, input, signal, versions, check),
       renew: target => requests.renew(current, target, versions, check),
       prepare: (choice, review) => {
+        // Keep the tool message exactly as issued. Source metadata belongs only to the internal proposal.
+        if (choice.work && vision) choice = structuredClone(choice);
+        const work = choice.work ? (Array.isArray(choice.work) ? choice.work : [choice.work]) : [];
+        for (const order of work) {
+          if (order.image && !vision) throw new Error("请先核实原图。");
+          if (!order.message && vision?.hasSelection && order.instruction)
+            throw new Error("图片续作请用 message 摘录本人要求，明确引用所选原图。");
+          if (order.message && vision) {
+            const image = vision.forDraft(order.image);
+            if (image) order.attachment = image;
+          }
+        }
         // The exact draft may still be current when an unrelated schedule
         // changed. Only a bound correction can retire its approval before
         // the whole-plan check. Nothing may be committed on that basis.

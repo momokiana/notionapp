@@ -1,4 +1,5 @@
 import { RuntimeError, INVALID, OFFLINE, UNKNOWN } from "./runtime-errors.ts";
+import { ImageArtifacts } from "./image-artifacts.ts";
 import { DispatchLedger } from "./dispatch-ledger.ts";
 import { originalRequest } from "./original-request.ts";
 import { runtimeOf, parseRuntimeTarget, encodeRuntimeSessionKey, encodeRuntimeLocalId } from "./runtime-target.ts";
@@ -69,6 +70,7 @@ export class RuntimeSessions {
   readonly publishAgents: boolean;
   readonly allowAssistant: boolean;
   readonly imageOutputDirs: readonly string[];
+  private readonly images: ImageArtifacts;
   readonly localVoice?: LocalVoiceBridge;
   private readonly adapters: Partial<Record<SessionRuntime, RuntimeAdapter>>;
   constructor(
@@ -92,6 +94,7 @@ export class RuntimeSessions {
     this.publishAgents = options.publishAgents === true;
     this.allowAssistant = options.allowAssistant === true;
     this.imageOutputDirs = [...(options.imageOutputDirs ?? [])];
+    this.images = new ImageArtifacts(this.imageOutputDirs);
     this.localVoice = options.localVoice;
   }
 
@@ -383,16 +386,34 @@ export class RuntimeSessions {
     if (typeof adapter.detail !== "function") {
       throw new RuntimeError("unsupported", "当前运行时暂不支持读取会话详情。");
     }
-    const { detail: raw, positions, nextBefore } = adapter instanceof CodexDesktopRuntime
+    const { detail: raw, positions, nextBefore, images } = adapter instanceof CodexDesktopRuntime
       ? await adapter.conversation(p.projectId, p.sessionId, p.limit, before)
-      : { detail: await adapter.detail(p.projectId, p.sessionId, p.limit), positions: undefined, nextBefore: null };
+      : { detail: await adapter.detail(p.projectId, p.sessionId, p.limit), positions: undefined, nextBefore: null, images: undefined };
     if (raw.project.id !== p.projectId || raw.session.id !== p.sessionId) throw OFFLINE();
     const detail = sanitizeDetail(
       runtime,
       raw as unknown as Record<string, unknown>,
       sessionPolicy(adapter),
     );
+    if (this.publishAgents && this.allowAssistant) await this.images.annotate(detail.messages, images);
     return { detail, positions, nextBefore };
+  }
+
+  async imageChunk(session: string, event: string, artifact: string, offset: number) {
+    const target = parseRuntimeTarget(session);
+    if (!this.publishAgents || !this.allowAssistant || !target ||
+        session !== encodeRuntimeSessionKey(target.runtime, target.projectId, target.sessionId) ||
+        typeof event !== "string" || !event || event.length > 128 ||
+        typeof artifact !== "string" || !/^[a-f0-9]{64}$/.test(artifact)) throw INVALID();
+    const adapter = this.adapters[target.runtime];
+    if (adapter instanceof CodexDesktopRuntime) {
+      const { message, images } = await adapter.outputEvent(target.projectId, target.sessionId, event);
+      return this.images.chunk(message, images, artifact, offset);
+    }
+    const page = await this.detail({ ...target, limit: RUNTIME_DETAIL_LIMIT });
+    const matches = page.messages.filter(m => m.id === event);
+    if (matches.length !== 1 || !matches[0]!.artifacts?.some(i => i.id === artifact)) throw OFFLINE();
+    return this.images.chunk(matches[0]!, undefined, artifact, offset);
   }
 
   async children(input: {

@@ -101,7 +101,7 @@ function SessionThread({
   const lock = useRef(false);
   const {
     page, events, rows, head, reply, before, hasQuestion, hint, loadingEarlier,
-    query: q, scroll, jump, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
+    query: q, scroll, visibleArt, jump, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
   } = useOriginalReader({ account, agent, id: key, session, event, online, focused, onError: setNote });
   const { deliver, pending, ready, uncertain, receipt } = useManualDelivery({
     account, agent: key, session, host: hostId, active: online && focused && !!page && !busy,
@@ -291,7 +291,8 @@ function SessionThread({
               <Text style={{ color: p.muted }}>这个会话暂时没有可读原话。</Text>
             ) : null}
             {rows.map((row, index) => row.kind === "user_message" || row.kind === "assistant_message"
-              ? <OriginalMessage key={row.id} row={row}
+              ? <OriginalMessage key={row.id} row={row} agentKey={key} session={session}
+                  showImage={online && focused && !q.isError && visibleArt.has(row.id)} onToast={setNote}
                   author={originalAuthor(agent, row, events, items, affairs, pending, receipt)}
                   target={event === row.id} latest={!q.isError && online && index === rows.length - 1}
                   measure={measure} /> : null)}

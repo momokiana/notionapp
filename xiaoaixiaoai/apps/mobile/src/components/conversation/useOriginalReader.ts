@@ -30,6 +30,7 @@ export function useOriginalReader({
   const [seekPages, setSeekPages] = useState(0);
   const [atLatest, setAtLatest] = useState(false);
   const [visible, setVisible] = useState<string>();
+  const [visibleArt, showArt] = useState<Set<string>>(() => new Set());
   const positions = useRef(new Map<string, { y: number; height: number }>());
   // Android can deliver a second alert into a mounted route. Keep its
   // draft, but seek the new alert even if that row already has layout.
@@ -129,6 +130,11 @@ export function useOriginalReader({
   const trackViewport = (change: Partial<typeof viewport.current>) => {
     const v = Object.assign(viewport.current, change);
     if (!positioned.current || !v.height) return;
+    const near = rows.flatMap(row => {
+      const box = row.artifacts?.length && positions.current.get(row.id);
+      return box && box.y <= v.offset + v.height + 180 && box.y + box.height >= v.offset - 180 ? [row.id] : [];
+    });
+    showArt(last => last.size === near.length && near.every(id => last.has(id)) ? last : new Set(near));
     setLatestOffscreen(v.content - v.offset - v.height > 75);
     const id = readingPosition(rows, positions.current, v.offset, v.height);
     setVisible(id);
@@ -190,6 +196,6 @@ export function useOriginalReader({
   }
   return {
     page, events, rows, head, reply, before, hasQuestion, hint, loadingEarlier,
-    query: q, scroll, jump: goLatest, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
+    query: q, scroll, visibleArt, jump: goLatest, locate, measure, latestOffscreen, trackViewport, setQuestionY, more,
   };
 }

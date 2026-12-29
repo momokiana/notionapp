@@ -5,6 +5,7 @@ import { assistantPlaybackText, type AssistantItem } from "@xiaoaixiaoai/protoco
 import { Check, Copy, CornerUpLeft, Square, Volume2 } from "lucide-react";
 import type { DeskApi, Workspace } from "../lib/workspace";
 import type { StoredAuth } from "../lib/api";
+import { chatImages, type ImageQuote } from "../../../../packages/protocol/src/artwork-view.ts";
 import { ArtworkGallery } from "./ArtworkGallery";
 import { Markdown } from "./Markdown";
 import avatar from "../../../mobile/assets/brand/aimisi-avatar.png";
@@ -38,9 +39,10 @@ function fmtClock(ts: number): string {
 }
 
 export function ChatHistory({ auth, api, view, workbench, assistantName, speakingItemId, handleSpeakItem,
-  setQuote, showToast, showWatch, setSelectedAgentKey, execute }: {
+  setQuote, onImage, showToast, showWatch, setSelectedAgentKey, execute }: {
   auth: StoredAuth; api: DeskApi; view: Workspace; workbench: boolean; assistantName: string;
   speakingItemId: string | null; handleSpeakItem: (item: AssistantItem) => void;
+  onImage: (quote: ImageQuote) => void;
   setQuote: (item: AssistantItem, part?: ReplyQuote) => void; showToast: (text: string) => void;
   showWatch: (id: string) => void; setSelectedAgentKey: (key: string, session?: string) => void;
   execute: (operation: () => Promise<unknown>) => void;
@@ -79,6 +81,9 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
                     <span className="notice-time">{fmtClock(item.ts)}</span>
                   </div>
                   <div className="notice-body">{n.body || item.text}</div>
+                  {n.images && n.images.length > 0 && (
+                    <ArtworkGallery images={n.images} server={auth.server} token={auth.token} onQuote={onImage} />
+                  )}
                   {n.highlights && n.highlights.length > 0 && (
                     <div className="notice-highlights">
                       {n.highlights.map((h, hIdx) => (
@@ -99,9 +104,6 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
                       <Markdown text={n.details} />
                     </details>
                   ))}
-                  {n.images && n.images.length > 0 && (
-                    <ArtworkGallery images={n.images} server={auth.server} token={auth.token} />
-                  )}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
                   {watch && <button className="mini-btn" onClick={() => { showWatch(watch.id); }}>查看交班</button>}
@@ -133,6 +135,7 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
       }
 
       const isUser = item.role === "user";
+      const images = chatImages(item);
       const { body, steps, evidence, attachment, disclosure, attachedSources, warning } = replyLayout(item, item.dialogue?.version);
       const user = isUser && splitQuotedPrefix(item.text);
       const selections = item.error || !item.text.trim() || retired ? [] : replySelections(item, isUser ? "我" : assistantName);
@@ -158,8 +161,8 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
                 <Markdown text={attachment.passage} />
               </details>}
 
-              {!isUser && item.images && item.images.length > 0 && (
-                <ArtworkGallery images={item.images} server={auth.server} token={auth.token} />
+              {images.length > 0 && (
+                <ArtworkGallery images={images} server={auth.server} token={auth.token} onQuote={onImage} />
               )}
 
               {item.action && (

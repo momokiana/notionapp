@@ -271,3 +271,31 @@ test("Responses accepts only the configured Astra with the complete original fun
     assert.equal(sent, cases.length);
   } finally { await f.close(); }
 });
+
+test("Astra Responses keeps visual inputs ordered and scoped to the current request", async () => {
+  const f = await fixture();
+  try {
+    const sent: any[] = [];
+    const driver = makeGptLoginDriver({ fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return wireResponse(false);
+    } });
+    const images = [
+      { label: "作品甲", mime: "image/png", data: "iVBORw0KGgo=" },
+      { label: "作品乙", mime: "image/jpeg", data: "/9j/2Q==" },
+    ];
+    const text = req();
+    await driver(f.target, {}, { ...text, images });
+    await driver(f.target, {}, text);
+    const content = sent[0].input.flatMap((item: any) => Array.isArray(item.content) ? item.content : []);
+    assert.deepEqual(content.filter((item: any) => item.type === "input_image").map((i: any) => i.image_url),
+      images.map(i => "data:" + i.mime + ";base64," + i.data));
+    for (const img of images) {
+      const at = content.findIndex((i: any) => i.text === img.label);
+      assert.ok(at >= 0 && content[at + 1]?.image_url?.endsWith(img.data));
+      assert.ok(!JSON.stringify(sent[1]).includes(img.data));
+      assert.ok(!JSON.stringify(text).includes(img.data));
+    }
+    assert.equal(sent[0].store, false);
+  } finally { await f.close(); }
+});

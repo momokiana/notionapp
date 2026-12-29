@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { conversationHead, isRuntimeRequestId, latestAgentTurn, type AssistantItem, type RpcResult } from "@xiaoaixiaoai/protocol";
+import { conversationHead, isRuntimeRequestId, latestAgentTurn, type AssistantItem, type ImageSource, type RpcResult } from "@xiaoaixiaoai/protocol";
 import type { ActionCards } from "./action-cards.ts";
+import { referencedOutput } from "./image-scope.ts";
 import { authoredOverlap, matchesOverlap, type AuthoredOverlap } from "./authored-text.ts";
 import { isCredential } from "./memory.ts";
 import type { Store } from "../store.ts";
@@ -35,7 +36,9 @@ const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(dat
 
 // A host may edit the latest question or answer without changing its ID.
 // Compare the complete original exchange, never retain a second copy of it.
-export function draftAnchor(page: RpcResult<"session.events">) {
+export function draftAnchor(page: RpcResult<"session.events">, image?: ImageSource) {
+  const file = image && referencedOutput(page.events, image);
+  if (image && !file) return;
   const id = conversationHead(page.events);
   if (id === null) return !page.more ? digest([page.sessionKey, null]) : undefined;
   const { asked, reply } = latestAgentTurn(page.events);
@@ -43,12 +46,12 @@ export function draftAnchor(page: RpcResult<"session.events">) {
   for (const event of [asked, reply]) if (event && (event.partial || event.truncated ||
       event.session !== page.sessionKey || page.events.filter(e => e.id === event.id).length !== 1)) return;
   const line = (event: typeof asked | typeof reply) => event && [event.kind, event.id, event.turnId, event.text];
-  return digest([page.sessionKey, line(asked), line(reply)]);
+  return digest([page.sessionKey, line(asked), line(reply), ...(file ? [file] : [])]);
 }
 
 function version(it: AssistantItem) {
   const { state: _state, result: _result, held: _held, ...body } = it.action!;
-  return digest([it.id, it.agentSessionKey, body]);
+  return digest([it.id, it.agentSessionKey, body, ...(it.imageSources ?? [])]);
 }
 
 // A receipt updates status and may add event IDs. The issued recipient,

@@ -10,6 +10,7 @@ import { VERDICT_META } from "./notice-highlights.ts";
 import { headingFor, type NoticeHeading, type NoticeReply } from "./notice-evidence.ts";
 import type { Permissions } from "./permissions.ts";
 import { currentReply, runningWindow, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
+import { sameOutputs } from "./image-scope.ts";
 import { maxRevisitMinutes, projectReportTask, reportEvents } from "./project-report.ts";
 import { clip, noEmoji } from "./speech.ts";
 import type { WakeBudget } from "./wake-budget.ts";
@@ -165,6 +166,7 @@ export class WakeEngine {
       expected.source.agent === agent.key && expected.source.session === agent.sessionKey &&
       (!observed || (reply.ts >= observed.startedAt! &&
         (!["completed", "interrupted"].includes(observed.phase) || reply.ts <= observed.at!))) &&
+      sameOutputs(expected.artifacts, reply.artifacts) &&
       reply.id === expected.source.event && reply.ts === expected.source.at && reply.text === expected.text &&
       page.events.filter(e => e.id === reply.id).length === 1 && currentReply(agent, page, reply.turnId);
   }
@@ -269,7 +271,7 @@ export class WakeEngine {
       if (sources.some(s => !targets.some(({ agent: a }) => s.agent === a.key && s.session === a.sessionKey))) return;
       // Completion watchers already own the exact reply on legacy hosts.
       // Model-selected citations must always be checked at publication.
-      const originals = run.notice?.replies ?? (event.reply && targets.some(t => t.agent.observation) ? [event.reply] : []);
+      const originals = run.notice?.replies ?? (event.reply && (event.reply.images?.length || targets.some(t => t.agent.observation)) ? [event.reply] : []);
       citations = originals;
       const verified = await Promise.all(targets.map(t =>
         this.recheck(t, event.onGap, originals.find(r => r.source.agent === t.agent.key))));
@@ -278,7 +280,11 @@ export class WakeEngine {
         agent: agent.key, session: agent.sessionKey!, version,
       }));
       const { title, stage, body, details, verdict } = notice;
-      return { title, stage, body, details, verdict, sources, grantVersions, current, reviewed: !!run.notice };
+      const images = run.notice?.images ?? (event.evidence ? event.reply?.images : undefined);
+      const partial = originals.flatMap(r => r.images && r.artifacts && r.images.length < r.artifacts.length
+        ? ["本次只核对了 " + r.artifacts.length + " 张图片中的 " + r.images.length + " 张，可回原会话逐张查看。"] : []);
+      return { title, stage, body, details: partial.length ? [details, ...partial].filter(Boolean).join("\n") : details,
+        verdict, sources, images, grantVersions, current, reviewed: !!run.notice };
     } catch {
       event.supervisionReview?.fail("本轮判断未能完成");
       // Do not log model output, host details or project text on a failure.

@@ -1,6 +1,7 @@
 import type {
   AssistantConfirm,
   AssistantItem,
+  ImageSource,
   AssistantMemoryItem,
   AssistantPersonaConfig,
   AssistantReplyMode,
@@ -154,8 +155,8 @@ export const createRelayApi = (auth: StoredAuth) => ({
     apiFetch<AssistantState>(auth.server, "/v1/assistant/exclude-reply", { token: auth.token, body: { id, version } }),
   interrupt: (id: string) =>
     apiFetch<AssistantState>(auth.server, "/v1/assistant/interrupt", { token: auth.token, body: { id } }),
-  sendMessage: (text: string) =>
-    apiFetch<{ item: AssistantItem }>(auth.server, "/v1/assistant/messages", { token: auth.token, body: { text } }),
+  sendMessage: (text: string, imageRef?: ImageSource) =>
+    apiFetch<{ item: AssistantItem }>(auth.server, "/v1/assistant/messages", { token: auth.token, body: { text, imageRef } }),
   decideAction: (id: string, decision: "confirm" | "cancel") =>
     apiFetch<{ item: AssistantItem }>(auth.server, `/v1/assistant/actions/${encodeURIComponent(id)}`, {
       token: auth.token,

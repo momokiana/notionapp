@@ -58,6 +58,14 @@ export class AgentTools {
       }
       case "read_agent": {
         const a = this.snapshot(this.ports.turnAgent(input.agent, turn), turn);
+        if (input.images !== undefined && (!turn.vision || (!turn.question && input.images !== "latest")))
+          throw new Error("本次无法主动查看原图。");
+        if (Array.isArray(input.images) && turn.vision) {
+          const batch = await turn.vision.read(a, input.images);
+          turn.consulted?.set(a.key, { agent: a.key, session: a.sessionKey! });
+          return { out: JSON.stringify({ agent: a.key, ...batch }), step: "核对了原图" };
+        }
+        if (input.images !== undefined && input.images !== "latest") throw new Error("请指定可见图片编号或 latest。");
         const limit = Math.min(Math.max(Number(input.limit ?? 40) || 40, 4), 80);
         const r = await this.ports.ask(a.deviceId, "session.events", { agent: a.key, limit }, 15_000);
         turn.signal?.throwIfAborted();
@@ -155,16 +163,22 @@ export class AgentTools {
             } else {
               // A background follow-up checks this same event before preparing a draft.
               if (!turn.sources.some(s => s.agent === a.key && s.event === reply.id)) turn.sources.push(source);
-              turn.noticeReplies?.set(a.key, { source, text: reply.text });
+              turn.noticeReplies?.set(a.key, { source, text: reply.text, artifacts: reply.artifacts });
             }
           }
         }
+        const groups = turn.vision?.inventory(a, page.visible);
+        const current = turn.noticeReplies?.get(a.key);
+        const batch = current ? await turn.vision?.inspect(current)
+          : turn.question && input.images === "latest" && groups?.length
+            ? await turn.vision!.read(a, groups.at(-1)!.images.map(image => image.ref)) : undefined;
         turn.recordSupervisionRead?.(a, evidence);
         turn.consulted?.set(a.key, { agent: a.key, session: a.sessionKey!,
           ...(observed ? { observedThen: observed } : { statusThen: effectiveAgentStatus(live) }) });
         return {
           out: "[原会话本次读取] " + JSON.stringify({ agent: a.key, observation: observed,
-            status: observed ? undefined : effectiveAgentStatus(live), canSend }) +
+            status: observed ? undefined : effectiveAgentStatus(live), canSend,
+            imageGroups: groups?.length ? groups : undefined, ...batch }) +
             `\n${label}\n最近的对话${page.note ? ` ${page.note}` : ""}：\n${page.body}${extra.length ? `\n${extra.join("\n")}` : ""}`,
           step: "读了" + materialQuote(label, 120) + "的对话",
           material: { rows, replaces: "read_agent:" + a.key },

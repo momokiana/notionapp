@@ -1,4 +1,5 @@
 import { effectiveAgentStatus, type AgentGrant, type AssistantItem, type Notice, type BriefSource } from "@xiaoaixiaoai/protocol";
+import { visibleImages } from "./image-scope.ts";
 import type { Permissions } from "./permissions.ts";
 import type { Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
@@ -84,6 +85,7 @@ export class NoticePublisher {
   /** Reuse the same publication scope for the transcript, replay and voice.
    * The caller supplies the current read grants for one synchronous snapshot. */
   visible(item: AssistantItem, readable: ReadonlyMap<string, AgentGrant>): boolean {
+    if (!visibleImages(item, readable)) return false;
     const n = item.notice;
     if (!n) return item.role !== "notice";
     if (item.role !== "notice" || n.runtimeTask || n.ts !== item.ts ||

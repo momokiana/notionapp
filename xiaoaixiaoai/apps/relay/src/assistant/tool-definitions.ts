@@ -16,6 +16,8 @@ export const READ_TOOLS = [
   tool("list_agents", "只列本次获准的 Agent、分工和状态，key 供查证用。"),
   tool("read_agent", "按完整 key 回查原会话最新运行观测和原话。长文按 offset 继续查。", {
     agent: str, limit: num, offset: num, max_chars: num,
+    images: { description: "看原图时传 latest 取最新一组，或传本轮同会话的图片编号数组。省略只查文字和可见图片索引。",
+      anyOf: [{ type: "string", enum: ["latest"] }, { type: "array", items: str, minItems: 1, maxItems: 6 }] },
   }, ["agent"]),
 ];
 export const SUPERVISION_TOOLS = [

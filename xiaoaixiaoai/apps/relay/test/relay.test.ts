@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { WebSocket } from "ws";
 import { pairLink, parseJoinLink, parsePairInput, type Agent, type ServerFrame } from "@xiaoaixiaoai/protocol";
 import { Relay } from "../src/server.ts";
@@ -398,4 +399,59 @@ test("desktop web bundle is served at /app/ with SPA fallback and traversal prot
 
   const traversal = await fetch(`${webBase}/app/%2e%2e/secret.txt`);
   assert.notEqual(traversal.status, 200);
+});
+
+test("only the relay can fetch a bound artwork, and regranting cannot reopen old references", async t => {
+  const host = await pair("host", "image host");
+  const viewer = await pair("viewer", "image viewer");
+  const h = await Client.open(host.token), p = await Client.open(viewer.token);
+  t.after(() => { h.close(); p.close(); });
+  const localId = "codex~cxp_001122334455~example";
+  const agent = host.device.id + "/runtime:" + localId, session = "runtime~" + localId;
+  h.send({ type: "agents", agents: [{ localId, sessionKey: session, title: "稿件", where: "样张",
+    source: "runtime", harness: "codex", status: "done", isShell: false, updatedAt: Date.now() }] });
+  await p.next("agents", f => f.agents.some(a => a.key === agent));
+  const version = relay.assistant.permissions.snapshot("read").get(agent)!;
+  assert.ok(version > 0);
+  const bytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  const ref = { agent, session, event: "reply", artifact: createHash("sha256").update(bytes).digest("hex") };
+  const pinned = { ...ref, version };
+  const route = "/v1/artifacts?" + new URLSearchParams({ ...ref, version: String(version) });
+  const get = (token: string) => fetch(base + route, { headers: { authorization: "Bearer " + token } });
+  const post = (imageRef: unknown) => api("/v1/assistant/messages", { token: viewer.token,
+    body: { text: "帮我看看这张图", imageRef } });
+  assert.equal((await get(host.token)).status, 401);
+  assert.equal((await post({ ...pinned, path: "local.png" })).status, 400);
+  assert.equal((await post({ ...pinned, session: "other" })).status, 403);
+  p.send({ type: "rpc", id: "no-direct", to: host.device.id, method: "artifact.get", params: ref });
+  assert.equal((await p.next("rpc_result", f => f.id === "no-direct")).error?.code, "forbidden");
+  const reply = (id: string) => h.send({ type: "rpc_result", id, result: {
+    name: "样张.png", mime: "image/png", data: bytes.toString("base64"), bytes: bytes.length,
+  } });
+  for (const token of [viewer.token, ADMIN]) {
+    const incoming = get(token);
+    const frame = await h.next("rpc", f => f.method === "artifact.get");
+    assert.equal(frame.from, "relay");
+    assert.deepEqual(frame.params, { ...ref, offset: 0 });
+    reply(frame.id);
+    const res = await incoming;
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.match(res.headers.get("cache-control")!, /no-store/);
+    assert.ok(bytes.equals(Buffer.from(await res.arrayBuffer())));
+  }
+  const late = get(viewer.token);
+  const f = await h.next("rpc", m => m.method === "artifact.get");
+  const grant = relay.assistant.state("admin").grants!.find(g => g.version === version)!;
+  const revoked = relay.assistant.permissions.change("admin", {
+    op: "revoke", agent, session, previous: version, confirmed: true,
+  });
+  reply(f.id);
+  assert.equal((await late).status, 404);
+  assert.equal((await get(viewer.token)).status, 403);
+  relay.assistant.permissions.change("admin", {
+    op: "grant", target: grant.target, previous: revoked.version, confirmed: true, capabilities: ["read"], expiresAt: null,
+  });
+  assert.equal((await get(viewer.token)).status, 403);
+  assert.equal((await post(pinned)).status, 403);
 });

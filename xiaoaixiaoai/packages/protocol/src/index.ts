@@ -391,6 +391,8 @@ export type EventBody =
   | { kind: "system"; subtype?: string; text: string; summary?: string };
 
 export type ConvEvent = EventBody & {
+  /** Public outputs attached to this exact message. No file paths or image bytes. */
+  artifacts?: ImageArtifact[];
   turnId?: string;
   id: string;
   session: string;
@@ -462,12 +464,28 @@ export const MEDIA_LIMITS = {
   mimes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
 } as const;
 
-/** A completed artwork/image returned from an agent's computer and hosted via `/v1/media/:id`. */
-export interface ArtworkImage {
+/** Maximum combined size of the verified chunks for one output. */
+export const IMAGE_ARTIFACT_MAX_BYTES = 24 * 1024 * 1024;
+
+export type ImageSource = {
+  agent: string;
+  session: string;
+  event: string;
+  artifact: string;
+  /** The relay pins this when an attachment enters a conversation. */
+  version?: number;
+};
+
+export interface ImageArtifact {
   id: string;
   name: string;
   mime: string;
   bytes: number;
+}
+
+/** A completed artwork/image returned from an agent's computer. */
+export interface ArtworkImage extends ImageArtifact {
+  source?: ImageSource;
   deviceId?: string;
   agentKey?: string;
   path?: string;
@@ -618,6 +636,7 @@ export interface RuntimePendingQuestion {
 }
 
 export interface RuntimeSessionMessage {
+  artifacts?: ImageArtifact[];
   phase?: AssistantMessagePhase;
   clientId?: string;
   turnId?: string;
@@ -899,6 +918,12 @@ export interface RpcMethods {
   "media.get": {
     params: { agent?: string; path: string };
     result: { name: string; mime: string; bytes: number; data: string };
+  };
+  /** Relay-only binary read. The host rechecks the originating event and
+   * fingerprint for each chunk. bytes is the total, offset counts decoded bytes. */
+  "artifact.get": {
+    params: Omit<ImageSource, "version"> & { offset?: number };
+    result: { name: string; mime: string; bytes: number; data: string; nextOffset?: number };
   };
   /** Conversation of the agent's matched Uniflo session, newest last. */
   "session.events": {
@@ -1253,6 +1278,8 @@ export interface AssistantItem {
   steps?: string[];
   /** Artwork/images fetched and attached to this assistant message. */
   images?: ArtworkImage[];
+  /** Read dependencies of an explicit image reference or analysis, independent of display. */
+  imageSources?: ImageSource[];
   action?: AssistantAction;
   notice?: Notice;
   /** Session observed at the time of this notice or send. Never inferred from a title. */

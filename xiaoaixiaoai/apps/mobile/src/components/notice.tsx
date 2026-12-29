@@ -277,6 +277,8 @@ export const NoticeBubble = memo(function NoticeBubble({
             </Text>
           ) : null}
 
+          {n.images?.length ? <ArtworkGallery images={n.images} onSaved={onSaved} onError={onError} /> : null}
+
           {show && n.highlights?.length ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {n.highlights.map((h, idx) => {
@@ -319,8 +321,6 @@ export const NoticeBubble = memo(function NoticeBubble({
                 <Markdown rules={rules} style={styles}>{fixCjkEmphasis(details)}</Markdown>}
             </View>
           ) : null}
-
-          {n.images?.length ? <ArtworkGallery images={n.images} onSaved={onSaved} onError={onError} /> : null}
 
           {!details ? <OriginalLinks sources={item.sources}/> : null}
           {onDetail || link || (extra && !important) ? <View style={{flexDirection:"row",alignItems:"center",gap:10,flexWrap:"wrap"}}>

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import {
-  isRuntimeId, type RuntimeObservation, type RuntimeSessionMessage,
+  isRuntimeId, MEDIA_LIMITS, type RuntimeObservation, type RuntimeSessionMessage,
 } from "@xiaoaixiaoai/protocol";
 import { row } from "./runtime-input.ts";
 import { publicCommentary } from "./codex-desktop-progress.ts";
+import { completedImage, IMAGE_ONLY, IMAGE_INTERRUPTED, type Generation } from "./codex-image.ts";
 
 export interface Transcript {
   messages: RuntimeSessionMessage[];
@@ -23,6 +24,7 @@ export function unknownTranscript(): Transcript {
 
 export interface LogPosition { offset: number; length: number; digest: string }
 export interface DesktopRecord extends LogPosition {
+  generated?: readonly Generation[];
   id: string;
   role: "user" | "assistant";
   turnId: string;
@@ -87,8 +89,10 @@ export function recordText(thread: string, ref: PublicRow, event: unknown) {
   const p = row(raw.payload);
   if (!p) return;
   if (ref.role === "user") return userInput(p, thread, ref.turnId)?.text;
-  if (p.type === "task_complete" && p.turn_id === ref.turnId && typeof p.last_agent_message === "string") {
-    return p.last_agent_message;
+  if (p.type === "turn_aborted" && p.turn_id === ref.turnId && ref.generated?.length) return IMAGE_INTERRUPTED;
+  if (p.type === "task_complete" && p.turn_id === ref.turnId) {
+    if (typeof p.last_agent_message === "string" && p.last_agent_message.trim()) return p.last_agent_message;
+    if (ref.generated?.length) return IMAGE_ONLY;
   }
 }
 
@@ -127,6 +131,7 @@ export class DesktopProjection {
   private readonly ids = new Map<string, string>();
   private readonly occurrences = new Map<string, number>();
   private turn?: Required<RuntimeObservation>;
+  private outputs: Generation[] = [];
   private latest = 0;
   start?: LogPosition;
 
@@ -168,6 +173,7 @@ export class DesktopProjection {
     for (const proof of this.proofs.values()) proof.ordered = false;
     this.messages.length = this.records.length = this.history.length = 0;
     this.start = this.turn = undefined;
+    this.outputs = [];
     this.mirror = undefined;
     this.ids.clear();
   }
@@ -192,11 +198,12 @@ export class DesktopProjection {
       ...(text.length > 64_000 ? { truncated: true } : {}),
     };
     const message: RuntimeSessionMessage = { ...meta, text: text.slice(0, 64_000),
-      ...(source ? { phase: "commentary", partial: true } : role === "assistant" ? { phase: "final_answer" } : {}) };
+      ...(source ? { phase: "commentary", partial: true } : role === "assistant" && !partial ? { phase: "final_answer" } : {}) };
     const previous = this.history.at(-1);
     const priorInput = previous?.turnId !== turnId ? undefined :
       previous.role === "user" ? this.history.length - 1 : previous.priorInput;
-    const position = { ...ref, ...meta, phase: message.phase, priorInput, partial: message.partial };
+    const position = { ...ref, ...meta, phase: message.phase, priorInput, partial: message.partial,
+      ...(role === "assistant" && !source && this.outputs.length ? { generated: this.outputs } : {}) };
     this.history.push(position);
     if (!source) this.records.push(position);
     this.messages.push(message);
@@ -221,6 +228,7 @@ export class DesktopProjection {
     if (p.thread_id !== undefined && p.thread_id !== this.thread) throw new Error("Unverified desktop thread");
     if (p.type === "thread_rolled_back") return this.gap();
     if (p.type === "task_started") {
+      this.outputs = [];
       if (!isRuntimeId(p.turn_id) || !(ts > 0)) return this.gap();
       if (this.proofs.has(p.turn_id) || ts < this.latest) {
         this.conflict(p.turn_id);
@@ -257,12 +265,25 @@ export class DesktopProjection {
       }
       this.turn = { ...turn, phase, at: ts };
       this.latest = ts;
-      if (this.limit && phase === "completed" && typeof p.last_agent_message === "string" && p.last_agent_message.trim()) {
-        this.add(ref, turn.turnId, "assistant", { text: p.last_agent_message }, ts);
+      this.outputs = this.outputs.filter(o => o.ts <= ts);
+      if (this.limit && phase === "completed") {
+        const text = typeof p.last_agent_message === "string" && p.last_agent_message.trim()
+          ? p.last_agent_message : this.outputs.length ? IMAGE_ONLY : undefined;
+        if (text) this.add(ref, turn.turnId, "assistant", { text }, ts);
+      } else if (this.limit && this.outputs.length) {
+        // Completed images survive cancellation. Never make this a final
+        // reply, a writable anchor or a claim that the task succeeded.
+        this.add(ref, turn.turnId, "assistant", { text: IMAGE_INTERRUPTED, partial: true }, ts);
       }
+      this.outputs = [];
       return;
     }
     if (!this.limit) return;
+    const image = completedImage(raw, this.thread, turn.turnId);
+    if (image && turn.phase === "running" && ts >= turn.startedAt &&
+        this.outputs.length < MEDIA_LIMITS.files && !this.outputs.some(o => o.id === image.id)) {
+      this.outputs.push({ id: image.id, turn: turn.turnId, ts, offset: ref.offset, length: ref.length });
+    }
     const input = userInput(p, this.thread, turn.turnId);
     if (!input) return;
     if (turn.phase !== "running" || !(ts >= turn.startedAt)) return this.gap();

@@ -5,9 +5,13 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { AssistantItem } from "@xiaoaixiaoai/protocol";
+import { GalleryVisible } from "../../components/media";
 import { Card, TypingDots } from "../../components/ui";
 import { ChatHeader } from "../../components/companion/ChatHeader";
 import { OrbitPage } from "../../components/companion/OrbitPage";
+import { canReadImage } from "../../../../../packages/protocol/src/artwork-view.ts";
+import { acknowledgeImage, useImageDraft } from "../../lib/image-draft";
+import { ImageReference } from "../../components/companion/ImageReference";
 import { Composer } from "../../components/companion/Composer";
 import { Welcome } from "../../components/companion/Welcome";
 import { Bubble } from "../../components/companion/Bubble";
@@ -66,6 +70,8 @@ function AssistantThread() {
   const call = useVoice((s) => s.status);
   const callMessage = useVoice((s) => s.message);
   const [draft, setDraft] = useState(emptyChatDraft);
+  const image = useImageDraft(s => s.selected);
+  const readableImage = useAssistant(s => !!image && canReadImage(image.source, s.grants));
   const [exchange, setExchange] = useState<AssistantItem | null>(null);
   const [expanded, setExpanded] = useState(() => new Set<string>());
   const currentExchange = exchange && items.find(i => i.id === exchange.id && i.agentSessionKey === exchange.agentSessionKey &&
@@ -79,6 +85,10 @@ function AssistantThread() {
 
   const [clockNow, setClockNow] = useState(Date.now);
   const list = useRef<FlatList<AssistantRow>>(null);
+  const [visibleArt, showArt] = useState(() => new Set<string>());
+  const track = useCallback(({ viewableItems }: { viewableItems: { item: AssistantRow }[] }) => {
+    showArt(new Set(viewableItems.map(v => v.item.id)));
+  }, []);
   const inCall = call === "connecting" || call === "ready";
   const callCapable = voice || isMockServer(server);
   const chatVoiceCapable = chatVoice || isMockServer(server);
@@ -131,13 +141,18 @@ function AssistantThread() {
         setToast("引用已变化或被标错。请重新选择或取消引用后再发送。");
         return;
       }
+      const selected = submitted && image ? image : undefined;
+      if (selected && (useImageDraft.getState().selected !== selected ||
+          !canReadImage(selected.source, useAssistant.getState().grants)))
+        return setToast("图片授权已变化，请重新选图或移除引用。");
       if (watch && !discussing) return setToast("暂时不能核对这次托管，请先移除引用或等连接恢复。");
       const context = discussing && { author: "托管约定", text: discussing.goal + (discussing.scope ? "（" + discussing.scope + "）" : "") };
       const line = activeQuote ? formatQuotedMessage(activeQuote, t) : t;
       const payload = context ? formatQuotedMessage(context, line) : line;
       setSending(true);
       try {
-        await sendToAssistant(payload);
+        await sendToAssistant(payload, selected?.source);
+        acknowledgeImage(selected);
         if (watch) router.setParams({ watch: undefined });
         setDraft((current) => acknowledgeChat(current, submitted));
         list.current?.scrollToOffset({ offset: 0, animated: true });
@@ -147,7 +162,7 @@ function AssistantThread() {
         setSending(false);
       }
     },
-    [draft, sending, watch, discussing],
+    [draft, sending, watch, discussing, image],
   );
 
   const copyText = useCallback((value: string) => {
@@ -195,6 +210,7 @@ function AssistantThread() {
           <View style={{ flex: 1 }} onLayout={e => setReadingHeight(e.nativeEvent.layout.height)}>
             <FlatList
               ref={list}
+              onViewableItemsChanged={track}
               data={data}
               inverted
               keyExtractor={(it) => it.id}
@@ -213,6 +229,7 @@ function AssistantThread() {
                     <MaterialCommunityIcons name={item.expanded ? "chevron-up" : "chevron-down"} color={p.accentText} size={16} />
                   </Pressable>
                 ) : (
+                  <GalleryVisible.Provider value={visibleArt.has(item.id)}>
                   <Bubble
                     item={item.item}
                     clarification={item.item.clarification && clarificationLabel(item.item.clarification, clockNow)}
@@ -228,6 +245,7 @@ function AssistantThread() {
                     onSaved={setToast}
                     onError={setToast}
                   />
+                  </GalleryVisible.Provider>
                 )
               }
               ListHeaderComponent={busy ? <Thinking label={busyLabel} /> : undefined}
@@ -272,6 +290,7 @@ function AssistantThread() {
             <MaterialCommunityIcons name="close" size={20} color={p.muted} />
           </Pressable>
         </View> : null}
+        {image ? <ImageReference image={image} ready={readableImage} /> : null}
         <Composer
           text={draft.text}
           onText={(text) => setDraft((current) => editChatText(current, text))}
@@ -280,9 +299,9 @@ function AssistantThread() {
           onClearQuote={() => setDraft((current) => editChatQuote(current, null))}
           onSend={() => void send()}
           sending={sending}
-          chatVoice={chatVoiceCapable}
+          chatVoice={chatVoiceCapable && !image}
           inCall={inCall}
-          pttMode={pttMode}
+          pttMode={!image && pttMode}
           onTogglePtt={() => setPttMode((v) => !v)}
           pttState={pttState}
           onToast={setToast}

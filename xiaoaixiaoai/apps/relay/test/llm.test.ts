@@ -272,3 +272,33 @@ test("Anthropic requires explicit tool input, a verified model and a complete st
   handler = (_p, _b, res) => stream(res, [start, block({ device: "fixture" }), stop, reason, end]);
   assert.deepEqual((await llm(request())).content, [{ type: "tool_use", id: "c", name: "list_agents", input: { device: "fixture" } }]);
 });
+
+for (const protocol of ["openai", "anthropic"] as const) {
+  test(protocol + " sends labeled visual inputs as images and never adds bytes to conversation history", async () => {
+    seen.length = 0;
+    handler = (_path, _body, res) => stream(res, protocol === "openai" ? [
+      { choices: [{ index: 0, delta: { content: "ok" } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    ] : [
+      { type: "message_start", message: { id: "m", model: MODEL } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      { type: "message_stop" },
+    ]);
+    const llm = makeLlm({ targets: [{ provider: "custom", protocol, baseUrl: base, model: MODEL }] });
+    const text = request();
+    const photo = { label: "样张", mime: "image/png", data: "iVBORw0KGgo=" };
+    await llm({ ...text, images: [photo] });
+    await llm(text);
+    assert.deepEqual(seen[0]!.body.messages.at(-1), { role: "user", content: [
+      { type: "text", text: photo.label },
+      protocol === "openai"
+        ? { type: "image_url", image_url: { url: "data:image/png;base64," + photo.data } }
+        : { type: "image", source: { type: "base64", media_type: "image/png", data: photo.data } },
+    ] });
+    assert.ok(!JSON.stringify(seen[1]).includes(photo.data));
+    assert.deepEqual(text, request());
+  });
+}

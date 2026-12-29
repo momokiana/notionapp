@@ -1,212 +1,177 @@
-import { useEffect, useState } from "react";
-import { Image, Linking, Modal, Pressable, ScrollView, View } from "react-native";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { FlatList, Image, Modal, Pressable, View, type ImageSourcePropType } from "react-native";
 import { ActivityIndicator, Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { ArtworkImage } from "@xiaoaixiaoai/protocol";
+import { router } from "expo-router";
+import { type GalleryImage, canReadImage, formatBytes, imagePath, imageQuote } from "../../../../packages/protocol/src/artwork-view.ts";
 import { XiaoaiNative } from "../../modules/xiaoaixiaoai-native";
-import { loadToken } from "../lib/auth";
+import { requireToken } from "../lib/auth";
 import { useSettings } from "../lib/store";
+import { useAssistant } from "../lib/assistant";
+import { selectImage } from "../lib/image-draft";
+import { isMockServer } from "../lib/mock";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
+import { ArtworkZoom } from "./ArtworkZoom";
 
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function ArtworkGallery({
-  images,
-  onSaved,
-  onError,
-}: {
-  images: ArtworkImage[];
+export const GalleryVisible = createContext(true);
+type Props = {
+  images: GalleryImage[];
   onSaved?: (msg: string) => void;
   onError?: (msg: string) => void;
+};
+
+function Picture({ source, name, preview, ready }: {
+  source: ImageSourcePropType; name: string; preview?: boolean; ready?: (loaded: boolean) => void;
+}) {
+  const [retry, reload] = useState(0);
+  const [state, set] = useState<"loading" | "failed" | "ready">("loading");
+  const p = usePalette();
+  const color = preview ? "#fff" : p.skyText;
+  const frame = <Image key={retry} source={source} accessibilityLabel={name} resizeMode="contain" resizeMethod="resize"
+    style={{ width: "100%", height: "100%" }}
+    onLoad={() => { set("ready"); ready?.(true); }}
+    onError={() => { set("failed"); ready?.(false); }} />;
+  if (state === "failed") return <Pressable accessibilityRole="button" accessibilityLabel="重新加载图片"
+    onPress={() => { set("loading"); reload(i => i + 1); }}
+    style={{ flex: 1, width: "100%", gap: 8, alignItems: "center", justifyContent: "center" }}>
+    <MaterialCommunityIcons name="image-broken-variant" color={color} size={22} />
+    <Text style={{ color }}>暂时看不到图片 · 重试</Text>
+  </Pressable>;
+  return <>
+    {frame}
+    {state === "loading" && <ActivityIndicator pointerEvents="none" style={{ position: "absolute" }} color={color} />}
+  </>;
+}
+
+function Preview({ current, source, index, total, saving, save, feedback, choose, close, step }: {
+  current: GalleryImage; source: ImageSourcePropType; index: number; total: number;
+  saving: boolean; feedback?: string; save?: () => void; choose?: () => void; close: () => void; step: (n: number) => void;
 }) {
   const p = usePalette();
-  const server = useSettings((s) => s.server);
-  const deviceId = useSettings((s) => s.deviceId);
-  const [credential, setCredential] = useState<{ server: string | null; deviceId: string | null; token: string | null }>();
-  const token = credential?.server === server && credential?.deviceId === deviceId ? credential?.token ?? null : null;
-  const [active, setActive] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState<boolean>();
+  const icon = (name: "chevron-left" | "chevron-right" | "close", label: string, onPress: () => void, disabled = false) =>
+    <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
+      style={{ opacity: disabled ? .35 : 1, padding: 11, borderRadius: 24, backgroundColor: "rgba(255,255,255,.14)" }}>
+      <MaterialCommunityIcons name={name} size={22} color="#fff" />
+    </Pressable>;
+  const picture = <Picture preview source={source} name={current.name} ready={setLoaded} />;
+  return <View style={{ flex: 1, paddingHorizontal: 12, paddingVertical: 36, gap: 14, backgroundColor: "rgba(12,13,26,.96)" }}>
+    <View style={{ flexDirection: "row", gap: 10, alignItems: "center" }}>
+      <View style={{ flex: 1, gap: 4 }}>
+        <Text numberOfLines={1} style={{ color: "#fff", fontFamily: fonts.bodyBold }}>{current.name}</Text>
+        <Text style={{ color: "#d8d8ee", fontSize: 12 }}>{index + 1} / {total}{current.bytes && "　" + formatBytes(current.bytes)}</Text>
+      </View>
+      {icon("close", "关闭预览", close)}
+    </View>
+    <ArtworkZoom step={step} enabled={!!loaded}>{picture}</ArtworkZoom>
+    <Text style={{ textAlign: "center", fontSize: 12, color: "#d8d8ee" }}>
+      {feedback ?? ("双击或双指缩放" + (total > 1 ? " · 左右滑动翻页" : ""))}
+    </Text>
+    <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+      {total > 1 && icon("chevron-left", "上一张", () => step(-1), index === 0)}
+      {save && <Pressable accessibilityRole="button" disabled={saving || !loaded} onPress={save}
+        style={{ padding: 13, borderRadius: 24, opacity: loaded ? 1 : .4, backgroundColor: "rgba(255,255,255,.14)" }}>
+        <Text style={{ color: "#fff" }}>{saving ? "保存中…" : "保存原图"}</Text>
+      </Pressable>}
+      {choose && <Pressable accessibilityRole="button" disabled={!loaded} onPress={choose}
+        style={{ padding: 13, borderRadius: 24, opacity: loaded ? 1 : .4, backgroundColor: p.primary }}>
+        <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold }}>引用这张</Text>
+      </Pressable>}
+      {total > 1 && icon("chevron-right", "下一张", () => step(1), index === total - 1)}
+    </View>
+  </View>;
+}
+
+/** Changing source, pairing or permission discards the entire preview, including
+ * its selected index. A replacement must never inherit a previous tap. */
+export function ArtworkGallery(props: Props) {
+  const grants = useAssistant(s => s.grants);
+  const server = useSettings(s => s.server);
+  const device = useSettings(s => s.deviceId);
+  if (!props.images.length || !server || props.images.some(i => i.source && !canReadImage(i.source, grants))) return null;
+  return <Gallery {...props} key={JSON.stringify([server, device, props.images.map(imagePath)])}
+    server={server} device={device} />;
+}
+
+function Gallery({ images, server, device, onSaved, onError }: Props & { server: string; device: string | null }) {
+  const p = usePalette();
+  const visible = useContext(GalleryVisible);
+  const [token, setToken] = useState<string>();
+  const [active, select] = useState<number>();
   const [saving, setSaving] = useState(false);
-
+  const [feedback, setFeedback] = useState<{ image: string; text: string }>();
+  const demo = isMockServer(server);
+  const mounted = visible || active !== undefined;
   useEffect(() => {
-    let alive = true;
-    void loadToken(server, deviceId).then((token) => {
-      if (alive) setCredential({ server, deviceId, token });
+    if (!mounted || demo) return;
+    let live = true;
+    void requireToken(server, device).then(value => live && setToken(value)).catch(() => {
+      if (live) setToken("");
     });
-    return () => {
-      alive = false;
-    };
-  }, [server, deviceId]);
-
-  if (!images.length || !server) return null;
-
-  const sourceFor = (img: ArtworkImage) => ({
-    uri: `${server}/v1/media/${encodeURIComponent(img.id)}`,
-    ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
-  });
-
-  const current = active !== null ? images[active] : undefined;
-
-  async function handleSave(img: ArtworkImage) {
-    if (!server || saving) return;
-    setSaving(true);
-    try {
-      const url = `${server}/v1/media/${encodeURIComponent(img.id)}`;
-      if (typeof XiaoaiNative?.saveImage === "function") {
-        await XiaoaiNative.saveImage(url, token, img.name, img.mime);
-        onSaved?.(`已保存 ${img.name} 到相册`);
-      } else {
-        const dlUrl = token ? `${url}?download=1&token=${encodeURIComponent(token)}` : `${url}?download=1`;
-        await Linking.openURL(dlUrl);
-      }
-    } catch (e) {
-      onError?.((e as Error).message || "保存图片失败");
-    } finally {
-      setSaving(false);
-    }
-  }
-
+    return () => { live = false; };
+  }, [mounted, demo, server, device]);
+  const step = useCallback((n: number) => {
+    select(i => i === undefined ? undefined : Math.min(images.length - 1, Math.max(0, i + n)));
+  }, [images.length]);
   const single = images.length === 1;
-
-  return (
-    <>
-      {single ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`查看大图 ${images[0]!.name}`}
-          onPress={() => setActive(0)}
-          style={{
-            borderRadius: radius.md,
-            overflow: "hidden",
-            borderWidth: 1,
-            borderColor: p.divider,
-            backgroundColor: p.surface2,
-          }}
-        >
-          <Image source={sourceFor(images[0]!)} style={{ width: "100%", height: 190 }} resizeMode="cover" />
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              paddingHorizontal: space.sm + 2,
-              paddingVertical: 6,
-              backgroundColor: p.surface,
-              borderTopWidth: 1,
-              borderTopColor: p.divider,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
-              <MaterialCommunityIcons name="image-outline" size={14} color={p.skyText} />
-              <Text numberOfLines={1} style={{ flex: 1, color: p.ink, fontSize: 12, fontFamily: fonts.bodySemi }}>
-                {images[0]!.name}
-              </Text>
-            </View>
-            <Text style={{ color: p.faint, fontSize: 11 }}>{formatBytes(images[0]!.bytes)}</Text>
-          </View>
-        </Pressable>
-      ) : (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }}>
-          {images.map((img, idx) => (
-            <Pressable
-              key={img.id}
-              accessibilityRole="button"
-              accessibilityLabel={`查看大图 ${img.name}`}
-              onPress={() => setActive(idx)}
-              style={{
-                width: 136,
-                borderRadius: radius.md,
-                overflow: "hidden",
-                borderWidth: 1,
-                borderColor: p.divider,
-                backgroundColor: p.surface2,
-              }}
-            >
-              <Image source={sourceFor(img)} style={{ width: 136, height: 108 }} resizeMode="cover" />
-              <View style={{ paddingHorizontal: 8, paddingVertical: 5, backgroundColor: p.surface, borderTopWidth: 1, borderTopColor: p.divider }}>
-                <Text numberOfLines={1} style={{ color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
-                  {img.name}
-                </Text>
-                <Text style={{ color: p.faint, fontSize: 10.5 }}>{formatBytes(img.bytes)}</Text>
-              </View>
-            </Pressable>
-          ))}
-        </ScrollView>
-      )}
-
-      <Modal visible={!!current} transparent animationType="fade" onRequestClose={() => setActive(null)}>
-        <View style={{ flex: 1, backgroundColor: "rgba(10, 14, 24, 0.94)", justifyContent: "space-between", paddingVertical: 38, paddingHorizontal: 16 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <View style={{ flex: 1 }}>
-              <Text numberOfLines={1} style={{ color: "#FFFFFF", fontFamily: fonts.bodyBold, fontSize: 15 }}>
-                {current?.name}
-              </Text>
-              {current ? (
-                <Text style={{ color: "rgba(255,255,255,0.68)", fontSize: 12 }}>
-                  {formatBytes(current.bytes)}
-                  {images.length > 1 && active !== null ? ` · ${active + 1} / ${images.length}` : ""}
-                </Text>
-              ) : null}
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="关闭预览"
-              onPress={() => setActive(null)}
-              hitSlop={10}
-              style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: "rgba(255,255,255,0.14)", alignItems: "center", justifyContent: "center" }}
-            >
-              <MaterialCommunityIcons name="close" size={20} color="#FFFFFF" />
-            </Pressable>
-          </View>
-
-          {current ? (
-            <View style={{ flex: 1, justifyContent: "center", alignItems: "center", marginVertical: 12 }}>
-              <Image source={sourceFor(current)} style={{ width: "100%", height: "100%" }} resizeMode="contain" />
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 12 }}>
-            {images.length > 1 && active !== null ? (
-              <Pressable
-                disabled={active === 0}
-                onPress={() => setActive((i) => (i !== null && i > 0 ? i - 1 : i))}
-                style={{ opacity: active === 0 ? 0.35 : 1, paddingHorizontal: 14, paddingVertical: 10, borderRadius: radius.pill, backgroundColor: "rgba(255,255,255,0.14)" }}
-              >
-                <MaterialCommunityIcons name="chevron-left" size={20} color="#FFFFFF" />
-              </Pressable>
-            ) : null}
-
-            {current ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={saving}
-                onPress={() => void handleSave(current)}
-                style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 20, paddingVertical: 11, borderRadius: radius.pill, backgroundColor: p.primary }}
-              >
-                {saving ? <ActivityIndicator size={15} color={p.onPrimary} /> : <MaterialCommunityIcons name="download" size={18} color={p.onPrimary} />}
-                <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 14 }}>
-                  {saving ? "保存中…" : "保存原图"}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {images.length > 1 && active !== null ? (
-              <Pressable
-                disabled={active >= images.length - 1}
-                onPress={() => setActive((i) => (i !== null && i < images.length - 1 ? i + 1 : i))}
-                style={{ opacity: active >= images.length - 1 ? 0.35 : 1, paddingHorizontal: 14, paddingVertical: 10, borderRadius: radius.pill, backgroundColor: "rgba(255,255,255,0.14)" }}
-              >
-                <MaterialCommunityIcons name="chevron-right" size={20} color="#FFFFFF" />
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      </Modal>
-    </>
+  const current = active !== undefined ? images[active] : undefined;
+  const url = (img: GalleryImage) => server.replace(/\/+$/, "") + imagePath(img);
+  function source(img: GalleryImage): ImageSourcePropType {
+    if (demo) return img.id === "sample-pet" ? require("../../assets/brand/fleet-snowfluff.png") :
+      require("../../assets/brand/aimisi-avatar.png");
+    return { uri: url(img), cache: "reload", headers: { Authorization: "Bearer " + token } };
+  }
+  async function save(img: GalleryImage) {
+    if (!token || saving || demo || !img.mime) return;
+    setSaving(true);
+    setFeedback(undefined);
+    try {
+      const credential = await requireToken(server, device);
+      if (credential !== token || !XiaoaiNative?.saveImage) throw Error();
+      await XiaoaiNative.saveImage(url(img), credential, img.name, img.mime);
+      const text = "已保存到相册";
+      setFeedback({ image: imagePath(img), text });
+      onSaved?.(text);
+    } catch {
+      const text = "图片未保存，请检查电脑连接和相册权限。";
+      setFeedback({ image: imagePath(img), text });
+      onError?.(text);
+    } finally { setSaving(false); }
+  }
+  const thumb = ({ item: img, index }: { item: GalleryImage; index: number }) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={"预览第 " + (index + 1) + " 张 · " + img.name}
+      onPress={() => { setFeedback(undefined); select(index); }} disabled={!demo && !token}
+      style={{ width: single ? "100%" : 148, backgroundColor: p.surface, borderRadius: radius.md,
+        overflow: "hidden", borderWidth: 1, borderColor: p.divider }}>
+      <View style={{ height: !img.mime ? 112 : single ? 196 : 127, backgroundColor: p.surface2, alignItems: "center", justifyContent: "center" }}>
+        {(demo || token) && visible ? <Picture source={source(img)} name={img.name} /> :
+          token === "" ? <Text style={{ color: p.muted }}>请重新连接</Text> : null}
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", padding: 9, gap: 6 }}>
+        {!single && <Text style={{ color: p.skyText, fontSize: 12 }}>图 {index + 1}</Text>}
+        <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: p.ink, fontSize: 12, flex: 1 }}>{img.name}</Text>
+        {single && img.bytes && <Text style={{ color: p.muted, fontSize: 11 }}>{formatBytes(img.bytes)}</Text>}
+      </View>
+    </Pressable>
   );
+  const ref = current && active !== undefined ? imageQuote(current, active) : undefined;
+  return <>
+    {single ? thumb({ item: images[0]!, index: 0 }) :
+      <FlatList horizontal data={images} keyExtractor={imagePath} initialNumToRender={2} windowSize={2}
+        showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm }} renderItem={thumb} />}
+    {current && active !== undefined && (demo || token) ? (
+      <Modal transparent animationType="fade" onRequestClose={() => select(undefined)}>
+        <Preview key={imagePath(current)} current={current} source={source(current)}
+          index={active} total={images.length} step={step} close={() => select(undefined)}
+          feedback={feedback?.image === imagePath(current) ? feedback.text : undefined}
+          saving={saving} save={demo || !current.mime ? undefined : () => void save(current)}
+          choose={ref && (() => {
+            select(undefined);
+            selectImage(ref);
+            router.navigate("/");
+          })} />
+      </Modal>
+    ) : null}
+  </>;
 }

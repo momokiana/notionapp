@@ -13,6 +13,7 @@ import { titleOf } from "./agent-directory.ts";
 import type { AssistantHost } from "./assistant-ports.ts";
 import type { ActionCards } from "./action-cards.ts";
 import { draftAnchor } from "./draft-controls.ts";
+import { referencedOutput } from "./image-scope.ts";
 import { draftInstruction } from "./draft-instruction.ts";
 import type { DraftTargets } from "./draft-targets.ts";
 import { materialQuote } from "./tool-material.ts";
@@ -85,6 +86,10 @@ export class RecipientRouting {
     const { permissions } = this.ports;
     const agent = { ...this.recipient(ref) };
     const grantVersion = permissions.require(agent, "read", versions.get(agent.key));
+    const attachment = work.attachment;
+    if (attachment && (!message || !attachment.source || attachment.source.agent !== agent.key ||
+      attachment.source.session !== agent.sessionKey || attachment.source.version !== grantVersion))
+      throw new Error("所选图只能在它的原会话里引用。请核对原图与收件人。");
     const recipient = this.ports.recipientCheck(agent);
     const observe = !message && !instruction;
     const checkDrafts = observe ? undefined : targets.select(agent.key, work);
@@ -107,7 +112,7 @@ export class RecipientRouting {
     check();
     const link = projectFor(this.ports.projects(), agent);
     const title = link ? projectName(link) : titleOf(agent);
-    return { agent, grantVersion, title, check, message, terms, material,
+    return { agent, grantVersion, title, check, message, terms, material, attachment,
       instruction: instruction ? draftInstruction(instruction, work.resume) : undefined };
   }
 
@@ -136,6 +141,17 @@ export class RecipientRouting {
     const page = await this.ports.ask(agent.deviceId, "session.events", { agent: agent.key, limit: 60 });
     check();
     if (!validPage(agent, this.ports.agentByKey(agent.key), page)) throw new Error("原会话已变化，请重新选择。");
+    let reference = "";
+    const image = work.attachment;
+    if (image?.source) {
+      const file = referencedOutput(page.events, image.source);
+      if (!file || file.name !== image.name || file.mime !== image.mime || file.bytes !== image.bytes)
+        throw new Error("原图已变化或不在当前可验证的会话范围里，未拟稿。");
+      reference = "\n\n[引用本会话生成的第" + file.position + "张图片，文件名 " + JSON.stringify(image.name) + "]";
+      if (message!.length + reference.length > 4000) throw new Error("含图片引用的委托过长，请缩短。");
+    }
+    const anchor = draftAnchor(page, image?.source);
+    if (image && !anchor) throw new Error("无法核对原图与当前会话，未拟稿。");
     const { reply } = latestAgentTurn(page.events);
     const original = reply && !reply.partial && !reply.truncated ? reply : undefined;
     let card: AssistantItem;
@@ -149,13 +165,13 @@ export class RecipientRouting {
         deviceName: this.ports.deviceName(agent.deviceId),
         agent: agent.key,
         agentTitle: title,
-        text: message,
+        text: reference ? message + reference : message,
         after: conversationHead(page.events),
         grantVersion,
         ...terms,
         watch: !!terms.dueAt || terms.onCompletion,
         summary: `传给「${title}」`,
-      }, "pending", question, { anchor: draftAnchor(page) });
+      }, "pending", question, { anchor, image: image?.source });
     }
     onDraft(card.id);
     if (!this.ports.permissions.check(agent, "read", grantVersion))

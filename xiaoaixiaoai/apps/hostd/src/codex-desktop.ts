@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
+import type { DesktopImages } from "./image-artifacts.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { isRuntimeRequestId, type RuntimeProject, type RuntimeSessionDetail } from "@xiaoaixiaoai/protocol";
 import { DesktopDirectory, type DesktopDiscovery } from "./codex-desktop-directory.ts";
@@ -98,18 +99,35 @@ export class CodexDesktopRuntime {
     return (await this.conversation(projectId, id, limit)).detail;
   }
 
-  async conversation(projectId: string, id: string, limit = 60, before?: string) {
+  private async openConversation(projectId: string, id: string) {
     const t = this.target(projectId,id);
     if (t.statusOnly) throw new RuntimeError("forbidden", "此会话仅共享运行状态。");
     const source = this.source(t);
     await this.log.prepare(t.id, source.file, source.firstOrdinal, source.anchorScope);
+    if (this.target(projectId, id).statusOnly) throw invalid();
     const page = this.read(t, source.segment);
+    const images: DesktopImages = {
+      base: join(this.home, "generated_images"), thread: t.id, read: page.image,
+      generations: new Map(page.records.flatMap(r => r.generated ? [[r.id, r.generated] as const] : [])),
+    };
+    return { t, page, images };
+  }
+
+  async outputEvent(projectId: string, id: string, event: string) {
+    const { page, images } = await this.openConversation(projectId, id);
+    const message = page.locate(event);
+    if (!message || message.role !== "assistant") throw invalid();
+    return { message, images };
+  }
+
+  async conversation(projectId: string, id: string, limit = 60, before?: string) {
+    const { t, page, images } = await this.openConversation(projectId, id);
     const { messages, positions, nextBefore } = page.readPage(Math.max(1, Math.min(limit, 100)), before);
     const session = this.session(t, page);
     if (before !== undefined) session.canSend = false;
     const detail: RuntimeSessionDetail = { runtime: "codex", project: projectForCwd(t.cwd),
       session, pendingQuestions: [], messages };
-    return { detail, positions, nextBefore };
+    return { detail, positions, nextBefore, images };
   }
 
   async list(): Promise<RuntimeProject[]> {

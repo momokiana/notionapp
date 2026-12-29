@@ -397,7 +397,7 @@ export class Supervisions {
       if (result?.current()) await this.ports.emit({
         kind: "progress", service: "reply", agent: agent.key, eventId: next.observed, supervisionId: sup.id,
         title: result.title, verdict: result.verdict, stage: result.stage,
-        body: result.body, details: result.details, grantVersions: result.grantVersions,
+        body: result.body, details: result.details, images: result.images, grantVersions: result.grantVersions,
       }, session, result.sources);
       return;
     }
@@ -542,6 +542,7 @@ export class Supervisions {
         body, verdict: needsConfirmation ? "decide" : result?.verdict,
         stage: needsConfirmation ? "待确认" : result?.stage,
         details: needsConfirmation ? undefined : result?.details,
+        images: needsConfirmation ? undefined : result?.images,
       }, agent.sessionKey, result?.sources);
     } catch {
       review.fail("巡查未完成");

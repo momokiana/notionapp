@@ -5,6 +5,7 @@ import {
   type OriginalRequest, type RpcMethod, type RpcParams, type RpcResult,
 } from "@xiaoaixiaoai/protocol";
 import { Assistant } from "../src/assistant/assistant.ts";
+import type { AssistantHost } from "../src/assistant/assistant-ports.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
 import { Store } from "../src/store.ts";
 
@@ -18,7 +19,7 @@ export function call(name: string, input: unknown): LlmResult {
 }
 export const message = (say = "由模型决定提醒。", verdict = "review") => text(JSON.stringify({ say, verdict }));
 
-export function workspace(t: TestContext, script?: Llm) {
+export function workspace(t: TestContext, script?: Llm, image?: AssistantHost["image"]) {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: start });
   const store = new Store(":memory:");
   const agents = ["sample", "other"].map((id): Agent => ({
@@ -61,6 +62,7 @@ export function workspace(t: TestContext, script?: Llm) {
         return hooks.script!(request);
       }),
       host: {
+        image,
         agents: () => agents, devices: () => devices, log() {}, toViewers() {},
         async call<M extends RpcMethod>(_device: string, method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
           if (method === "session.events") {

@@ -9,6 +9,7 @@ import {
   type AssistantAction,
   type AssistantDraftSuggestion,
   type AssistantItem,
+  type ImageSource,
   type RpcResult,
   type Supervision,
 } from "@xiaoaixiaoai/protocol";
@@ -130,7 +131,7 @@ export class ActionCards {
     { completionGoal, ...a }: Omit<AssistantAction, "id" | "state" | "createdAt"> & Terms,
     state: "pending" | "running" = "pending",
     source?: AssistantItem | symbol,
-    { anchor, reference }: { anchor?: string; reference?: DraftReference } = {},
+    { anchor, reference, image }: { anchor?: string; reference?: DraftReference; image?: ImageSource } = {},
   ): AssistantItem {
     if (state !== "pending" || (a.kind !== "send" && a.kind !== "supervise"))
       throw new Error("仅可提交待本人确认的代发或交接。");
@@ -196,6 +197,7 @@ export class ActionCards {
       text: "",
       action,
       agentSessionKey,
+      ...(image && { imageSources: [image] }),
     }, anchor, reference && { checks: [reference], selected: reference }, {
       completionGoal, question: typeof source === "symbol" ? undefined : source,
     });
@@ -642,7 +644,8 @@ export class ActionCards {
       !validPage(a, this.ports.agentByKey(a.key), page) ||
       page.canSend === false ||
       conversationHead(page.events) !== action.after ||
-      (proof && proof !== draftAnchor(page)) ||
+      (it.imageSources?.length && !proof) ||
+      (proof && proof !== draftAnchor(page, it.imageSources?.[0])) ||
       page.pendingQuestions?.length
     )
       throw new Error("原话已变化，请重新核对并拟稿。");
