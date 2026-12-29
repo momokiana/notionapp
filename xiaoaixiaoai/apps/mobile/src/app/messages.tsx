@@ -1,3 +1,4 @@
+import { useProjectGroups } from "../lib/project-groups";
 import { Decisions, latestObservation } from "../lib/attention";
 import { useCallback, useContext, useMemo, useState } from "react";
 import { Keyboard, Pressable, SectionList, TextInput, View } from "react-native";
@@ -104,8 +105,8 @@ export default function Messages() {
       return () => setFocused(false);
     }, []),
   );
-  const projects = Array.from(new Set(links.map((l) => l.project)));
-  const selected = projects.includes(project) ? project : "";
+  const projects = useProjectGroups();
+  const selected = projects.find(group => group.id === project);
   const candidates = useMemo(
     () =>
       allAgents(sessions)
@@ -113,7 +114,7 @@ export default function Messages() {
         .flatMap((a) => {
           const link = links.find((l) => sameProjectTarget(l, a));
           const device = devices[a.deviceId];
-          if ((selected && link?.project !== selected) || !inboxSearch(a, device?.name, link, query)) return [];
+          if ((selected && !selected.members.some(m => sameProjectTarget(m, a))) || !inboxSearch(a, device?.name, link, query)) return [];
           const follow = linkedFollow(a, affairs);
           const latest = items.findLast(
             (i) => i.agentSessionKey === a.sessionKey && (i.notice?.agent === a.key || i.action?.agent === a.key),
@@ -195,7 +196,7 @@ export default function Messages() {
     }
   };
   const filterName = options.find(x => x.key === tab && tab !== "all")?.title;
-  const filters = [filterName, selected].filter(Boolean).join(" · ");
+  const filters = [filterName, selected?.title].filter(Boolean).join(" · ");
   const clear = () => { setProject(""); setTab("all"); setQuery(""); setLimit(12); };
   const showFilters = () => { Keyboard.dismiss(); setSheet("filters"); };
   const actions = options.map(({ key, title, matches }) => ({
@@ -275,11 +276,12 @@ export default function Messages() {
       {sheet === "filters" ? <ConversationSheet title="筛选会话" dismiss={() => setSheet(undefined)}
         actions={[
           ...actions,
-          ...(projects.length ? [{ label: selected || "按项目查看", icon: "grid" as const, onPress: () => setSheet("projects") }] : []),
+          ...(projects.length ? [{ label: selected?.title || "按项目查看", icon: "grid" as const, onPress: () => setSheet("projects") }] : []),
         ]} /> : null}
       {sheet === "projects" ? <ConversationSheet title="选择项目" dismiss={() => setSheet(undefined)}
-        actions={["", ...projects].map(name => ({ label: name || "所有项目", selected: selected === name,
-          onPress: () => { setProject(name); setLimit(12); } }))} /> : null}
+        actions={[{ id: "", title: "所有项目" }, ...projects].map(({ id, title }) => ({
+          label: title, selected: (selected?.id ?? "") === id,
+          onPress: () => { setProject(id); setLimit(12); } }))} /> : null}
     </OrbitPage>
   );
 }

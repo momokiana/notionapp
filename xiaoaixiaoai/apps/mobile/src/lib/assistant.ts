@@ -6,6 +6,7 @@ import { exchange } from "./response";
  */
 import { create } from "zustand";
 import {
+  effectiveAgentStatus,
   type Agent,
   type AssistantItem,
   type AssistantReplyDraft,
@@ -44,6 +45,7 @@ interface AssistantStore {
   activeQuestion?: string;
   affairs: Affair[];
   projects: NonNullable<AssistantState["projects"]>;
+  projectDirectory: NonNullable<AssistantState["projectDirectory"]>;
   grants?: AssistantState["grants"];
   briefing?: AssistantState["briefing"];
   timeZone?: string;
@@ -77,7 +79,7 @@ interface AssistantStore {
 
 export const useAssistant = create<AssistantStore>()(() => ({
   works: [],
-  affairs: [], reading: {}, quietUntil: 0, projects: [], briefing: undefined, timeZone: undefined,
+  affairs: [], reading: {}, quietUntil: 0, projects: [], projectDirectory: [], briefing: undefined, timeZone: undefined,
   name: DEFAULT_ASSISTANT_NAME,
   items: [],
   busy: false,
@@ -99,10 +101,16 @@ export const useAssistant = create<AssistantStore>()(() => ({
 }));
 
 let watching = false;
+let tracksProjects = false;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+// A socket notification can precede (or outlive) this phone's permission.
+// Retain only the identifiers until a current, authenticated read confirms them.
+const pendingNotices = new Set<string>();
 
 /** The activity feed is in view (or not): what arrives while it is counts as read. */
 export function setActivityWatching(on: boolean): void {
   watching = on;
+  if (on) pendingNotices.clear();
   if (on && useAssistant.getState().unread) useAssistant.setState({ unread: 0 });
 }
 
@@ -117,8 +125,27 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
   return items.slice().sort(byPublication);
 }
 
-export function applyAssistantState(s: AssistantState): void {
+export function applyAssistantState(s: AssistantState, requestedAt = Date.now()): void {
+  clearTimeout(expiryTimer);
+  if (s.refreshAfter !== undefined) {
+    // Use the relay's relative deadline. A skewed device clock must not
+    // extend it and network time counts against the remaining lifetime.
+    const remaining = s.refreshAfter - (Date.now() - requestedAt);
+    if (remaining <= 0) {
+      resetWorkView();
+      void loadAssistant();
+      return;
+    }
+    expiryTimer = setTimeout(() => {
+      resetWorkView();
+      void loadAssistant();
+    }, Math.min(2_000_000_000, remaining));
+  }
+  tracksProjects = s.projectDirectory !== undefined;
+  const arrived = s.items.filter(i => i.role === "notice" && pendingNotices.has(i.id)).length;
+  pendingNotices.clear();
   useAssistant.setState({
+    unread: useAssistant.getState().unread + arrived,
     works: s.works ?? [],
     visibleSends: s.visibleSends,
     draftSuggestions: currentSuggestions(s, useSettings.getState().deviceId),
@@ -128,7 +155,7 @@ export function applyAssistantState(s: AssistantState): void {
     // Older relays list a streamed answer where its first draft was, ahead of the card it reports on.
     affairs: s.affairs ?? [], reading: s.reading ?? {}, quietUntil: s.quietUntil ?? 0,
     welcome: s.welcome,
-    projects: s.projects ?? [], briefing: s.briefing, timeZone: s.timeZone,
+    projects: s.projects ?? [], projectDirectory: s.projectDirectory ?? [], briefing: s.briefing, timeZone: s.timeZone,
     items: byTime(s.items),
     name: s.settings?.name?.trim() || DEFAULT_ASSISTANT_NAME,
     busy: s.busy,
@@ -150,7 +177,14 @@ export function applyAssistantState(s: AssistantState): void {
  * for the authenticated view. Keep shared conversation history intact. */
 export function resetWorkView() {
   readSequence++;
-  useAssistant.setState({ works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
+  clearTimeout(expiryTimer);
+  pendingNotices.clear();
+  useAssistant.setState(s => ({
+    items: s.items.filter(i => i.role !== "notice"), unread: 0,
+    grants: undefined, projects: [], projectDirectory: [], briefing: undefined,
+    works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined,
+    draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined,
+  }));
 }
 
 function invalidateDrafts(ids: Set<string>) {
@@ -165,8 +199,21 @@ function invalidateDrafts(ids: Set<string>) {
   }
 }
 
-/** A phone can reconnect before the computer does. Recheck the affected
- * private cards when their original recipient leaves or returns. */
+/** Only changes to directory content need a new project projection.
+ * A reordering or timestamp tick on an unchanged session is not a change. */
+function directoryChanged(previous: readonly Agent[] | undefined, next: readonly Agent[]) {
+  const before = new Map(previous?.map(a => [a.key, a]));
+  if (before.size !== next.length) return true;
+  return next.some(a => {
+    const old = before.get(a.key);
+    return !old || old.sessionKey !== a.sessionKey || old.deviceId !== a.deviceId ||
+      old.harness !== a.harness || old.isShell !== a.isShell || old.title !== a.title ||
+      old.cwd !== a.cwd || old.where !== a.where || effectiveAgentStatus(old) !== effectiveAgentStatus(a);
+  });
+}
+
+/** Re-read private cards and project membership on changes to the
+ * original host. An observed session is not proof of a viewer's access. */
 export function refreshDraftRecipients(device: string, previous: readonly Agent[] | undefined, next: readonly Agent[]) {
   const affected = new Set<string>();
   const { items, visibleSends, draftSuggestions, grants } = useAssistant.getState();
@@ -187,7 +234,15 @@ export function refreshDraftRecipients(device: string, previous: readonly Agent[
     grantPresent(grant, previous) !== grantPresent(grant, next));
   const reconnected = grants?.some(g => g.target.device === device && g.capabilities.includes("follow") &&
     !grantPresent(g, previous) && grantPresent(g, next));
-  if (!affected.size && !changedWatch && !reconnected) return;
+  const changedDirectory = tracksProjects && directoryChanged(previous, next);
+  if (!affected.size && !changedWatch && !reconnected && !changedDirectory) return;
+  const lost = new Set(grants?.filter(g => g.target.device === device &&
+    grantPresent(g, previous) && !grantPresent(g, next)).map(g => g.target.agent));
+  if (lost.size) useAssistant.setState(s => ({
+    items: s.items.filter(i => !i.notice || i.notice.handover ||
+      (!lost.has(i.notice.agent ?? "") && !i.notice.grantVersions?.some(g => lost.has(g.agent)))),
+    projectDirectory: s.projectDirectory.filter(p => !lost.has(p.agent)),
+  }));
   invalidateDrafts(affected);
   return loadAssistant();
 }
@@ -228,6 +283,12 @@ export function upsertItem(item: AssistantItem): void {
 export function onAssistantFrame(f: ServerFrame): boolean {
   switch (f.type) {
     case "assistant_item": {
+      if (f.item.role === "notice") {
+        if (!watching && !useAssistant.getState().items.some(i => i.id === f.item.id))
+          pendingNotices.add(f.item.id);
+        void loadAssistant();
+        return true;
+      }
       if (f.item.role === "user" && useAssistant.getState().busy &&
           !useAssistant.getState().items.some(item => item.id === f.item.id)) {
         // A new question can supersede the previous one. Its owner cannot
@@ -338,6 +399,9 @@ useSettings.subscribe((next, prev) => {
   if (next.deviceId === prev.deviceId && next.server === prev.server) return;
   pairing++;
   readSequence++;
+  clearTimeout(expiryTimer);
+  tracksProjects = false;
+  pendingNotices.clear();
   memoryRequest++;
   memoryEditorOpen = false;
   lastMemFilter = {};
@@ -354,11 +418,13 @@ export async function loadAssistant(): Promise<void> {
   }
   try {
     const before = useAssistant.getState();
+    const requestedAt = Date.now();
     const state = await api<AssistantState>("/v1/assistant");
-    if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before, useAssistant.getState(), state));
+    if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before, useAssistant.getState(), state), requestedAt);
   } catch (e) {
     if (seq !== readSequence || server !== useSettings.getState().server) return;
-    useAssistant.setState({ loaded: true, error: (e as Error).message, works: [], supervisions: [], supervisionHistory: [], visibleSends: undefined, draftSuggestions: undefined, discardableDrafts: undefined, activeQuestion: undefined });
+    resetWorkView();
+    useAssistant.setState({ loaded: true, error: (e as Error).message });
   }
 }
 
@@ -370,8 +436,9 @@ async function submitControl(path: "work" | "interrupt" | "exclude-reply",
   const scope = pairing;
   const before = useAssistant.getState();
   try {
+    const requestedAt = Date.now();
     const result = await api<AssistantState>(`/v1/assistant/${path}`, { body });
-    if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before, useAssistant.getState(), result));
+    if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before, useAssistant.getState(), result), requestedAt);
     else if (scope === pairing) await loadAssistant();
   } catch (e) {
     if (scope === pairing) void loadAssistant();
@@ -440,8 +507,9 @@ export async function manage(command: AffairCommand) {
   }
   const seq = ++readSequence;
   const before = useAssistant.getState();
+  const requestedAt = Date.now();
   const data = await api<AssistantState>("/v1/assistant/affairs", {body:command});
-  if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before,useAssistant.getState(),data));
+  if (seq === readSequence) applyAssistantState(reconcileAssistantRead(before,useAssistant.getState(),data), requestedAt);
   else if (useAssistant.getState().affairs === before.affairs) void loadAssistant();
 }
 

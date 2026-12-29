@@ -271,6 +271,7 @@ class SocketLink implements Link {
       this.revoked();
       return;
     }
+    resetWorkView();
     const delay = this.backoff;
     this.attempts += 1;
     this.backoff = Math.min(this.backoff * 2, 30_000);
@@ -287,6 +288,7 @@ class SocketLink implements Link {
   }
 
   private revoked() {
+    resetWorkView();
     applog("error", "link", "this phone's token was revoked or refused");
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
@@ -306,6 +308,7 @@ class SocketLink implements Link {
     this.ws = null;
     try { prev?.close(); } catch {}
     this.failPending("offline", "正在重连服务器");
+    resetWorkView();
     this.open();
   }
 
@@ -483,6 +486,7 @@ export function startLink(server: string, token: string) {
 export function stopLink() {
   current?.close();
   current = null;
+  resetWorkView();
   useLive.getState().reset();
 }
 

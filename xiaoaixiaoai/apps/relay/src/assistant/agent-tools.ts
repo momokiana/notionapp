@@ -1,7 +1,7 @@
 import { transcriptPage, READ_PAGE_DEFAULT_CHARS } from "./session-transcript.ts";
 import { effectiveAgentStatus, latestAgentTurn, observationLabel, sameRuntimeObservation,
   isCurrentObservation, sanitizeRuntimeObservation, type Agent } from "@xiaoaixiaoai/protocol";
-import { currentReply, projectFor, projectName, runningWindow, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
+import { currentReply, runningWindow, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
 import type { AssistantHost, Turn } from "./assistant-ports.ts";
 import { fmtClock, STATUS_ZH } from "./assistant-format.ts";
 import { isCredential } from "./memory.ts";
@@ -33,15 +33,15 @@ export class AgentTools {
     switch (name) {
       case "list_agents": {
         const scope = turn.projectScope!;
+        const { projects } = scope;
         const list = [];
         const rows = [];
         for (const target of scope.agents) {
           const a = this.snapshot(target, turn);
-          const link = projectFor(scope.links, a);
-          const label = link ? projectName(link) : a.title || "未命名会话";
+          const label = projects.label(a);
           const status = effectiveAgentStatus(a);
           list.push({ key: a.key, title: a.title, status, observation: a.observation, canSend: a.canSend,
-            project: link?.project, role: link?.role });
+            ...projects.fields(a) });
           const description = a.observation && !a.subagentsWorking ? observationLabel(a.observation) :
             status === "blocked" && a.errored ? "遇到错误" : STATUS_ZH[status] ?? "未知";
           rows.push({
@@ -99,8 +99,7 @@ export class AgentTools {
             turn.occasion === "woken" || turn.occasion === "supervise" ? WAKE_READ_CONV_CHARS : READ_PAGE_DEFAULT_CHARS,
         });
         if (isCredential(page.text) || extra.some(isCredential)) throw new Error("原会话包含敏感信息，未读取内容。");
-        const link = projectFor(turn.projectScope!.links, a);
-        const label = link ? projectName(link) : a.title || "未命名会话";
+        const label = turn.projectScope!.projects.label(a);
         const rows = [];
         if (observed && turn.question) {
           const source = sourceFor(a, label, undefined, observed.at);

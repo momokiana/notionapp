@@ -2,6 +2,11 @@
 
 Base: the complete Crosery/herdr-pocket `v0.1.5` source at `3b7d070e37ae6c8dc65547e77f983b95dae957f6`. Original copyright, license and notices remain intact. This is not a new official upstream release.
 
+## v0.3.19
+
+- The phone, desktop and workbench share the same permission-checked chat reports and live project groups. Manual assignments take precedence over host project identifiers and workspace paths. Automatic grouping does not change permissions.
+- Astra evaluates public progress and recent reports before choosing whether to publish, revisit once or stay quiet. Reports are checked against the source session again before publication. Historical round ends can be expanded in place.
+
 ## v0.3.16
 
 - Ames 2.0 stage ten joins conversation history, current desktop activity and verified follow-up events. Host readers track the original session and distinguish pending delivery, accepted input, progress and a completed answer.

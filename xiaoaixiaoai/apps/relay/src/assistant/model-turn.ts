@@ -7,11 +7,12 @@ import type { OwnerTurn } from "./owner-turn.ts";
 import { ToolMaterials } from "./tool-material.ts";
 import type { Services } from "./capability-catalog.ts";
 import { Capabilities, CHANGED, UNAVAILABLE } from "./capabilities.ts";
-import { styleMaterial, systemPrompt } from "./prompts.ts";
+import { companionVoice, styleMaterial, systemPrompt } from "./prompts.ts";
 import { clip, splitScript } from "./speech.ts";
 import { auditReply } from "./reply-audit.ts";
 import { noticeEvidence, type NoticeReply } from "./notice-evidence.ts";
 import { VERDICT_META } from "./notice-highlights.ts";
+import { reportEvents, reportHeading } from "./project-report.ts";
 import { isSourceChoice } from "./work-sources.ts";
 import { ChoiceRequired } from "./tool-choice.ts";
 
@@ -63,7 +64,7 @@ export class ModelTurn {
         noticeReplies: proactive ? replies : undefined,
       };
       owner = opts.question && this.ports.open(opts.userText!, opts.question, opts.owner!,
-        opts.presentation, signal, access.versions, access.check, access.history);
+        opts.presentation, signal, access.versions, access.check, access.scope.projects, access.history);
       const prof = profile();
       const system = systemPrompt(prof.name, opts.occasion, [owner?.context, access.directory].filter(Boolean).join("\n"), {
         confirm: !access.catalog.has("send_message"), persona: prof.personaText.trim(), userCall: prof.userCall.trim(), replyMode: replyMode(),
@@ -74,22 +75,34 @@ export class ModelTurn {
         if (data && typeof data === "object" && "review" in data && "verdict" in data &&
             typeof data.verdict === "string" && (data.verdict === "skip" || Object.hasOwn(VERDICT_META, data.verdict)))
           turn.recordSupervisionReview?.(data.review);
-        if (!proactive || !data || typeof data !== "object" || !("verdict" in data) ||
-            typeof data.verdict !== "string" || !Object.hasOwn(VERDICT_META, data.verdict))
+        if (!proactive || !data || typeof data !== "object" || !("verdict" in data) || typeof data.verdict !== "string")
           return result('{"verdict":"skip"}');
+        const project = reportEvents.has(proactive.event);
+        if (project && data.verdict === "later" && "delayMinutes" in data && typeof data.delayMinutes === "number")
+          return { ...result(""), revisitMinutes: data.delayMinutes };
+        const report = project && data.verdict === "report";
+        const status = project && data.verdict === "status";
+        if (!report && !status && !Object.hasOwn(VERDICT_META, data.verdict)) return result('{"verdict":"skip"}');
         if (proactive.evidenceOnly) return result(JSON.stringify({ verdict: data.verdict }));
         const agents = proactive.targets.map(t => t.agent);
-        const statusEvent = ["blocked", "turn_ended", "status_change"].includes(proactive.event);
-        const evidence = agents.some(a => a.observation) || (statusEvent && !replies.size)
-          ? noticeEvidence(agents, replies, proactive.heading) : undefined;
+        const heading = project ? reportHeading(proactive.heading, agents, access.scope.projects) : proactive.heading;
+        // Preserve the legacy verdict format for pre-lifecycle hosts.
+        // A project report or status always uses a scoped publication.
+        const evidence = agents.some(a => a.observation) || report || status || (project && !replies.size)
+          ? noticeEvidence(agents, replies, heading) : undefined;
+        if (report && !replies.size) return result('{"verdict":"skip"}');
         const event = { name: "event", result: evidence ? proactive.event : JSON.stringify(messages) };
         const vote = await auditReply(access.llm, signal, {
           channel: "notice", directory: access.directory, publication: evidence?.review,
+          project: report ? "report" : status ? "status" : undefined,
           observations: evidence ? [event] : [...observations, event],
-          style: styleMaterial(prof.personaText.trim(), prof.userCall.trim()),
+          style: report ? companionVoice(prof.name, { persona: prof.personaText.trim(), userCall: prof.userCall.trim() })
+            : styleMaterial(prof.personaText.trim(), prof.userCall.trim()),
         });
         access.check();
         if (vote.kind !== "conversation") return result('{"verdict":"skip"}');
+        if ((report || proactive.event === "progress") && !vote.citations?.length) return result('{"verdict":"skip"}');
+        if (status && vote.citations?.length !== 0) return result('{"verdict":"skip"}');
         if (evidence) return { ...result(""), notice: evidence.publish(vote) };
         return result(JSON.stringify({ verdict: data.verdict, say: vote.speech, details: vote.details }));
       };

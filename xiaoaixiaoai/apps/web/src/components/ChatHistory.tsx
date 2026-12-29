@@ -1,4 +1,4 @@
-import { replyLayout, replySelections } from "../../../../packages/protocol/src/chat-presentation.ts";
+import { chatFeed, chatNotice, replyLayout, replySelections, toggleHistory } from "../../../../packages/protocol/src/chat-presentation.ts";
 import { splitQuotedPrefix, type ReplyQuote } from "../../../../packages/protocol/src/quote.ts";
 import React from "react";
 import { assistantPlaybackText, type AssistantItem } from "@xiaoaixiaoai/protocol";
@@ -8,7 +8,6 @@ import type { StoredAuth } from "../lib/api";
 import { ArtworkGallery } from "./ArtworkGallery";
 import { Markdown } from "./Markdown";
 import avatar from "../../../mobile/assets/brand/aimisi-avatar.png";
-import { handoffFor, updatedDecision } from "../../../../packages/protocol/src/activity.ts";
 import { actionDelivery, deliveryEvidence } from "../../../../packages/protocol/src/delivery-evidence.ts";
 import { retiredDraft } from "../../../../packages/protocol/src/assistant-work.ts";
 
@@ -33,15 +32,6 @@ const VERDICT_LABELS: Record<string, string> = {
   reminder: "提醒",
 };
 
-function noticeVerdictMeta(n?: AssistantItem["notice"]): { key: string; label: string; subject: string } {
-  if (!n) return { key: "reminder", label: "进展汇报", subject: "进度通知" };
-  const key = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "progress" ? "working" : "reminder");
-  const label = n.stage?.trim() || (!n.verdict && n.kind === "done" ? "本轮结束" : VERDICT_LABELS[key]) || "进展汇报";
-  const parts = n.title.split(" · ");
-  const subject = parts.length > 1 ? parts[0]! : n.title || "进展汇报";
-  return { key, label, subject };
-}
-
 function fmtClock(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -56,31 +46,40 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
   execute: (operation: () => Promise<unknown>) => void;
 }) {
   const { assistant } = view;
+  const [expanded, setExpanded] = React.useState(() => new Set<string>());
+  const rows = chatFeed(assistant?.items ?? [], view.watches, expanded);
+  let prevTs: number | undefined;
   return <>
-    {assistant?.items.map((item, idx) => {
-      const prevTs = idx > 0 ? assistant.items[idx - 1]!.ts : 0;
+    {rows.map(row => {
+      if (row.kind === "history") return (
+        <button type="button" key={row.id} className="mini-btn" aria-expanded={row.expanded}
+          style={{ alignSelf: "center", minHeight: 36 }}
+          onClick={() => setExpanded(current => toggleHistory(current, row.id))}>{row.label}</button>
+      );
+      const { item, watch } = row;
       const showDivider = !prevTs || item.ts - prevTs > 15 * 60_000;
+      prevTs = item.ts;
 
-      const watch = handoffFor(item, view.watches);
       const receipt = item.action && actionDelivery(item.action);
       const retired = item.action && retiredDraft(item.action);
       if (item.role === "notice") {
-        if (item.supervisionId && !watch) return null;
-        const n = item.notice;
-        const meta = noticeVerdictMeta(n);
+        const n = item.notice!;
+        const { subject, updated, important, quote } = chatNotice(item, watch);
+        const key = updated ? "reminder" : n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "progress" ? "working" : "reminder");
+        const label = updated ? "已更新" : n.stage?.trim() || (!n.verdict && n.kind === "done" ? "本轮结束" : VERDICT_LABELS[key]);
         return (
           <React.Fragment key={item.id}>
             {showDivider && <div className="time-divider">{fmtClock(item.ts)}</div>}
             <div className="msg-row notice">
-              <div className={`notice-card verdict-${meta.key}`}>
+              <div className={`notice-card verdict-${key}`} style={{ overflowWrap: "anywhere" }}>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div className="notice-head">
-                    <span className={`notice-badge verdict-${meta.key}`}>{updatedDecision(item, watch) ? "已更新" : meta.label}</span>
-                    <span className="notice-subject">{meta.subject}</span>
+                    <span className={`notice-badge verdict-${key}`}>{label}</span>
+                    {subject !== label && <span className="notice-subject">{subject}</span>}
                     <span className="notice-time">{fmtClock(item.ts)}</span>
                   </div>
-                  <div className="notice-body">{n?.body || item.text}</div>
-                  {n?.highlights && n.highlights.length > 0 && (
+                  <div className="notice-body">{n.body || item.text}</div>
+                  {n.highlights && n.highlights.length > 0 && (
                     <div className="notice-highlights">
                       {n.highlights.map((h, hIdx) => (
                         <span key={`${h.label}-${hIdx}`} className={`highlight-pill tone-${h.tone ?? "info"}`}>
@@ -90,18 +89,23 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
                       ))}
                     </div>
                   )}
-                  {n?.details && (
+                  {n.details && (important ? (
                     <div className="notice-details">
                       <Markdown text={n.details} />
                     </div>
-                  )}
-                  {n?.images && n.images.length > 0 && (
+                  ) : (
+                    <details className="notice-details">
+                      <summary>详情</summary>
+                      <Markdown text={n.details} />
+                    </details>
+                  ))}
+                  {n.images && n.images.length > 0 && (
                     <ArtworkGallery images={n.images} server={auth.server} token={auth.token} />
                   )}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
                   {watch && <button className="mini-btn" onClick={() => { showWatch(watch.id); }}>查看交班</button>}
-                  {!workbench && !watch && n?.agent && (
+                  {!workbench && !watch && n.agent && item.agentSessionKey && (
                     <button
                       type="button"
                       className="icon-btn primary"
@@ -117,7 +121,7 @@ export function ChatHistory({ auth, api, view, workbench, assistantName, speakin
                   <button
                     type="button"
                     className="mini-btn"
-                    onClick={() => setQuote(item)}
+                    onClick={() => setQuote(item, quote)}
                   >
                     <CornerUpLeft size={11} /> 引用
                   </button>

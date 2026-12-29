@@ -4,9 +4,10 @@ import { activityTime, checkLabel, visibleActivity, watchSummary } from "../../.
 import { actionDelivery, deliveryEvidence } from "../../../../packages/protocol/src/delivery-evidence.ts";
 import { operationLabels, workOperations } from "../../../../packages/protocol/src/assistant-work.ts";
 import type { DeskApi, Workspace } from "../lib/workspace";
+import { ProjectDirectory } from "./ProjectDirectory";
 import { PageIntro } from "./Companion";
 
-const filters = [["all", "全部"], ["pending", "等你决定"], ["watch", "托管交班"], ["work", "委托与代发"], ["notice", "通知"], ["agenda", "事务"]] as const;
+const filters = [["all", "全部"], ["pending", "等你决定"], ["projects", "项目"], ["watch", "托管交班"], ["work", "委托与代发"], ["notice", "通知"], ["agenda", "事务"]] as const;
 
 function Handover({ watch: s, stop, original }: {
   watch: Supervision; stop: () => void; original?: () => void;
@@ -46,19 +47,21 @@ function Handover({ watch: s, stop, original }: {
 
 export function ActivityCenter({ view, api, talk, session, agenda, execute, focus }: {
   view: Workspace; api: DeskApi; talk: (item?: AssistantItem) => void;
-  session: (s: Supervision) => (() => void) | undefined; agenda: (id: string) => void;
+  session: (s: Pick<Supervision, "agent" | "session">) => (() => void) | undefined; agenda: (id: string) => void;
   execute: (fn: () => Promise<unknown>) => void; focus?: string;
 }) {
   const [filter, select] = useState<string>("all");
   const { watches, assistant: a, rows, count } = view;
-  const list = filter === "pending" ? visibleActivity(rows, "all").filter(r => r.waiting) : visibleActivity(rows, filter);
+  const list = filter === "projects" ? [] : filter === "pending" ? visibleActivity(rows, "all").filter(r => r.waiting) : visibleActivity(rows, filter);
   const prioritized = focus && filter === "all" ? list.slice().sort((a,b) =>
     Number(b.kind === "watch" && b.id === focus) - Number(a.kind === "watch" && a.id === focus)) : list;
   return <main className="desk"><div className="paper">
     <PageIntro title="工作动态" hint={count ? "有 " + count + " 件事，等你拿主意。" : "巡查、交班和回信，我都放在这里。"} />
     <div className="desk-actions filters">{filters.map(([key, label]) =>
       <button key={key} aria-pressed={key === filter} onClick={() => select(key)}>{label}</button>)}</div>
-    {!a ? <p>正在核对记录…</p> : !list.length && <p className="empty">这页暂时没有新动静。</p>}
+    {!a ? <p>正在核对记录…</p> : filter === "projects"
+      ? <ProjectDirectory directory={a.projectDirectory} session={session} />
+      : !list.length && <p className="empty">这页暂时没有新动静。</p>}
     {prioritized.map(r => {
       const s = r.kind === "watch" ? watches.find(w => w.id === r.id) : undefined;
       const work = r.kind === "work" && a?.works?.find(w => w.id === r.id);

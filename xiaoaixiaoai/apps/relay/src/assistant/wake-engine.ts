@@ -4,15 +4,18 @@ import {
 } from "@xiaoaixiaoai/protocol";
 import type { EventInput } from "../eventlog.ts";
 import type { AssistantHost, AssistantOptions, RunModel } from "./assistant-ports.ts";
+import { fmtClock } from "./assistant-format.ts";
 import type { Llm } from "./llm.ts";
 import { VERDICT_META } from "./notice-highlights.ts";
 import { headingFor, type NoticeHeading, type NoticeReply } from "./notice-evidence.ts";
 import type { Permissions } from "./permissions.ts";
-import { currentReply, runningWindow, sameConversation, validPage } from "./project-bindings.ts";
+import { currentReply, runningWindow, sameConversation, sourceFor, validPage } from "./project-bindings.ts";
+import { maxRevisitMinutes, projectReportTask, reportEvents } from "./project-report.ts";
 import { clip, noEmoji } from "./speech.ts";
 import type { WakeBudget } from "./wake-budget.ts";
 import type { SupervisionReview } from "./supervision-review.ts";
 import { currentProgress } from "./public-progress.ts";
+import { timeZone } from "./timezone.ts";
 
 type Ports = {
   permissions: Pick<Permissions, "check" | "offlineDeadline">;
@@ -30,7 +33,7 @@ type Ports = {
 
 type Target = { agent: Agent; version: number; follow?: boolean };
 type Wake = {
-  kind: "blocked" | "turn_ended" | "status_change" | "reply" | "daily" | "supervision" | "quiet";
+  kind: "progress" | "blocked" | "turn_ended" | "status_change" | "reply" | "daily" | "supervision" | "quiet";
   targets: Target[];
   facts?: unknown;
   /** On a completion watch the model decides relevance. Only the event
@@ -40,6 +43,8 @@ type Wake = {
   heading?: NoticeHeading;
   current: () => boolean;
   onGap?: () => void;
+  onRevisit?: (minutes: number) => void;
+  onProgressRead?: (at: number) => void;
   supervision?: Supervision;
   supervisionReview?: SupervisionReview;
   signal?: AbortSignal;
@@ -138,13 +143,13 @@ export class WakeEngine {
     const p = this.ports;
     const through = expected?.progress ? expected.source.at : undefined;
     if (p.closed() || !this.valid(target, through)) return false;
-    if (!agent.observation) return !expected?.progress;
+    if (!agent.observation && !expected) return true;
     const page = await p.ask(agent.deviceId, "session.events", { agent: agent.key, limit: 1 }, 5000)
       .catch(() => undefined);
     if (p.closed() || !this.valid(target, through)) return false;
     if (page?.sessionKey && (!Array.isArray(page.events) || !validPage(agent, p.agentByKey(agent.key), page))) return false;
     const observed = sanitizeRuntimeObservation(page?.observation);
-    if (!page?.sessionKey || !observed || observed.phase === "unknown") {
+    if (!page?.sessionKey || (agent.observation && (!observed || observed.phase === "unknown"))) {
       onGap?.();
       return false;
     }
@@ -158,7 +163,8 @@ export class WakeEngine {
     const reply = page.events.at(-1);
     return reply?.kind === "assistant_message" && reply.phase !== "commentary" && !reply.partial && !reply.truncated &&
       expected.source.agent === agent.key && expected.source.session === agent.sessionKey &&
-      reply.ts >= observed.startedAt! && (!["completed", "interrupted"].includes(observed.phase) || reply.ts <= observed.at!) &&
+      (!observed || (reply.ts >= observed.startedAt! &&
+        (!["completed", "interrupted"].includes(observed.phase) || reply.ts <= observed.at!))) &&
       reply.id === expected.source.event && reply.ts === expected.source.at && reply.text === expected.text &&
       page.events.filter(e => e.id === reply.id).length === 1 && currentReply(agent, page, reply.turnId);
   }
@@ -168,12 +174,12 @@ export class WakeEngine {
     const { supervision, targets, signal } = event;
     const model = p.llm();
     const controller = new AbortController();
-    // A running supervision can read a newer update while the host catches
+    // A running watch can read a newer update while the host catches
     // up. Publication pins that exception to the exact citation just read.
     // Other wakes, replies and draft preflights retain strict equality.
     let citations: NoticeReply[] | undefined;
     const through = (target: Target) => {
-      if (!supervision || target.agent.observation?.phase !== "running") return;
+      if ((!supervision && event.kind !== "progress") || target.agent.observation?.phase !== "running") return;
       if (!citations) return p.now();
       return citations.find(r => r.progress && r.source.agent === target.agent.key)?.source.at;
     };
@@ -190,6 +196,19 @@ export class WakeEngine {
     const cancel = () => controller.abort();
     try {
       if (!current()) return;
+      let reply = event.reply;
+      if (event.kind === "progress") {
+        // A running timestamp alone cannot authorize a status announcement.
+        // Keep only the exact visible commentary, never the surrounding log.
+        if (targets.length !== 1) return;
+        const { agent } = targets[0]!;
+        const page = await p.ask(agent.deviceId, "session.events", { agent: agent.key, limit: 1 }, 5000);
+        if (!current() || !Array.isArray(page.events)) return;
+        const step = currentProgress(agent, page, p.now());
+        if (!step || step.text.length > 32_000) return;
+        event.onProgressRead?.(step.ts);
+        reply = { source: sourceFor(agent, "公开进度", step.id, step.ts), text: step.text, progress: true };
+      }
       const timeout = supervision ? (p.opts.supervisionTimeoutMs ?? 60_000)
         : event.kind === "blocked" ? (p.opts.blockedWakeTimeoutMs ?? 15_000)
         : (p.opts.wakeTimeoutMs ?? 45_000);
@@ -201,10 +220,12 @@ export class WakeEngine {
       const data = {
         event: event.kind,
         at: p.now(),
+        ...(reportEvents.has(event.kind) && { timeZone: timeZone(), localTime: fmtClock(p.now()) }),
         agents: targets.map(({ agent: a }) => ({
           key: a.key, status: a.status, turn: a.turn, errored: a.errored, observation: a.observation,
         })),
         facts: event.facts,
+        progress: reply?.progress ? { at: reply.source.at, text: reply.text } : undefined,
       };
       const allow = new Set(["list_agents", "read_agent"]);
       if (supervision) {
@@ -213,12 +234,12 @@ export class WakeEngine {
       }
       const task = supervision
         ? format + "\n先用 read_agent 读受托会话，对照交接目标、验收条件和上次所见判断方向。把简短、可给本人看的结论和下一步放进同一 JSON 的 review: {assessment, next}，即使 verdict 为 skip 也保留判断。没有可核对的原话就省略 review。阶段进展、对方自报完成都不能代替验收。"
-        : format;
+        : reportEvents.has(event.kind) ? projectReportTask(!!event.onRevisit) : format;
       const run = await Promise.race([
         p.run([{ role: "user", content: task + "\n" + JSON.stringify(data) }], {
           occasion: supervision ? "supervise" : "woken",
           proactive: {
-            targets, current, evidenceOnly: !!event.evidence, reply: event.reply,
+            targets, current, evidenceOnly: !!event.evidence, reply,
             event: event.kind, heading: event.heading,
           },
           supervision,
@@ -234,12 +255,21 @@ export class WakeEngine {
         return;
       }
       if (run.actions.length) return;
+      const minutes = run.revisitMinutes;
+      if (minutes !== undefined) {
+        if (Number.isInteger(minutes) && minutes >= 1 && minutes <= maxRevisitMinutes)
+          event.onRevisit?.(minutes);
+        return;
+      }
+      if (event.kind === "progress" && !run.notice?.replies[0]?.progress) return;
       if (targets.some(t => t.agent.observation) && !event.evidence && !run.notice) return;
       const notice = run.notice ?? (run.text ? decode(run.text, event) : undefined);
       if (!notice) return;
       const sources = event.evidence?.sources ?? run.notice?.replies.map(r => r.source) ?? run.sources ?? [];
       if (sources.some(s => !targets.some(({ agent: a }) => s.agent === a.key && s.session === a.sessionKey))) return;
-      const originals = run.notice?.replies ?? (event.reply ? [event.reply] : []);
+      // Completion watchers already own the exact reply on legacy hosts.
+      // Model-selected citations must always be checked at publication.
+      const originals = run.notice?.replies ?? (event.reply && targets.some(t => t.agent.observation) ? [event.reply] : []);
       citations = originals;
       const verified = await Promise.all(targets.map(t =>
         this.recheck(t, event.onGap, originals.find(r => r.source.agent === t.agent.key))));

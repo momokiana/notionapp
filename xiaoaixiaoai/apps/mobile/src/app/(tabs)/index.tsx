@@ -16,9 +16,9 @@ import { TimeDividerChip } from "../../components/chat-ui";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentReplyDialog } from "../../components/AgentReplyDialog";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { activityLink, handoffFor } from "../../lib/activity";
+import { activityLink } from "../../lib/activity";
 import { useWatches } from "../../lib/useActivity";
-import { chatPresentation, clarificationLabel, currentReplyQuote, replyOwnsLinks } from "../../lib/chat-presentation";
+import { chatFeed, clarificationLabel, currentReplyQuote, toggleHistory, type ChatRow } from "../../lib/chat-presentation";
 import { acknowledgeChat, chatSubmission, editChatQuote, editChatText, emptyChatDraft } from "../../lib/chat-draft";
 import { formatChatGapLabel, shouldShowTimeDivider } from "../../lib/chat-time";
 import { loadAssistant, sendToAssistant, useAssistant } from "../../lib/assistant";
@@ -30,9 +30,7 @@ import { isMockServer } from "../../lib/mock";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
-type AssistantRow =
-  | { kind: "item"; id: string; item: AssistantItem; sharedLinks: boolean }
-  | { kind: "time"; id: string; ts: number };
+type AssistantRow = ChatRow | { kind: "time"; id: string; ts: number };
 
 export default function AssistantScreen() {
   const account = useSettings((s) => JSON.stringify([s.server, s.deviceId]));
@@ -69,6 +67,9 @@ function AssistantThread() {
   const callMessage = useVoice((s) => s.message);
   const [draft, setDraft] = useState(emptyChatDraft);
   const [exchange, setExchange] = useState<AssistantItem | null>(null);
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  const currentExchange = exchange && items.find(i => i.id === exchange.id && i.agentSessionKey === exchange.agentSessionKey &&
+    i.notice?.id === exchange.notice?.id && i.action?.id === exchange.action?.id);
   const [sending, setSending] = useState(false);
   const [pttMode, setPttMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -98,16 +99,17 @@ function AssistantThread() {
   const data = useMemo<AssistantRow[]>(() => {
     const out: AssistantRow[] = [];
     let prevTs: number | undefined;
-    const ordered = chatPresentation(items).filter(i => i.role !== "notice" || (i.notice?.service === "reply" && !i.supervisionId));
-    for (const [i, item] of ordered.entries()) {
+    for (const row of chatFeed(items, watches, expanded)) {
+      if (row.kind === "history") { out.push(row); continue; }
+      const { item } = row;
       if (shouldShowTimeDivider(prevTs, item.ts)) {
         out.push({ kind: "time", id: `td-${item.id}`, ts: item.ts });
       }
       prevTs = item.ts;
-      out.push({ kind: "item", id: item.id, item, sharedLinks: replyOwnsLinks(item, ordered[i + 1]) });
+      out.push(row);
     }
     return out.reverse();
-  }, [items]);
+  }, [items, watches, expanded]);
 
   const atBottom = scrollY < 56;
   const expiresAt = welcome?.expiresAt;
@@ -203,16 +205,21 @@ function AssistantThread() {
               renderItem={({ item }) =>
                 item.kind === "time" ? (
                   <TimeDividerChip label={formatChatGapLabel(item.ts)} />
+                ) : item.kind === "history" ? (
+                  <Pressable accessibilityRole="button" accessibilityState={{ expanded: item.expanded }}
+                    onPress={() => setExpanded(current => toggleHistory(current, item.id))}
+                    style={{ alignSelf: "center", minHeight: 44, alignItems: "center", flexDirection: "row", gap: 5 }}>
+                    <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 13 }}>{item.label}</Text>
+                    <MaterialCommunityIcons name={item.expanded ? "chevron-up" : "chevron-down"} color={p.accentText} size={16} />
+                  </Pressable>
                 ) : (
                   <Bubble
                     item={item.item}
                     clarification={item.item.clarification && clarificationLabel(item.item.clarification, clockNow)}
                     sharedLinks={item.sharedLinks}
                     onView={setExchange}
-                    onDetail={handoffFor(item.item, watches) ? target => {
-                      const watch = handoffFor(target, watches);
-                      if (watch) router.push(activityLink({ kind: "watch", id: watch.id }));
-                    } : undefined}
+                    watch={item.watch}
+                    onDetail={item.watch ? () => router.push(activityLink({ kind: "watch", id: item.watch!.id })) : undefined}
                     assistantName={NAME}
                     voice={chatVoiceCapable}
                     speakingId={speakingItemId}
@@ -268,7 +275,8 @@ function AssistantThread() {
         <Composer
           text={draft.text}
           onText={(text) => setDraft((current) => editChatText(current, text))}
-          quote={draft.quote}
+          quote={draft.quote && !currentReplyQuote(draft.quote, items)
+            ? { author: "引用已失效", text: "请重新选择或取消引用" } : draft.quote}
           onClearQuote={() => setDraft((current) => editChatQuote(current, null))}
           onSend={() => void send()}
           sending={sending}
@@ -282,9 +290,9 @@ function AssistantThread() {
       </KeyboardAvoidingView>
 
       {inCall && callOpen ? <CallScreen name={NAME} onMinimize={foldCall} /> : null}
-      {exchange && items.some((i) => i.id === exchange.id) ? (
+      {currentExchange ? (
         <AgentReplyDialog
-          item={exchange}
+          item={currentExchange}
           onDismiss={() => setExchange(null)}
           onPrepared={() => {
             setExchange(null);

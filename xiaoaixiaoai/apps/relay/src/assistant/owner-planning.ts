@@ -4,6 +4,7 @@ import type { DraftReceipt, PersonalRequests } from "./personal-requests.ts";
 import type { DraftTargets } from "./draft-targets.ts";
 import type { ProjectView } from "./project-bindings.ts";
 import { ProjectConsultation, type ProjectSuggestion } from "./project-consultation.ts";
+import type { ProjectCatalog } from "./project-catalog.ts";
 import { proposal } from "./owner-tools.ts";
 import { amendmentHint } from "./work-schedule.ts";
 import { ownerQuestion } from "./work-question.ts";
@@ -30,6 +31,7 @@ type Input = {
   now: () => number;
   context: string;
   view: ProjectView;
+  projects: ProjectCatalog;
   check: () => void;
   versions: ReadonlyMap<string,number>;
   facts: ReturnType<ExecutionFacts["open"]>;

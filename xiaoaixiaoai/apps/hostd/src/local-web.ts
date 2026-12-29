@@ -2,8 +2,8 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { request as httpsRequest, type Agent as HttpsAgent } from "node:https";
 import type { Duplex } from "node:stream";
-import { dirname, extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { extname, join, resolve } from "node:path";
+import { installedAppDir } from "./platform.ts";
 import { WebSocket, WebSocketServer } from "ws";
 
 export const DEFAULT_LOCAL_WEB_PORT = 18546;
@@ -62,7 +62,8 @@ function sendJsonError(res: ServerResponse, status: number, code: string, messag
 }
 
 function defaultWebDir(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "../../web/dist");
+  // Keep the junction in the path so a running console follows a CLI upgrade.
+  return resolve(installedAppDir(), "apps/web/dist");
 }
 
 function statRegularFile(path: string) {

@@ -2,6 +2,8 @@ export interface ReplyQuote {
   id?: string;
   /** Local only. Never written into the quoted message. */
   dialogueVersion?: string;
+  /** A quoted report is usable only while it is in the authenticated view. */
+  noticeId?: string;
   author: string;
   text: string;
 }

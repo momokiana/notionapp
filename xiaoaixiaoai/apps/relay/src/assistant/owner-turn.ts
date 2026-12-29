@@ -1,6 +1,7 @@
 import type { AssistantItem } from "@xiaoaixiaoai/protocol";
 import type { PersonalRequests } from "./personal-requests.ts";
 import type { ProjectView } from "./project-bindings.ts";
+import type { ProjectCatalog } from "./project-catalog.ts";
 import { OwnerPlanning } from "./owner-planning.ts";
 import { DraftTargets } from "./draft-targets.ts";
 import { fmtTime } from "./assistant-format.ts";
@@ -36,7 +37,7 @@ export class OwnerTurn {
   open(
     raw: string, current: AssistantItem, owner: string,
     presentation: Pick<AssistantItem, "draftNote"> | undefined, signal: AbortSignal,
-    versions: ReadonlyMap<string,number>, check: () => void, history?: SupervisionHistoryScope,
+    versions: ReadonlyMap<string,number>, check: () => void, projects: ProjectCatalog, history?: SupervisionHistoryScope,
   ) {
     const { requests, view } = this.ports;
     const now = this.ports.now();
@@ -60,7 +61,7 @@ export class OwnerTurn {
         throw new Error("分工或约定已经变化，请重新核对。");
     };
     return new OwnerPlanning({
-      view, now: this.ports.now, check, versions, session, facts, raw, appointments, constraints, draftTargets,
+      view, now: this.ports.now, check, versions, projects, session, facts, raw, appointments, constraints, draftTargets,
       recall: input => this.ports.context.recall(owner, current, input),
       describe: ids => this.ports.context.describe(owner, current, ids),
       search: input => this.ports.context.search(owner, current, input),

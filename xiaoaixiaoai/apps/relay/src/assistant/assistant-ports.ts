@@ -17,6 +17,7 @@ import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
 import type { LedgerService } from "../ledger/service.ts";
 import type { ProjectScope } from "./project-scope.ts";
+import type { ProjectCatalog } from "./project-catalog.ts";
 import type { Llm, Msg } from "./llm.ts";
 import type { Occasion } from "./prompts.ts";
 import type { AppointmentScope } from "./appointment-scope.ts";
@@ -130,7 +131,7 @@ export interface Turn {
   signal?: AbortSignal;
   /** Valid only for the recipients present when the model saw its board. */
   recipients?: Map<string, () => void>;
-  projectScope?: ProjectScope;
+  projectScope?: ProjectScope & { projects: ProjectCatalog };
   /** Clickable references seen in this foreground read. Not send receipts. */
   sources?: BriefSource[];
   consulted?: Map<string, Consultation>;
@@ -179,6 +180,7 @@ export type RunModel = (
   tools: string[];
   sources?: BriefSource[];
   notice?: ReviewedNotice;
+  revisitMinutes?: number;
   replyOrigin?: AssistantItem["replyOrigin"];
   publication?: PublicationLinks;
   consulted?: Consultation[];

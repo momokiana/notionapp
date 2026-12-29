@@ -3,7 +3,7 @@ import { Alert, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import Markdown, { type RenderRules } from "react-native-markdown-display";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { assistantPassageName, assistantPlaybackText, type AssistantItem } from "@xiaoaixiaoai/protocol";
+import { assistantPassageName, assistantPlaybackText, type AssistantItem, type Supervision } from "@xiaoaixiaoai/protocol";
 import { BriefBody } from "../Secretary";
 import { CuteIcon } from "../icons";
 import { mdStyles, useChatMarkdownRules } from "../chat-ui";
@@ -26,6 +26,7 @@ export const Bubble = memo(function Bubble({
   item,
   clarification,
   sharedLinks,
+  watch,
   onView,
   onDetail,
   assistantName,
@@ -39,6 +40,7 @@ export const Bubble = memo(function Bubble({
   item: AssistantItem;
   clarification?: string;
   sharedLinks: boolean;
+  watch?: Supervision;
   onView: (item: AssistantItem) => void;
   onDetail?: (item: AssistantItem) => void;
   assistantName: string;
@@ -91,6 +93,9 @@ export const Bubble = memo(function Bubble({
     return (
       <NoticeBubble
         item={item}
+        watch={watch}
+        onDetail={onDetail}
+        rules={rules}
         onView={onView}
         speaking={speaking}
         onToggleSpeak={voice && (item.notice.body || item.text) ? () => void toggleSpeak() : undefined}

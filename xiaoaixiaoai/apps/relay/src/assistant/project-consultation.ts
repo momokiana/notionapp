@@ -1,7 +1,8 @@
 import { latestAgentTurn, sameRuntimeObservation, type Agent, type AssistantItem, type BriefSource } from "@xiaoaixiaoai/protocol";
 import { fmtClock } from "./assistant-format.ts";
 import { draftAnchor } from "./draft-controls.ts";
-import { currentReply, namedProject, projectFor, projectName, runningWindow, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
+import { currentReply, runningWindow, sameConversation, sourceFor, validPage, type ProjectView } from "./project-bindings.ts";
+import { ProjectCatalog } from "./project-catalog.ts";
 import { clip } from "./speech.ts";
 import { isCredential } from "./memory.ts";
 import { materialQuote, type ToolMaterials } from "./tool-material.ts";
@@ -12,7 +13,7 @@ import type { ToolDef } from "./llm.ts";
 export const reviewTools: ToolDef[] = [
   {
     name: "review_projects",
-    description: "查看获准范围内的最新公开进度或回信。progress 只说明当时进度。ref 为目录中的项目、项目/分工或完整 key，省略查所有获准会话。要查原会话里给对方说过什么，按来源编号用 read_project_reply 追读。查我代发的情况另用 read_execution。读取失败时可用 retry 中的 key 再查一次。",
+    description: "查看获准范围内的最新公开进度或回信。progress 只说明当时进度。ref 用目录的 projectRef 查同一项目，或传项目、项目/分工、完整会话 key；省略查所有获准会话。runtime 和 cwd 表示自动归属，只用于查阅，不代表已委托。要查原会话里给对方说过什么，按来源编号用 read_project_reply 追读。查我代发的情况另用 read_execution。读取失败时可用 retry 中的 key 再查一次。",
     input_schema: { type: "object", properties: { ref: { type: "string" } }, additionalProperties: false },
   },
   {
@@ -90,6 +91,7 @@ function failure(summary: ReturnType<typeof status>) {
  * never an agent id, a grant, or a substitute for version checks. */
 export class ProjectConsultation {
   private readonly view: ProjectView;
+  private readonly projects: ProjectCatalog;
   private readonly check: () => void;
   private readonly now: () => number;
   private readonly versions: ReadonlyMap<string,number>;
@@ -97,9 +99,10 @@ export class ProjectConsultation {
   private readonly targets = new Map<string, Target>();
   private readonly numbered: Target[] = [];
   private readonly expanded = new Set<Evidence>();
-  constructor(input: { view: ProjectView; check: () => void; now: () => number; versions: ReadonlyMap<string,number>;
+  constructor(input: { view: ProjectView; projects?: ProjectCatalog; check: () => void; now: () => number; versions: ReadonlyMap<string,number>;
     facts: { precedesDraft: (source: BriefSource) => boolean } }) {
     this.view = input.view;
+    this.projects = input.projects ?? new ProjectCatalog(input.view.agents().filter(a => input.versions.has(a.key)), input.view.links());
     this.check = () => {
       input.check();
       const now = input.now();
@@ -123,11 +126,7 @@ export class ProjectConsultation {
   }
 
   private label(a: Agent) {
-    const links = this.view.links();
-    const display = (agent: Agent) => {
-      const link = projectFor(links, agent);
-      return materialQuote(link ? projectName(link) : agent.title || "未命名会话", 120);
-    };
+    const display = (agent: Agent) => materialQuote(this.projects.label(agent), 120);
     const label = display(a);
     // Never disambiguate by publishing private keys or ungranted titles.
     const namesakes = this.view.agents().filter(agent => this.versions.has(agent.key) && display(agent) === label);
@@ -189,9 +188,7 @@ export class ProjectConsultation {
     this.check();
     if (ref !== undefined && (typeof ref !== "string" || !ref.trim())) throw new Error("请选择具体范围。");
     const agents = this.view.agents().filter(a => this.versions.has(a.key));
-    const links = typeof ref === "string" ? namedProject(this.view.links(), ref) : [];
-    const targets = ref === undefined ? agents : agents.some(a => a.key === ref)
-      ? agents.filter(a => a.key === ref) : agents.filter(a => projectFor(links, a));
+    const targets = this.projects.select(agents, ref);
     if (!targets.length) throw new Error("没有匹配的在线会话，请核对电脑连接、会话名称或项目分工。");
     const scope = targets.map(a => {
       let target = this.targets.get(a.key);

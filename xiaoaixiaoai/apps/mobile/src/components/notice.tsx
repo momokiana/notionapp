@@ -8,8 +8,9 @@ import { memo, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
-import Markdown from "react-native-markdown-display";
-import { parseAgentKey, type AssistantItem, type Notice, type NoticeHighlight } from "@xiaoaixiaoai/protocol";
+import Markdown, { type RenderRules } from "react-native-markdown-display";
+import { parseAgentKey, type AssistantItem, type Notice, type NoticeHighlight, type Supervision } from "@xiaoaixiaoai/protocol";
+import { chatNotice } from "../lib/chat-presentation";
 import { useLive, useSettings } from "../lib/store";
 import { useAssistant } from "../lib/assistant";
 import { agentCardLink, currentAgentCardLink } from "../lib/inbox";
@@ -186,6 +187,9 @@ export function AgentLink({ item, onView, sharedLinks }: {
 
 export const NoticeBubble = memo(function NoticeBubble({
   item,
+  watch,
+  onDetail,
+  rules,
   onView,
   speaking,
   onToggleSpeak,
@@ -195,6 +199,9 @@ export const NoticeBubble = memo(function NoticeBubble({
   onError,
 }: {
   item: AssistantItem;
+  watch?: Supervision;
+  onDetail?: (item: AssistantItem) => void;
+  rules?: RenderRules;
   onView: (item: AssistantItem) => void;
   speaking?: boolean;
   onToggleSpeak?: () => void;
@@ -206,7 +213,8 @@ export const NoticeBubble = memo(function NoticeBubble({
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const n = item.notice!;
-  const look = noticeLook(n, p);
+  const { subject, updated, important, quote } = chatNotice(item, watch);
+  const look = noticeLook(updated ? { kind: "reminder", stage: "已更新" } : n, p);
   const styles = useMemo(() => {
     const md = mdStyles(p, scale * 0.92);
     return {
@@ -219,16 +227,10 @@ export const NoticeBubble = memo(function NoticeBubble({
   }, [p, scale, look.fg]);
   const details = n.details?.trim();
   const [expanded,setExpanded]=useState(false);
-  const important=n.kind==="blocked" || n.verdict==="decide" || n.verdict==="failed" || !!item.sources?.length;
   const extra=!!(details || n.highlights?.length);
   const show=important || expanded;
-  const titleParts = n.title.split(" · ");
-  const subject = n.affairId && n.agent
-    ? n.title.replace(/ · (?:请查看|遇到问题|有回信)$/, "")
-    : titleParts.length > 1 ? titleParts[0]! : n.title;
   const copyText = [n.title, n.body, details].filter(Boolean).join("\n") || item.text;
-  const quoteText = [n.body || n.title, details].filter(Boolean).join("\n") || item.text;
-  const quoteAuthor = subject || "通知";
+  const link = !watch && n.agent && item.agentSessionKey;
 
   return (
     // A set width, not maxWidth: sized to its content, the card measured wrapped list
@@ -264,7 +266,7 @@ export const NoticeBubble = memo(function NoticeBubble({
                 {look.label}
               </Text>
             </View>
-            {subject && subject !== look.label ? <Text numberOfLines={2} style={{ flex: 1, minWidth: 80, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 14.5 }}>
+            {subject && subject !== look.label ? <Text style={{ flex: 1, minWidth: 80, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 14.5 }}>
               {subject}
             </Text> : null}
           </View>
@@ -314,15 +316,19 @@ export const NoticeBubble = memo(function NoticeBubble({
               }}
             >
               {item.sources?.length ? <BriefBody text={details} sources={item.sources} scale={scale}/> :
-                <Markdown style={styles}>{fixCjkEmphasis(details)}</Markdown>}
+                <Markdown rules={rules} style={styles}>{fixCjkEmphasis(details)}</Markdown>}
             </View>
           ) : null}
 
           {n.images?.length ? <ArtworkGallery images={n.images} onSaved={onSaved} onError={onError} /> : null}
 
           {!details ? <OriginalLinks sources={item.sources}/> : null}
-          {n.agent || (extra && !important) ? <View style={{flexDirection:"row",alignItems:"center",gap:10,flexWrap:"wrap"}}>
-            {n.agent?<AgentLink item={item} onView={onView}/>:null}
+          {onDetail || link || (extra && !important) ? <View style={{flexDirection:"row",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+            {onDetail ? <Pressable accessibilityRole="button" style={{ minHeight: 44, justifyContent: "center" }}
+              onPress={() => onDetail(item)}>
+              <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13 }}>查看交班</Text>
+            </Pressable> : null}
+            {link ? <AgentLink item={item} onView={onView}/> : null}
             {extra && !important ? <Pressable accessibilityRole="button" accessibilityState={{expanded}}
               onPress={()=>setExpanded(v=>!v)} style={{minHeight:44,flexDirection:"row",gap:4,alignItems:"center"}}>
               <Text style={{color:p.skyText,fontSize:13}}>{expanded?"收起":"详情"}</Text>
@@ -343,7 +349,7 @@ export const NoticeBubble = memo(function NoticeBubble({
         speaking={speaking}
         onToggleSpeak={onToggleSpeak}
         onCopy={onCopy && copyText ? () => onCopy(copyText) : undefined}
-        onQuote={onQuote && quoteText ? () => onQuote({ author: quoteAuthor, text: quoteText }) : undefined}
+        onQuote={onQuote && quote.text ? () => onQuote(quote) : undefined}
       />
     </View>
   );

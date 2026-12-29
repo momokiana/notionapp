@@ -6,6 +6,18 @@ import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** The install this code runs from (scripts/install-host.ps1 layout), if any. */
+export function installRoot(appRoot = fileURLToPath(new URL("../../..", import.meta.url))): string | undefined {
+  return /^(.+?)[\\/]+releases[\\/]+[^\\/]+[\\/]*$/.exec(appRoot)?.[1];
+}
+
+export function installedAppDir(appRoot = fileURLToPath(new URL("../../..", import.meta.url))) {
+  const root = installRoot(appRoot);
+  const current = root && join(root, "current");
+  return current && existsSync(join(current, "apps/web/dist/index.html")) ? current : appRoot;
+}
 
 export const IS_WINDOWS = process.platform === "win32";
 

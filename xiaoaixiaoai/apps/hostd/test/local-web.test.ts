@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
+import { installedAppDir } from "../src/platform.ts";
 import { resolveLocalWebPort, startLocalWebBridge } from "../src/local-web.ts";
 
 test("LocalWebBridge serves /app/ statically and proxies subpath HTTP + WebSocket requests directly to relay", async (t) => {
@@ -128,4 +129,16 @@ test("resolveLocalWebPort supports default, custom ports, and disabling", () => 
   assert.equal(resolveLocalWebPort("off"), null);
   assert.equal(resolveLocalWebPort("0"), null);
   assert.equal(resolveLocalWebPort("19000"), 19000);
+});
+
+test("the desktop web root follows current in an installed layout, preserving a source checkout", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ames-console-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const release = join(dir, "releases", "previous");
+  const current = join(dir, "current");
+  assert.equal(installedAppDir(release), release);
+  mkdirSync(join(current, "apps/web/dist"), { recursive: true });
+  writeFileSync(join(current, "apps/web/dist/index.html"), "active");
+  assert.equal(installedAppDir(release), current);
+  assert.equal(installedAppDir(dir), dir);
 });

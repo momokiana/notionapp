@@ -22,7 +22,7 @@ export function Companion({ view, name, recording, speaking, inCall, open }: {
     <div className="signal">
       <strong>{empty ? title : signal.line}</strong>
       {empty && <p>{line}</p>}
-      {lead && <button className="lead" onClick={open}>
+      {lead && (count > 0 || lead.id !== a?.items.at(-1)?.id) && <button className="lead" onClick={open}>
         <b>{count ? count + " 件等你决定" : lead.label}</b>
         <span>{lead.decision || lead.note || lead.title}</span><span>›</span>
       </button>}

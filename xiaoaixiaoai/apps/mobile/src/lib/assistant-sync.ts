@@ -34,6 +34,8 @@ export function reconcileAssistantRead(before: Live, current: Live, state: Assis
   const items = new Map(state.items.map((item) => [item.id, item]));
   for (const item of current.items) {
     const read = items.get(item.id);
+    // The snapshot alone selects notices for this viewer and generation.
+    if (item.role === "notice" || read?.role === "notice") continue;
     if (read?.dialogue?.excluded || (read && finalDraftCancellation(read))) continue;
     if (read?.action?.state === "expired" && state.discardableDrafts?.includes(read.action.id) &&
         read.action.id === item.action?.id && item.action.state === "pending") continue;

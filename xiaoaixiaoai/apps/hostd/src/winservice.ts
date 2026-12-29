@@ -13,9 +13,8 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync, wr
 import { connect, createServer, type Server } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { CONTROL_SOCKET, SERVICE_SOCKET } from "./config.ts";
-import { IS_WINDOWS, stateDir } from "./platform.ts";
+import { IS_WINDOWS, stateDir, installRoot } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
 
 const RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -27,10 +26,7 @@ export const SERVICE_HELP = `  service install [--read-only] [--allow <deviceId,
         Windows: start xiaoaixiaoai hidden at logon and keep it running (no admin needed).
   service start | stop | restart | status | remove`;
 
-/** The install this code runs from (scripts/install-host.ps1 layout), if any. */
-export function installRoot(appRoot = fileURLToPath(new URL("../../..", import.meta.url))): string | undefined {
-  return /^(.+?)[\\/]+releases[\\/]+[^\\/]+[\\/]*$/.exec(appRoot)?.[1];
-}
+export { installRoot };
 
 /** The CLI the service should run: the install's `current` copy, so updates take effect on restart. */
 function currentCli(): string {

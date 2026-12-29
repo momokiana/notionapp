@@ -1,7 +1,7 @@
 import { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import {
-  grantTarget, type Agent, type AgentCapability, type ConvEvent, type Notice,
+  grantTarget, type Device, type Agent, type AgentCapability, type ConvEvent, type Notice,
   type OriginalRequest, type RpcMethod, type RpcParams, type RpcResult,
 } from "@xiaoaixiaoai/protocol";
 import { Assistant } from "../src/assistant/assistant.ts";
@@ -32,6 +32,7 @@ export function workspace(t: TestContext, script?: Llm) {
     id: agent.localId + "-reply", session: agent.localId, kind: "assistant_message",
     ts: start, turnId: "first", text: agent.localId + " 的原话",
   }] as ConvEvent[]]));
+  const devices: Device[] = [];
   const notices: Notice[] = [];
   const history: LlmRequest[] = [];
   const audits: LlmRequest[] = [];
@@ -60,7 +61,7 @@ export function workspace(t: TestContext, script?: Llm) {
         return hooks.script!(request);
       }),
       host: {
-        agents: () => agents, devices: () => [], log() {}, toViewers() {},
+        agents: () => agents, devices: () => devices, log() {}, toViewers() {},
         async call<M extends RpcMethod>(_device: string, method: M, params: RpcParams<M>): Promise<RpcResult<M>> {
           if (method === "session.events") {
             const key = (params as RpcParams<"session.events">).agent;
@@ -88,7 +89,7 @@ export function workspace(t: TestContext, script?: Llm) {
   let assistant = build();
   t.after(() => { assistant.close(); store.close(); });
   return {
-    store, agents, a, b, pages, submissions, receipts, reads, notices, other, history, audits, hooks,
+    store, devices, agents, a, b, pages, submissions, receipts, reads, notices, other, history, audits, hooks,
     get assistant() { return assistant; },
     get now() { return now; },
     restart() { assistant.close(); assistant = build(); },

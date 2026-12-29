@@ -1,12 +1,13 @@
 import { noticeGrant } from "./notice-publisher.ts";
 import {
   effectiveAgentStatus, observationLabel, sameRuntimeObservation,
-  type Affair, type Agent, type AgentStatus, type Reminder,
+  type Affair, type Agent, type AgentStatus, type AssistantItem, type Reminder,
 } from "@xiaoaixiaoai/protocol";
 import { active, followsTarget, originOf, sameOrigin } from "./affairs.ts";
 import type { StoredAffair } from "./agenda.ts";
 import type { AssistantOptions, PublishNotice } from "./assistant-ports.ts";
 import { sameConversation } from "./project-bindings.ts";
+import { recentReports } from "./project-report.ts";
 import type { Supervisions } from "./supervisions.ts";
 import type { WakeEngine } from "./wake-engine.ts";
 import { corroborates, observeRuntime, type RuntimeWatch } from "./watch-evidence.ts";
@@ -21,6 +22,7 @@ interface Ports {
   cancelReminder: (id: string) => boolean;
   emit: PublishNotice;
   handleOf: (a: Agent) => string;
+  items: () => readonly AssistantItem[];
   reminders: () => readonly Reminder[];
   runSupervision: Supervisions["runSupervision"];
   supervisionsFor: Supervisions["supervisionsFor"];
@@ -41,6 +43,7 @@ type Transition = {
   runtime?: RuntimeWatch;
   summary?: { reason: string; stage: string };
 };
+type ProgressWindow = { edge: Transition; checkedAt?: number; through?: number; scheduled?: boolean };
 
 /** A status edge can schedule a wake. It carries no permission, prose,
  * recommendation or implied request to inspect a terminal. */
@@ -51,6 +54,7 @@ export class AgentWatches {
   private lastNotice = new Map<string, number>();
   private touched = new Map<string, { at: number; session?: string; origin?: Affair["origin"] }>();
   private settling = new Set<Transition>();
+  private progress = new Map<string, ProgressWindow>();
 
   constructor(ports: Ports) {
     this.ports = ports;
@@ -86,6 +90,7 @@ export class AgentWatches {
     const key = edge.agent.key;
     if (this.seen.get(key) !== edge) return;
     this.seen.delete(key);
+    this.progress.delete(key);
     this.settling.delete(edge);
     if (!edge.runtime) return;
     edge.runtime.verify = edge.runtime.pending;
@@ -128,8 +133,14 @@ export class AgentWatches {
           prev.agent.turn === a.turn && prev.target?.version === target?.version),
       };
       this.seen.set(a.key, edge);
+      if (status !== "working" || !runtime || !prev || prev.target?.version !== target?.version ||
+          prev.agent.observation?.turnId !== a.observation?.turnId) this.progress.delete(a.key);
       if (!target) continue;
       if (runtime) {
+        const observed = runtime.latest;
+        const prior = prev?.runtime?.latest;
+        if (status === "working" && observed?.phase === "running" && prior && prev?.target?.version === target.version &&
+            observed.at! > observed.startedAt! && observed.at! > prior.at!) this.scheduleProgress(edge);
         if (!runtime.pending || status === "unknown" || status === "working") continue;
       } else {
         // Compatibility for hosts without lifecycle events. A lost observation
@@ -170,6 +181,26 @@ export class AgentWatches {
   private tracked(edge: Transition) {
     return edge.completion || this.ports.affairs().some((f) => active(f) && (f.onCompletion || f.state !== "paused") &&
       followsTarget(f, edge.agent) && this.ports.wake.follows(edge.agent, f.grantVersion));
+  }
+
+  /** Coalesce new public timestamps without polling or interpreting text.
+   * A burst keeps the original timer but only the latest edge can be read. */
+  private scheduleProgress(edge: Transition) {
+    const p = this.ports;
+    const key = edge.agent.key;
+    if (!edge.available || this.tracked(edge) || this.watchers(edge).length || p.supervisionsFor(edge.agent).length) return;
+    const window = this.progress.get(key) ?? { edge };
+    window.edge = edge;
+    if (window.scheduled || edge.agent.observation!.at! <= (window.through ?? 0)) return;
+    this.progress.set(key, window);
+    window.scheduled = true;
+    const gap = p.opts.noticeGapMs ?? 180_000;
+    p.later(Math.max(p.opts.doneDelayMs ?? 10_000, (window.checkedAt ?? -Infinity) + gap - p.now()), async () => {
+      if (this.progress.get(key) !== window) return;
+      window.scheduled = false;
+      window.checkedAt = p.now();
+      await this.report([window.edge]);
+    });
   }
 
   private async process(edge: Transition): Promise<void> {
@@ -228,19 +259,47 @@ export class AgentWatches {
         for (const s of related) this.settling.delete(s);
       }
     }
+    await this.report(group, onGap);
+  }
+
+  private async report(group: Transition[], onGap?: () => void, revisit = false): Promise<void> {
+    const p = this.ports;
+    const edge = group[0]!;
+    const blocked = edge.status === "blocked";
+    const working = edge.status === "working";
     const single = group.length === 1;
+    const a = edge.agent;
     const subject = single ? p.handleOf(a) : group.length + " 个会话";
+    const window = working ? this.progress.get(a.key) : undefined;
+    // An RPC can see further than the directory. The same window catching
+    // up to that exact reading is not a second event. Passing it retires us.
+    let through = 0;
+    const observed = (s: Transition) => this.current(s) ||
+      (!!window && window.edge.agent.observation!.at! <= through && this.current(window.edge));
+    const current = () => group.every(s => observed(s) && !this.tracked(s) &&
+      !p.supervisionsFor(s.agent).length && !this.watchers(s).length &&
+      (!revisit || s.runtime || p.agentByKey(s.agent.key)?.updatedAt === s.agent.updatedAt)) &&
+      (!single || p.handleOf(p.agentByKey(a.key)!) === subject);
+    if (!p.wake.available || !current()) return;
+    if (revisit && !working) {
+      const verified = await Promise.all(group.map(s => p.wake.recheck(s.target!)));
+      if (!verified.every(Boolean) || !current()) return;
+    }
+    const items = p.items();
     const result = await p.wake.assess({
-      kind: blocked ? "blocked" : edge.runtime ? "turn_ended" : "status_change",
+      kind: working ? "progress" : blocked ? "blocked" : edge.runtime ? "turn_ended" : "status_change",
       heading: { subject },
       targets: group.map((s) => s.target!),
-      onGap,
-      current: () => group.every((s) => this.current(s) && !this.tracked(s) && !p.supervisionsFor(s.agent).length) &&
-        (!single || p.handleOf(p.agentByKey(a.key)!) === subject),
-      facts: group.map(({ agent, at }) => {
+      onGap, current,
+      onProgressRead: window && (at => { window.through = through = at; }),
+      onRevisit: revisit ? undefined : minutes => p.later(minutes * 60_000, async () => {
+        if (current()) await this.report(window ? [window.edge] : group, undefined, true);
+      }),
+      facts: group.map(({ agent, at, target }) => {
         const touch = this.touched.get(agent.key);
         return {
           agent: agent.key, at,
+          recentReports: recentReports(items, agent.key, agent.sessionKey!, target!.version),
           touchedAt: touch && touch.session === agent.sessionKey && sameOrigin(touch.origin, agent) ? touch.at : undefined,
         };
       }),
@@ -249,10 +308,10 @@ export class AgentWatches {
     for (const s of group) {
       if (s.runtime) s.runtime.pending = false;
       else this.lastNotice.set(JSON.stringify([s.agent.key, s.target!.version, blocked]), p.now());
-      if (single) s.summary = { reason: result.body, stage: result.stage };
+      if (single) (window?.edge ?? s).summary = { reason: result.body, stage: result.stage };
     }
     await p.emit({
-      kind: blocked ? "blocked" : "done", grantVersions: result.grantVersions,
+      projectReport: true, kind: working ? "progress" : blocked ? "blocked" : "done", grantVersions: result.grantVersions,
       title: result.title,
       body: result.body, details: result.details, verdict: result.verdict, stage: result.stage,
       agent: single ? a.key : undefined, eventId: single ? result.sources[0]?.event : undefined,

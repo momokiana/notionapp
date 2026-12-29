@@ -1134,6 +1134,8 @@ export interface NoticeHighlight {
 
 /** Something worth telling the person without being asked. */
 export interface Notice {
+  /** Intentionally published after a project wake. Never a legacy round-end signal. */
+  projectReport?: true;
   /** Only the persisted end-of-watch summary can carry this marker. */
   handover?: true;
   /** A supervised event belongs to one exact handoff, never a title match. */
@@ -1574,6 +1576,8 @@ export interface AssistantDraftSuggestion {
 }
 
 export interface AssistantState {
+  /** Refresh the authenticated projection before its first grant expires (ms). */
+  refreshAfter?: number;
   /** Re-read on assistant_reset. Never broadcast as another client's work. */
   works?: AssistantWork[];
   /** Authenticated snapshot only. An expired approval can be discarded
@@ -1593,6 +1597,8 @@ export interface AssistantState {
     expiresAt: number;
   };
   projects?: ProjectLink[];
+  /** Readable live sessions only. This projection never confers permission. */
+  projectDirectory?: import("./project-directory.ts").ProjectMembership[];
   grants?: AgentGrant[];
   briefing?: BriefSchedule;
   timeZone?: string;

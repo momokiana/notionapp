@@ -17,7 +17,7 @@ export function workspace(state: AssistantState, devices: Device[], agents: Agen
   const sends = viewerSends(state, live, now);
   const ids = new Set(watches.map(w => w.id));
   const history = new Set(state.supervisionHistory?.map(s => s.id));
-  const until = Math.min(deadline, sends.expiresAt ?? Infinity);
+  const until = Math.min(deadline, sends.expiresAt ?? Infinity, now + (state.refreshAfter ?? Infinity));
   return {
     ...state,
     items: state.items.filter(i => {

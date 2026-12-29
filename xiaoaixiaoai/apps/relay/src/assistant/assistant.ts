@@ -63,6 +63,7 @@ import { RecipientRouting } from "./recipient-routing.ts";
 import { PersonalRequests } from "./personal-requests.ts";
 import { OwnerTurn } from "./owner-turn.ts";
 import { AlertLedger } from "./ledger-alerts.ts";
+import { projectDirectory } from "../../../../packages/protocol/src/project-directory.ts";
 import { AgentWatches } from "./agent-watches.ts";
 import { ModelTurn } from "./model-turn.ts";
 import { AgentTools } from "./agent-tools.ts";
@@ -141,7 +142,7 @@ export class Assistant {
     });
     this.memory = new MemoryService(this.store, () => this.now());
     this.notices = new NoticePublisher({
-      allowsHandover: n => this.supervision.allowsHandover(n),
+      allowsHandover: (n, item) => this.supervision.allowsHandover(n, item),
       permissions: this.permissions,
       now: () => this.now(),
       closed: () => this.closed,
@@ -347,6 +348,7 @@ export class Assistant {
       checkSupervisedReply: this.supervision.checkSupervisedReply.bind(this.supervision),
     });
     this.watches = new AgentWatches({
+      items: () => this.recentItems(),
       wake,
       now: () => this.now(),
       closed: () => this.closed,
@@ -550,20 +552,40 @@ export class Assistant {
   // State
   // -------------------------------------------------------------------------
 
+  private readScope() {
+    const grants = this.permissions.list();
+    const versions = this.permissions.snapshot("read");
+    const readable = new Map(grants.filter(g => versions.get(g.target.agent) === g.version)
+      .map(g => [g.target.agent, g]));
+    return { grants, versions, readable };
+  }
+
+  private recentItems(readable = this.readScope().readable) {
+    return this.items.slice(-120).filter(i => this.notices.visible(i, readable));
+  }
+
   state(owner?: string): AssistantState {
     this.pending.expire();
-    const recent = this.items.slice(-120).filter(i => !i.notice?.handover || this.supervision.allowsHandover(i.notice, i));
+    const now = this.now();
+    const { grants, versions, readable } = this.readScope();
+    const until = grants.reduce((at, g) =>
+      g.expiresAt !== null && g.expiresAt > now ? Math.min(at, g.expiresAt) : at, Infinity);
+    const recent = this.recentItems(readable);
     const items = recent.map(item => this.cards.forViewer(item));
     const visibleSends = owner && this.permissions.owner(owner)
-      ? this.facts.visibleSends(owner, items, this.permissions.snapshot("read")) : undefined;
+      ? this.facts.visibleSends(owner, items, versions) : undefined;
+    const online = new Set(this.host.devices().filter(d => d.kind === "host" && d.online).map(d => d.id));
     return {
       ...(owner && visibleSends ? {
+        ...(Number.isFinite(until) && { refreshAfter: until - now }),
+        projectDirectory: projectDirectory(
+          this.host.agents().filter(a => online.has(a.deviceId) && readable.has(a.key)), this.desk.projects),
         works: this.pending.list(owner), activeQuestion: this.thread.active(owner),
         discardableDrafts: recent.flatMap(it => this.cards.discardable(owner, it) ?? []),
         visibleSends,
         draftSuggestions: items.flatMap(it => this.cards.suggestion(owner, it, visibleSends) ?? []),
       } : {}),
-      grants: this.permissions.list(),
+      grants,
       welcome: this.welcome(),
       items,
       affairs: this.agenda.snapshot(),
@@ -892,10 +914,13 @@ export class Assistant {
     this.speech.stopChatSpeech(release);
   }
   speakItem(id: string, text?: string, mood?: VoiceMood, adviceVersion?: string) {
+    const item = this.items.find(i => i.id === id);
+    if (item?.notice && !this.notices.visible(item, this.readScope().readable)) return null;
     return this.speech.speakItem(id, text, mood, adviceVersion);
   }
   playbackText(id: string, requested?: string, adviceVersion?: string) {
     const item = this.items.find(i => i.id === id);
+    if (item?.notice && !this.notices.visible(item, this.readScope().readable)) return;
     const text = item && assistantPlaybackText(item, adviceVersion);
     if (!item || !text) return;
     const lines = [text];

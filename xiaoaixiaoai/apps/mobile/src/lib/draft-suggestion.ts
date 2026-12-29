@@ -1,7 +1,7 @@
 import { assistantDraftPassage, type AssistantDraftSuggestion, type AssistantItem, type AssistantState } from "@xiaoaixiaoai/protocol";
 import { grantPresent } from "../../../../packages/protocol/src/visibility.ts";
-export { grantPresent };
 import { viewerSends } from "./assistant-sync.ts";
+export { grantPresent };
 
 type Snapshot = Pick<AssistantState, "items" | "visibleSends" | "grants" | "draftSuggestions">;
 type Live = Parameters<typeof viewerSends>[1];

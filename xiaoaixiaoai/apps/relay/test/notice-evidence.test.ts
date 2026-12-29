@@ -155,3 +155,19 @@ test("a joint wake cites only the original chosen by Astra, with no shared outco
   assert.deepEqual(f.assistant.state().items.at(-1)?.sources?.map(s => [s.agent, s.session, s.event]),
     [[f.b.key, f.b.sessionKey, "same-event-id"]]);
 });
+
+test("chat and playback cannot revive an earlier report after withdrawal or a new grant", async t => {
+  const f = scenario(t, "ok", true);
+  await f.end("completed");
+  const items = () => f.assistant.state("admin").items;
+  const item = items().find(i => i.notice)!;
+  assert.ok(item);
+  assert.ok(f.assistant.playbackText(item.id));
+  f.revoke();
+  assert.ok(!items().some(i => i.id === item.id));
+  assert.equal(f.assistant.playbackText(item.id), undefined);
+  f.grant();
+  assert.ok(!items().some(i => i.id === item.id));
+  assert.equal(f.assistant.playbackText(item.id), undefined);
+  assert.equal(f.assistant.speakItem(item.id, item.text), null);
+});

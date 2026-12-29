@@ -94,6 +94,88 @@ const push = item => onAssistantFrame({ type: "assistant_item", item });
 const agent = { ...origin, key: target.agent, sessionKey: target.session, deviceId: origin.device };
 const live = { link: "online", devices: { host: { online: true } }, agents: { host: [agent] } };
 
+test("socket reports wait for the authorized snapshot, and reset or read failure clears stale progress", async t => {
+  const reads = [];
+  t.mock.method(globalThis, "fetch", () => new Promise((resolve, reject) => reads.push({ resolve, reject })));
+  const report = { id: "notice-item", role: "notice", ts: 120, notice: {
+    id: "notice", agent: target.agent, agentSessionKey: target.session, body: "可见范围内的进度",
+  } };
+  const allowed = { ...snapshot, items: [...snapshot.items, report], grants: [grant], projectDirectory: [target] };
+  applyAssistantState(snapshot);
+  push({ ...report, notice: { ...report.notice, body: "未核对的旧消息" } });
+  assert.deepEqual(get().items, snapshot.items);
+  await flush();
+  reads.shift().resolve(response(allowed));
+  await flush();
+  assert.deepEqual(get().items, allowed.items);
+  assert.equal(get().unread, 1);
+  push(report);
+  await flush();
+  onAssistantFrame({ type: "assistant_reset" });
+  assert.deepEqual(get().items, snapshot.items);
+  assert.deepEqual(get().projectDirectory, []);
+  assert.equal(get().grants, undefined);
+  assert.equal(get().unread, 0);
+  await flush();
+  reads.shift().resolve(response(allowed));
+  await flush();
+  assert.deepEqual(get().items, snapshot.items);
+  reads.shift().resolve(response(snapshot));
+  await flush();
+  push(report);
+  await flush();
+  reads.shift().resolve(response(snapshot));
+  await flush();
+  assert.deepEqual(get().items, snapshot.items);
+  assert.equal(get().unread, 0);
+  applyAssistantState(allowed);
+  const pending = loadAssistant();
+  await flush();
+  reads.shift().reject(new Error("offline"));
+  await pending;
+  assert.deepEqual(get().items, snapshot.items);
+  assert.equal(reads.length, 0);
+});
+
+test("the grant refresh deadline clears a report before the replacement read, including transit time", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
+  const read = Promise.withResolvers();
+  const peer = t.mock.method(globalThis, "fetch", () => read.promise);
+  const n = { role: "notice", id: "announced", ts: 104, notice: { id: "published" } };
+  applyAssistantState({ ...snapshot, items: [n], projectDirectory: [target], refreshAfter: 500 }, 800);
+  t.mock.timers.tick(299);
+  assert.deepEqual(get().items, [n]);
+  t.mock.timers.tick(1);
+  assert.deepEqual(get().items, []);
+  assert.deepEqual(get().projectDirectory, []);
+  await flush();
+  assert.equal(peer.mock.callCount(), 1);
+  read.resolve(response(snapshot));
+  await flush();
+  assert.deepEqual(get().items, snapshot.items);
+  t.mock.timers.tick(10000);
+  assert.equal(peer.mock.callCount(), 1);
+});
+
+test("changing session, status or project triggers a fresh directory, a timestamp tick does not", async t => {
+  const n = { role: "notice", id: "announced", ts: 104, notice: { id: "published", agent: target.agent } };
+  const current = { ...snapshot, items: [n], grants: [grant], projectDirectory: [target] };
+  applyAssistantState(current);
+  const next = { ...snapshot, projectDirectory: [] };
+  const peer = t.mock.method(globalThis, "fetch", async () => response(next));
+  await refreshDraftRecipients(origin.device, [agent], [{ ...agent, updatedAt: 123 }]);
+  assert.equal(peer.mock.callCount(), 0);
+  const change = refreshDraftRecipients(origin.device, [agent], [{ ...agent, sessionKey: "new" }]);
+  assert.deepEqual(get().projectDirectory, []);
+  assert.deepEqual(get().items, []);
+  await change;
+  assert.deepEqual(get().items, snapshot.items);
+  await refreshDraftRecipients(origin.device, [agent], [{ ...agent, status: "working" }]);
+  await refreshDraftRecipients(origin.device, [agent], [{ ...agent, where: "new" }]);
+  await refreshDraftRecipients(origin.device, [], [agent]);
+  assert.equal(peer.mock.callCount(), 4);
+});
+
 const reference = { id: "tip", role: "assistant", ts: 80, text: "已暂停。\n建议一，建议二。",
   dialogue: { version: "revision", deviceId: "phone", purpose: "discussion", start: 5 } };
 const marker = { itemId: renewed.id, actionId: renewed.action.id, requestId: renewed.action.delivery.requestId };

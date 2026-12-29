@@ -54,7 +54,7 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
   });
   const review = { ...labels, subjects };
 
-  function publish(vote: { speech: string; details?: string; citations?: readonly string[] }): ReviewedNotice | undefined {
+  function publish(vote: { speech: string; details?: string; citations?: readonly string[]; needsDecision?: boolean }): ReviewedNotice | undefined {
     // Older models may return prose without explicit citations. In that
     // case only the actual observation and a sole checked quote can travel.
     const ids = vote.citations ?? (single ? [...originals.keys()] : []);
@@ -73,7 +73,8 @@ export function noticeEvidence(agents: Agent[], replies: ReadonlyMap<string, Not
     const body = speech || (line.length <= 220 ? line : clip(lifecycle, 220));
     const details = [grounded ? vote.details : undefined, ...(body === line ? [] : quotes)]
       .filter(Boolean).join("\n");
-    return { ...labels, verdict, body, details: details || undefined, replies: selected };
+    return { ...labels, verdict: grounded && vote.needsDecision ? "decide" : verdict,
+      body, details: details || undefined, replies: selected };
   }
   return { review, publish };
 }

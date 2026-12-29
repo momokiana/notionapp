@@ -186,7 +186,22 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const api = useMemo(() => (auth ? createRelayApi(auth) : null), [auth]);
 
-  const view = useWorkspace(api);
+  const presentReport = useCallback((item: AssistantItem) => {
+    if (!item.notice || !document.hidden || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    try {
+      const n = new Notification(item.notice.title || "小爱小爱提醒", {
+        body: item.notice.body || item.text, icon: "./icon.png",
+      });
+      n.onclick = () => {
+        window.focus();
+        setTab("activity");
+        setFocus(item.supervisionId);
+        n.close();
+      };
+      return () => { n.onclick = null; n.close(); };
+    } catch { /* A blocked browser notification must not discard the authenticated chat. */ }
+  }, []);
+  const view = useWorkspace(api, presentReport);
   const { assistant, refresh: refreshAssistant } = view;
   const source = quoted && assistant?.items.find(i => i.id === quoted.item.id && i.text === quoted.item.text &&
     quoted.item.dialogue?.version === i.dialogue?.version && !i.dialogue?.excluded);
@@ -287,19 +302,7 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
           });
           break;
         case "assistant_item":
-          refreshAssistant();
-          if (frame.item.role === "notice" && frame.item.notice && document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
-            const n = new Notification(frame.item.notice.title || "小爱小爱提醒", {
-              body: frame.item.notice.body || frame.item.text,
-              icon: "./icon.png",
-            });
-            n.onclick = () => {
-              window.focus();
-              setTab("activity");
-              setFocus(frame.item.supervisionId);
-              n.close();
-            };
-          }
+          refreshAssistant(false, true, frame.item.role === "notice" && document.hidden ? frame.item.id : undefined);
           break;
         case "assistant_busy":
           refreshAssistant();
@@ -363,15 +366,16 @@ export function App({ workbench }: { workbench?: Workbench } = {}) {
     };
   }, [auth, workbench, api, refreshAssistant, refreshProfileAndMemories, refreshLedger, getPlayer, showToast]);
 
-  // Auto-scroll chat when items grow
+  // A full history page still advances when a new report replaces its oldest row.
   const itemCount = assistant?.items.length ?? 0;
+  const latestItemId = assistant?.items.at(-1)?.id;
   useEffect(() => {
     const end = chatEndRef.current;
     if (!end || !itemCount) return;
     const target = Array.from(end.parentElement!.querySelectorAll<HTMLElement>("[data-card]")).find(el => el.dataset.card === jump);
     if (target) { target.scrollIntoView({ block: "center" }); setJump(undefined); }
     else if (!workbench || end.offsetParent) end.parentElement!.scrollTop = end.parentElement!.scrollHeight;
-  }, [itemCount, tab, assistant?.busy]);
+  }, [itemCount, latestItemId, tab, assistant?.busy]);
 
   const hosts = useMemo(() => devices.filter((d) => d.kind === "host"), [devices]);
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);

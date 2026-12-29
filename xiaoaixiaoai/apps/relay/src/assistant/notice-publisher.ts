@@ -1,4 +1,4 @@
-import { effectiveAgentStatus, type AssistantItem, type Notice, type BriefSource } from "@xiaoaixiaoai/protocol";
+import { effectiveAgentStatus, type AgentGrant, type AssistantItem, type Notice, type BriefSource } from "@xiaoaixiaoai/protocol";
 import type { Permissions } from "./permissions.ts";
 import type { Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
@@ -17,7 +17,7 @@ export type LedgerNoticeSource = { version: string; transaction: string };
 type SavedNotice = Notice & { ledgerSource?: LedgerNoticeSource };
 
 interface Ports {
-  allowsHandover?: (notice: Omit<Notice, "id" | "ts">) => boolean;
+  allowsHandover?: (notice: Omit<Notice, "id" | "ts">, item?: AssistantItem) => boolean;
   permissions: Pick<Permissions, "check" | "offlineDeadline">;
   now: () => number;
   closed: () => boolean;
@@ -81,8 +81,22 @@ export class NoticePublisher {
       this.ports.host.devices().some((d) => d.kind === "viewer" && d.online)
     );
   }
-  private allowed(notice: Omit<Notice, "id" | "ts">, ledgerSource?: LedgerNoticeSource) {
-    if (notice.handover) return !!this.ports.allowsHandover?.(notice);
+  /** Reuse the same publication scope for the transcript, replay and voice.
+   * The caller supplies the current read grants for one synchronous snapshot. */
+  visible(item: AssistantItem, readable: ReadonlyMap<string, AgentGrant>): boolean {
+    const n = item.notice;
+    if (!n) return item.role !== "notice";
+    if (item.role !== "notice" || n.runtimeTask || n.ts !== item.ts ||
+        n.agentSessionKey !== item.agentSessionKey || n.supervisionId !== item.supervisionId) return false;
+    const pinned = (s: { agent: string; session: string }) =>
+      n.grantVersions?.some(g => g.agent === s.agent && g.session === s.session);
+    if (item.sources?.some(s => !pinned(s)) || n.observations?.some(s => !pinned(s))) return false;
+    return this.allowed(n, undefined, { item, readable });
+  }
+
+  private allowed(notice: Omit<Notice, "id" | "ts">, ledgerSource?: LedgerNoticeSource,
+    history?: { item: AssistantItem; readable: ReadonlyMap<string, AgentGrant> }) {
+    if (notice.handover) return !!this.ports.allowsHandover?.(notice, history?.item);
     const grants = notice.grantVersions;
     if (!grants?.length) {
       if (notice.agent || notice.service || notice.kind !== "reminder") return false;
@@ -95,9 +109,14 @@ export class NoticePublisher {
     if (notice.agent && !grants.some((g) =>
       g.agent === notice.agent && g.session === notice.agentSessionKey)) return false;
     return grants.every(({ agent, session, version }) => {
-      const a = this.ports.host.agents().find((a) => a.key === agent && a.sessionKey === session);
       if (version === undefined) return false;
-      if (a) return this.ports.permissions.check(a, "notify", version) === version;
+      if (history) {
+        const g = history.readable.get(agent);
+        if (g) return g.target.session === session && g.version === version && g.capabilities.includes("notify");
+      } else {
+        const a = this.ports.host.agents().find(a => a.key === agent && a.sessionKey === session);
+        if (a) return this.ports.permissions.check(a, "notify", version) === version;
+      }
       return !notice.agent && notice.kind === "reminder" && !!notice.affairId &&
         grants.length === 1 && this.ports.permissions.offlineDeadline(agent, session, version);
     });

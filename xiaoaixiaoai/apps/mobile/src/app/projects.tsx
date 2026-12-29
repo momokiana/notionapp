@@ -14,6 +14,8 @@ import { fonts } from "../theme/tokens";
 import { usePalette } from "../theme/theme";
 import { HarnessAvatar, PageBackground } from "../components/ui";
 import { AskForBrief, Choices, DeskAction } from "../components/Secretary";
+import { DiscoveredProjects } from "../components/DiscoveredProjects";
+import { useProjectGroups } from "../lib/project-groups";
 import { CuteIcon } from "../components/icons";
 
 type Picked = { agent: string; session: string; link?: ProjectLink; original?: Agent };
@@ -187,6 +189,7 @@ export default function Projects() {
       void loadAssistant();
     }, []),
   );
+  const discovered = useProjectGroups().filter(g => !g.manual);
   const names = Array.from(new Set(links.map((l) => l.project))).sort();
   const back = () => {
     if (params.agent) return router.back();
@@ -276,13 +279,17 @@ export default function Projects() {
                 <AskForBrief />
                 <DeskAction icon="plus" primary label="关联会话" onPress={() => setPicker(true)} />
               </View>
-              {!names.length ? (
+              <DiscoveredProjects groups={discovered} />
+              {!names.length && !discovered.length ? (
                 <View style={{ gap: 12, paddingTop: 20 }}>
                   <Text style={{ color: p.ink, fontFamily: fonts.cute, fontSize: 24 }}>把分工告诉我吧</Text>
                   <Text style={{ lineHeight: 24, color: p.muted, fontSize: 16 }}>
                     配对后就可以让我看消息、跟进工作。把会话关联到项目后，还可以直接按分工找人。
                   </Text>
                 </View>
+              ) : null}
+              {names.length && discovered.length ? (
+                <Text style={{ fontFamily: fonts.bodyBold, color: p.muted }}>手动分工</Text>
               ) : null}
               {names.map((name) => (
                 <View key={name} style={{ gap: 8 }}>

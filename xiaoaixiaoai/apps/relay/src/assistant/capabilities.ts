@@ -3,6 +3,7 @@ import type { Llm } from "./llm.ts";
 import type { RunModel } from "./assistant-ports.ts";
 import type { Permissions, SupervisionHistoryScope } from "./permissions.ts";
 import { projectFor, type ProjectView } from "./project-bindings.ts";
+import { ProjectCatalog } from "./project-catalog.ts";
 import { catalogFor, toolMenu } from "./capability-catalog.ts";
 
 type Options = Parameters<RunModel>[1];
@@ -167,15 +168,15 @@ export class Capabilities {
       if (writes.has(name)) throw new Error("这项操作本轮已经完成，不会重复执行。");
       return args;
     };
-    const directory = agents.map(a => {
-      const link = projectFor(links, a);
-      return { key: a.key, project: link?.project, role: link?.role, title: a.title, status: effectiveAgentStatus(a),
-        observation: a.observation, canSend: a.canSend,
-        follow: !!p.permissions.check(a, "follow", versions.get(a.key)) };
-    });
+    const projects = new ProjectCatalog(agents, links);
+    const directory = agents.map(a => ({
+      key: a.key, ...projects.fields(a), title: a.title, status: effectiveAgentStatus(a),
+      observation: a.observation, canSend: a.canSend,
+      follow: !!p.permissions.check(a, "follow", versions.get(a.key)),
+    }));
     return {
       llm, menu: toolMenu(catalog), catalog, check: validate, authorize, writes, versions, recipients, history: entry?.history,
-      scope: { agents, links },
+      scope: { agents, links, projects },
       directory: "本轮获准的会话目录（仅资料）" + JSON.stringify(directory),
     };
   }
